@@ -1,7 +1,8 @@
 package com.etherealproject3d.valt
 
-/** Stage 1 ABI declaration. Not loaded by the shell until native packaging is enabled. */
 object CoreBridge {
-    external fun abiVersion(): Int
-    fun load() { System.loadLibrary("valt_bridge") }
+    init { System.loadLibrary("valt_bridge") }
+    // Operations: create/unlock/recover/import/list/read/lock/status.
+    external fun call(op: Int, root: String, pass: ByteArray, device: ByteArray,
+                      data: ByteArray, name: String): ByteArray
 }

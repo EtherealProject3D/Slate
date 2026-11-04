@@ -1,62 +1,78 @@
-# Storage and platform architecture
+# Stage 2 architecture and v1 formats
 
-Status: Stage 1 design, not implemented cryptography or a security audit.
+Rust owns vault key generation, wrapping, authentication, photo envelopes, bounded
+parsing and encrypted file persistence. Windows calls Rust directly; Android Compose
+uses a narrow JNI command interface. There is one session per app process. UI/platform
+layers own OS key stores, pickers, photo decoding and lifecycle notifications.
 
-Windows uses native Win32 UI from Rust initially; Android uses native Compose UI
-with a narrow JNI bridge. Rust owns vault state, cryptography, manifests, and
-encrypted storage semantics. Native UI layers must never implement crypto.
+## Keys
 
-## Data path
+Creation generates a random 32-byte master key, random 32-byte recovery key, 16-byte
+vault ID and 16-byte Argon2 salt. The UI separately generates a random 32-byte device
+factor and stores it protected by DPAPI or Android Keystore. Passphrase bytes + the
+device factor as Argon2's secret input derive a 32-byte wrapping key. The master key
+is independently wrapped under that key and the recovery key. No password hash,
+plaintext key, photo, or metadata is persisted.
 
-1. User selects media through OS pickers; stream into the shared core.
-2. Core generates an independent random data key per object and encrypts media
-   locally with a maintained authenticated-encryption library. Proposed primitive:
-   XChaCha20-Poly1305; review library, nonce handling and format before implementation.
-3. Encrypt thumbnails, filenames, MIME types, EXIF, album membership and manifests.
-   Never use original filenames or content hashes as public object keys.
-4. Wrap data keys with a random vault master key. Protect that key locally using
-   Windows DPAPI / Android Keystore, gated by appropriate device authentication.
-   A short PIN is only a local UI gate, never the sole cloud encryption key.
-5. Upload only versioned authenticated envelopes and wrapped keys over TLS using
-   short-lived scoped authorization. Backend account authentication does not unlock
-   the vault. Server-side encryption is defense in depth, never a substitute.
-6. Download ciphertext, authenticate it, then decrypt on device into bounded memory
-   for display. No plaintext disk cache, thumbnails, logs or crash attachments.
+Each import creates a new random 32-byte data key and 16-byte object ID. Data keys
+are wrapped under the master; photo filename and bytes are encrypted under the data
+key. Every encryption uses a fresh 24-byte nonce from OS randomness and a 16-byte tag.
+No custom cipher or unauthenticated encryption is used. Recovery rewraps the same
+master under new credential slots; photos do not need to be rewritten.
 
-Cloud provider remains undecided. A future broker authorizes user-scoped opaque
-objects and issues short-lived transfer URLs. It never receives master/data keys,
-plaintext media, thumbnails or metadata. Avoid transfer URLs in logs. Keep storage
-private and enforce authorization on every request. Provider can still observe
-sizes, timing and account/network information; padding is a later design decision.
+## Header: exactly 184 bytes
 
-## Format and trust boundaries
+| Offset | Bytes | Meaning |
+| --- | --- | --- |
+| 0 | 8 | `VLTK0001` (version, primitive and KDF policy) |
+| 8 | 16 | Random vault ID |
+| 24 | 16 | Argon2id salt |
+| 40 | 72 | Password slot: nonce 24 + encrypted master 32 + tag 16 |
+| 112 | 72 | Recovery slot: same layout |
 
-Future envelope contains format version, algorithm, random object ID, nonce,
-ciphertext/tag and wrapped data key. Bind object ID, vault ID, content kind and
-version as authenticated associated data. Reject unsupported versions, malformed
-sizes, corrupted data and wrong keys before exposing plaintext. Design bounded
-chunked video encryption with authenticated ordering and final-length checks;
-do not invent ad hoc streaming crypto. Replay/rollback protection requires a
-separate authenticated manifest/version strategy before production.
+Password slot AAD is bytes 0..40 followed by ASCII `password`; recovery slot AAD
+uses the same prefix followed by `recovery`. Each slot authenticates its own
+ciphertext independently; unlocking one does not validate the unused slot.
 
-`EncryptedObject` has private fields and no constructor in Stage 1. `Vault::import`
-always returns `EncryptionNotReady`. The cloud trait accepts only that object type;
-there is no concrete cloud implementation or arbitrary-byte upload API. This is
-an API guardrail, not proof that arbitrary future adapters are secure.
+## Photo object
 
-## Lifecycle and recovery
+| Offset | Bytes | Meaning |
+| --- | --- | --- |
+| 0 | 8 | `VLTO0001` |
+| 8 | 16 | Vault ID |
+| 24 | 16 | Random object ID; lowercase hex forms the disk filename |
+| 40 | 72 | Wrapped data key: nonce + encrypted key + tag |
+| 112 | variable | Photo payload: nonce 24 + ciphertext + tag 16 |
 
-Lock on background, timeout and workstation lock. Release keys and decoded media,
-zeroize owned secret buffers where feasible, cancel work and redact diagnostics.
-Disable Android backups and screen capture; review Windows capture protection,
-clipboard, paging, GPU buffers and OS crash dumps before handling real media.
-Original picker files remain outside Valt; deleting originals needs explicit consent.
+Data-key AAD is bytes 0..40 followed by ASCII `data-key`. Photo AAD is bytes 0..112,
+binding the object to its wrapped data key. Decrypted payload is filename byte length
+(u16 little endian), UTF-8 filename (at most 255 bytes), then media bytes (1..20 MiB).
+UI decoders accept JPEG/PNG only and enforce additional dimension limits. Entire
+media (including EXIF) stays encrypted. No thumbnails or video streaming exist yet.
 
-Recovery is unresolved: implement a reviewed passphrase/recovery-key wrapping design
-(Argon2id with versioned, bounded parameters if passphrases are used), key rotation
-and recovery tests before enabling uploads. Lost keys otherwise mean lost media.
-Never introduce a server-held decryption key as a recovery shortcut.
+Malformed/unknown versions, truncated/extended ciphertext, altered IDs, nonce or
+tags, wrong vaults and wrong keys are rejected before returning a decrypted photo.
+Sessions hold zeroizing master-key buffers and expire after five minutes without
+successful vault access. UI errors close the session, as do lifecycle lock events.
 
-Cloud-backed means explicit upload/download in a later implementation stage.
-Automatic device sync, conflict resolution, multi-device key distribution, background
-transfers and sharing are out of Stage 1 scope.
+## Files and platform protection
+
+`vault.header` contains only the encrypted slots above. `<object-id>.vobj` contains
+an encrypted photo envelope. The platform-specific device-factor file is ciphertext:
+`device.dpapi` on Windows, or `device.keystore` on Android. Neither contains a plaintext
+master key. OS protection is an extra device factor, not a substitute for the vault
+passphrase. A recovery key bypasses a lost device factor with access to encrypted files.
+Creation never overwrites an existing header. Photo files publish only after full
+ciphertext writes; incomplete temporary ciphertext is ignored by enumeration.
+
+Cloud remains a later stage: a future user-scoped authorization broker and private
+object storage must only receive authenticated ciphertext with opaque identifiers.
+No server-held decryption key, plaintext preview, filename, EXIF or thumbnail is
+permitted. Authenticated manifests, rollback strategy, recovery export, key rotation,
+provider authorization and integration tests must precede upload enablement.
+Sync and multi-device key distribution remain deferred.
+
+References: [RustCrypto AEAD](https://docs.rs/chacha20poly1305/0.10.1/chacha20poly1305/),
+[Argon2](https://docs.rs/argon2/0.5.3/argon2/),
+[DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata),
+[Android Keystore](https://developer.android.com/privacy-and-security/keystore).

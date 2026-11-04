@@ -1,0 +1,125 @@
+use crate::*;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+/// Only ciphertext is persisted. Use an app-private directory, never a sync folder.
+pub struct LocalVault {
+    pub vault: Vault,
+    root: PathBuf,
+}
+impl LocalVault {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            vault: Vault::default(),
+            root: root.into(),
+        }
+    }
+    pub fn exists(&self) -> bool {
+        self.root.join("vault.header").exists()
+    }
+    pub fn create(&mut self, pass: &[u8], device: &[u8; 32]) -> Result<Zeroizing<String>> {
+        self.vault.lock();
+        fs::create_dir_all(&self.root)?;
+        let (header, recovery, vault) = Vault::create(pass, device)?;
+        write_new(&self.root.join("vault.header"), &header)?;
+        self.vault = vault;
+        Ok(recovery)
+    }
+    pub fn unlock(&mut self, pass: &[u8], device: &[u8; 32]) -> Result<()> {
+        self.vault.lock();
+        let header = read_bounded(&self.root.join("vault.header"), HEADER_LEN)?;
+        self.vault.unlock(&header, pass, device)
+    }
+    pub fn recover(
+        &mut self,
+        recovery: &[u8],
+        pass: &[u8],
+        device: &[u8; 32],
+    ) -> Result<Zeroizing<String>> {
+        self.vault.lock();
+        let header = read_bounded(&self.root.join("vault.header"), HEADER_LEN)?;
+        let (next, recovery, vault) = Vault::recover(&header, recovery, pass, device)?;
+        let temp = self.root.join(format!("{}.tmp", hex(&random::<16>()?)));
+        write_new(&temp, &next)?;
+        fs::rename(temp, self.root.join("vault.header"))?;
+        self.vault = vault;
+        Ok(recovery)
+    }
+    pub fn import(&mut self, name: &str, media: &[u8]) -> Result<String> {
+        let object = self.vault.import(name, media)?;
+        let id = object.id();
+        write_new(&self.root.join(format!("{id}.vobj")), object.envelope())?;
+        Ok(id)
+    }
+    pub fn list(&mut self) -> Result<Vec<String>> {
+        if !self.vault.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if let Some(id) = name.strip_suffix(".vobj")
+                && valid_id(id)
+            {
+                if ids.len() >= 10_000 {
+                    return Err(VaultError::TooLarge);
+                }
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+    pub fn read(&mut self, id: &str) -> Result<Photo> {
+        if !valid_id(id) {
+            return Err(VaultError::InvalidFormat);
+        }
+        let blob = read_bounded(&self.root.join(format!("{id}.vobj")), MAX_ENVELOPE)?;
+        if blob.len() < 40 || hex(&blob[24..40]) != id {
+            return Err(VaultError::Authentication);
+        }
+        self.vault.decrypt(&blob)
+    }
+}
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > max as u64 {
+        return Err(VaultError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(VaultError::TooLarge);
+    }
+    Ok(bytes)
+}
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = path.with_extension(format!("{}.partial", hex(&random::<16>()?)));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    // Publish without overwriting an existing vault/object, only after the full
+    // encrypted file reaches disk. A crash leaves at most an ignored ciphertext temp.
+    let result = fs::hard_link(&temp, path);
+    let _ = fs::remove_file(&temp);
+    result?;
+    Ok(())
+}

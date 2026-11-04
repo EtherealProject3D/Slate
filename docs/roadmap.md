@@ -1,15 +1,15 @@
-# Development roadmap
+# Roadmap
 
-1. Foundation (this scaffold): workspace, platform shells, ABI shape, storage design,
-   fail-closed policy tests and CI. GitHub repository is private.
-2. Encryption and unlock: reviewed format, key lifecycle, OS key stores, recovery,
-   tests for tampering/wrong keys and locking. JNI packaging and native integration.
-3. Vault UX: secure picker/import, encrypted thumbnails/metadata, albums, viewer,
-   video streaming, explicit export and deletion controls.
-4. Cloud: choose provider and authorization service, ciphertext-only upload/download,
-   private object storage, encrypted local retry queue, integration/security tests.
-5. Later: multi-device synchronization, key distribution, conflicts and background work.
+1. Foundation: private repository, Rust workspace, native platform shells and CI.
+2. Local encrypted-photo milestone: core envelopes and passphrase/recovery slots,
+   DPAPI/Keystore device factors, create/import/lock/unlock/view flows, lifecycle
+   protection, JNI packaging and synthetic integration tests. Current implementation.
+3. Hardening and vault UX: device testing, security review, password confirmation,
+   recovery export/restore, authenticated manifest, master-key rotation, album/list
+   UX, orientation handling, secure thumbnails, deletion and explicit exports.
+4. Cloud: choose provider, user-scoped authorization, ciphertext-only transfer,
+   encrypted retries, isolation tests, backup/restore and interrupted-transfer handling.
+5. Later: authenticated streaming/video, multi-device synchronization and conflicts.
 
-Use GitHub issues and pull requests for subsequent work. CI is defined in
-`.github/workflows/ci.yml`; branch protection and required-check rules remain to be
-configured after the first successful run. Do not treat a scaffold build as release readiness.
+Use GitHub branches, pull requests and CI for development. Branch protection and
+release signing remain unconfigured. A passing build is not production security approval.
