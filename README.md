@@ -51,3 +51,7 @@ cargo clippy -p valt-bridge --target aarch64-linux-android --locked -- -D warnin
 See [format and architecture](docs/architecture.md), [security boundaries](SECURITY.md),
 and [roadmap](docs/roadmap.md). GitHub Actions publishes a development Android APK;
 release signing and distribution are not configured.
+
+Debug-only `--smoke-test` uses a fresh temporary vault and permits screenshots of
+synthetic test data. Release builds always use the normal data location and screen
+capture protection; this test flag has no effect there.

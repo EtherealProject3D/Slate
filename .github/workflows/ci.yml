@@ -1,5 +1,12 @@
 name: Valt checks
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -17,6 +24,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
+      - if: runner.os == 'Windows'
+        run: cargo build --release -p valt-windows --locked
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: valt-windows
+          path: target/release/valt-windows.exe
   android-shell:
     runs-on: ubuntu-latest
     timeout-minutes: 30

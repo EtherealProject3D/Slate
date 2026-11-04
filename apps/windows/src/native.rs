@@ -99,6 +99,9 @@ impl App {
     }
     fn show(&mut self) -> Result<()> {
         self.pixels.zeroize();
+        if !self.store.vault.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
         if self.ids.is_empty() {
             text(self.status, "Vault unlocked. Import a JPEG or PNG photo.");
             return Ok(());
@@ -134,10 +137,6 @@ impl App {
         );
         Ok(())
     }
-    fn refresh(&mut self) -> Result<()> {
-        self.ids = self.store.list()?;
-        self.show()
-    }
     fn command(&mut self, id: usize, window: HWND) -> Result<()> {
         match id {
             1..=3 => {
@@ -165,7 +164,11 @@ impl App {
                     };
                     self.was_unlocked = true;
                     text(self.recovery, "");
-                    self.refresh()?;
+                    self.ids = self.store.list().unwrap_or_default();
+                    text(
+                        self.status,
+                        "Vault unlocked. Use Next to view, or import a JPEG/PNG photo.",
+                    );
                     if let Some(key) = recovery {
                         text(self.recovery, &key);
                         text(
@@ -369,7 +372,12 @@ pub fn run() {
         if window.is_null() {
             return;
         }
-        SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
+        // This debug-only mode uses a fresh synthetic temp vault for UI checks.
+        // Release builds always keep screen-capture protection enabled.
+        let smoke = cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-test");
+        if !smoke {
+            SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
+        }
         let control = |kind: &str,
                        label: &str,
                        style: u32,
@@ -378,7 +386,7 @@ pub fn run() {
                        width: i32,
                        height: i32,
                        id: usize| {
-            CreateWindowExW(
+            let child = CreateWindowExW(
                 0,
                 wide(kind).as_ptr(),
                 wide(label).as_ptr(),
@@ -391,7 +399,14 @@ pub fn run() {
                 id as HMENU,
                 instance,
                 std::ptr::null(),
-            )
+            );
+            SendMessageW(
+                child,
+                WM_SETFONT,
+                GetStockObject(DEFAULT_GUI_FONT) as usize,
+                1,
+            );
+            child
         };
         control(
             "STATIC",
@@ -482,7 +497,12 @@ pub fn run() {
             DestroyWindow(window);
             return;
         };
-        let root = PathBuf::from(local).join("EtherealProject3D").join("Valt");
+        let root = if smoke {
+            SetWindowTextW(window, wide("Valt — Synthetic UI test").as_ptr());
+            std::env::temp_dir().join(format!("valt-ui-smoke-{}", std::process::id()))
+        } else {
+            PathBuf::from(local).join("EtherealProject3D").join("Valt")
+        };
         let app = Box::new(RefCell::new(App {
             store: LocalVault::new(&root),
             root,
