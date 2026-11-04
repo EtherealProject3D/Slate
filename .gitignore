@@ -1,0 +1,14 @@
+/target/
+**/.gradle/
+**/build/
+**/local.properties
+**/.idea/
+*.jks
+*.keystore
+.env
+.env.*
+!.env.example
+*.pfx
+*.pem
+*.key
+*.vault
