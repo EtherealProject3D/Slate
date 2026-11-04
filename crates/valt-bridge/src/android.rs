@@ -11,6 +11,15 @@ use valt_core::{LocalVault, VaultError};
 use zeroize::Zeroizing;
 static STORE: OnceLock<Mutex<Option<(PathBuf, LocalVault)>>> = OnceLock::new();
 
+fn close_session() {
+    if let Some(lock) = STORE.get() {
+        // A panic may poison the mutex. Recover its guard to clear keys anyway;
+        // subsequent commands still fail closed on the poisoned store.
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        *state = None;
+    }
+}
+
 fn bytes(env: &JNIEnv, array: &JByteArray, limit: usize) -> valt_core::Result<Zeroizing<Vec<u8>>> {
     let length = env
         .get_array_length(array)
@@ -104,6 +113,7 @@ pub extern "system" fn Java_com_etherealproject3d_valt_CoreBridge_call(
         Ok(Ok(output)) => match env.byte_array_from_slice(&output) {
             Ok(array) => array.into_raw(),
             Err(_) => {
+                close_session();
                 let _ = env.throw_new(
                     "java/lang/IllegalStateException",
                     "Unable to return vault data.",
@@ -113,12 +123,7 @@ pub extern "system" fn Java_com_etherealproject3d_valt_CoreBridge_call(
         },
         error => {
             // Any operation failure closes the active session.
-            if let Some(lock) = STORE.get()
-                && let Ok(mut state) = lock.lock()
-                && let Some((_, s)) = state.as_mut()
-            {
-                s.vault.lock();
-            }
+            close_session();
             let message = match error {
                 Ok(Err(e)) => e.to_string(),
                 _ => "Vault operation failed.".to_owned(),
