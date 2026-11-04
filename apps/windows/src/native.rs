@@ -532,3 +532,51 @@ pub fn run() {
         drop(Box::from_raw(pointer));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn png_round_trip_through_device_protection_and_persistence() {
+        let root = std::env::temp_dir().join(format!(
+            "valt-photo-test-{}",
+            valt_core::hex(&random_secret().unwrap()[..16])
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let device = random_secret().unwrap();
+        fs::write(
+            root.join("device.dpapi"),
+            super::super::dpapi::protect(&device[..]).unwrap(),
+        )
+        .unwrap();
+        let mut local = LocalVault::new(&root);
+        local
+            .create(b"synthetic photo passphrase", &device)
+            .unwrap();
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let mut output = Cursor::new(Vec::new());
+        image
+            .write_to(&mut output, image::ImageFormat::Png)
+            .unwrap();
+        let png = Zeroizing::new(output.into_inner());
+        let id = local.import("synthetic.png", &png).unwrap();
+        local.vault.lock();
+        drop(local);
+        let protected = fs::read(root.join("device.dpapi")).unwrap();
+        let unwrapped = super::super::dpapi::unprotect(&protected).unwrap();
+        let device: &[u8; 32] = unwrapped.as_slice().try_into().unwrap();
+        let mut reopened = LocalVault::new(&root);
+        reopened
+            .unlock(b"synthetic photo passphrase", device)
+            .unwrap();
+        let photo = reopened.read(&id).unwrap();
+        assert_eq!(&*photo.bytes, &*png);
+        let decoded = image::load_from_memory(&photo.bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

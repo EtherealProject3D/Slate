@@ -12,3 +12,9 @@
 *.pem
 *.key
 *.vault
+*.vobj
+vault.header
+*.dpapi
+device.keystore
+*.partial
+*.device.tmp
