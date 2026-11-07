@@ -25,6 +25,10 @@ class VaultIntegrationTest {
             assertArrayEquals(device, DeviceSecret(root).readOrCreate(false))
             recovery = call(0, pass, device)
             assertEquals(64, recovery.size)
+            val header = File(root, "vault.header").readBytes()
+            try { call(0, pass, device); fail("Existing vault was replaced") } catch (_: IllegalStateException) { }
+            assertArrayEquals(header, File(root, "vault.header").readBytes())
+            call(1, pass, device)
             val pixels = "synthetic media fixture".toByteArray()
             val id = call(3, data = pixels, name = "private-name.png").toString(Charsets.UTF_8)
             assertArrayEquals(pixels, call(5, name = id))

@@ -118,8 +118,21 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     drop(file);
     // Publish without overwriting an existing vault/object, only after the full
     // encrypted file reaches disk. A crash leaves at most an ignored ciphertext temp.
-    let result = fs::hard_link(&temp, path);
+    let result = publish_new(&temp, path);
     let _ = fs::remove_file(&temp);
     result?;
     Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+fn publish_new(temp: &Path, path: &Path) -> std::io::Result<()> {
+    fs::hard_link(temp, path)
+}
+
+#[cfg(target_os = "android")]
+fn publish_new(temp: &Path, path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    // Android app policy forbids hard links.
+    renameat_with(CWD, temp, CWD, path, RenameFlags::NOREPLACE).map_err(Into::into)
 }
