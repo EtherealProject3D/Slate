@@ -515,16 +515,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "valt-bridge"
+name = "slate-bridge"
 version = "0.1.0"
 dependencies = [
  "jni",
- "valt-core",
+ "slate-core",
  "zeroize",
 ]
 
 [[package]]
-name = "valt-core"
+name = "slate-core"
 version = "0.1.0"
 dependencies = [
  "argon2",
@@ -534,11 +534,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "valt-windows"
+name = "slate-windows"
 version = "0.1.0"
 dependencies = [
  "image",
- "valt-core",
+ "slate-core",
  "windows-sys 0.61.2",
  "zeroize",
 ]

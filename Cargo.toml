@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/valt-core", "crates/valt-bridge", "apps/windows"]
+members = ["crates/slate-core", "crates/slate-bridge", "apps/windows"]
 resolver = "3"
 
 [workspace.package]
@@ -9,7 +9,7 @@ license = "LicenseRef-Proprietary"
 publish = false
 
 [workspace.dependencies]
-valt-core = { path = "crates/valt-core" }
+slate-core = { path = "crates/slate-core" }
 
 [profile.test]
 opt-level = 2

@@ -1,12 +1,16 @@
 [package]
-name = "valt-windows"
+name = "slate-windows"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "Slate"
+path = "src/main.rs"
+
 [dependencies]
-valt-core.workspace = true
+slate-core.workspace = true
 zeroize = "1.8"
 
 [target.'cfg(windows)'.dependencies]

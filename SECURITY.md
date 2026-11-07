@@ -47,7 +47,7 @@ this development milestone's trusted-directory assumption.
 
 Recovery keys are shown only after create/reset. Store them separately from the vault.
 Copying a recovery key through the OS clipboard may leave it in clipboard history;
-Valt does not automatically copy it or modify global clipboard history. The recovery
+Slate does not automatically copy it or modify global clipboard history. The recovery
 key needs `vault.header` plus `.vobj` files. Backup/recovery export UI is deferred.
 Android uninstall removes app-private media; recovery cannot reconstruct deleted files.
 

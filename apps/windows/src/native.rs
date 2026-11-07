@@ -1,3 +1,4 @@
+use slate_core::{LocalVault, MAX_MEDIA, Result, VaultError, random_secret, read_bounded};
 use std::{
     cell::RefCell,
     fs::{self, OpenOptions},
@@ -5,7 +6,6 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
-use valt_core::{LocalVault, MAX_MEDIA, Result, VaultError, random_secret, read_bounded};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -73,7 +73,7 @@ impl App {
         let blob = super::dpapi::protect(&secret[..])?;
         let temp = self.root.join(format!(
             "{}.device.tmp",
-            valt_core::hex(&random_secret()?[..16])
+            slate_core::hex(&random_secret()?[..16])
         ));
         let mut file = OpenOptions::new()
             .write(true)
@@ -343,7 +343,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 pub fn run() {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
-        let class = wide("ValtNativeWindow");
+        let class = wide("SlateNativeWindow");
         let definition = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
@@ -358,7 +358,7 @@ pub fn run() {
         let window = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide("Valt — Private photos").as_ptr(),
+            wide("Slate — Private photos").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -410,7 +410,7 @@ pub fn run() {
         };
         control(
             "STATIC",
-            "Valt | Encrypted photos on this device",
+            "Slate | Encrypted photos on this device",
             0,
             24,
             20,
@@ -498,9 +498,10 @@ pub fn run() {
             return;
         };
         let root = if smoke {
-            SetWindowTextW(window, wide("Valt — Synthetic UI test").as_ptr());
-            std::env::temp_dir().join(format!("valt-ui-smoke-{}", std::process::id()))
+            SetWindowTextW(window, wide("Slate — Synthetic UI test").as_ptr());
+            std::env::temp_dir().join(format!("slate-ui-smoke-{}", std::process::id()))
         } else {
+            // Keep the existing on-disk vault location across the rename.
             PathBuf::from(local).join("EtherealProject3D").join("Valt")
         };
         let app = Box::new(RefCell::new(App {
@@ -539,8 +540,8 @@ mod tests {
     #[test]
     fn png_round_trip_through_device_protection_and_persistence() {
         let root = std::env::temp_dir().join(format!(
-            "valt-photo-test-{}",
-            valt_core::hex(&random_secret().unwrap()[..16])
+            "slate-photo-test-{}",
+            slate_core::hex(&random_secret().unwrap()[..16])
         ));
         fs::create_dir_all(&root).unwrap();
         let device = random_secret().unwrap();

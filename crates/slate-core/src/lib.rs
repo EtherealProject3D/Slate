@@ -142,7 +142,7 @@ fn slot_aad(prefix: &[u8], purpose: &[u8]) -> Vec<u8> {
 }
 /// Ciphertext can only be constructed by an unlocked encryption session.
 /// ```compile_fail
-/// let object = valt_core::EncryptedObject { envelope: vec![] };
+/// let object = slate_core::EncryptedObject { envelope: vec![] };
 /// ```
 pub struct EncryptedObject {
     envelope: Vec<u8>,

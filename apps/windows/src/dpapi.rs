@@ -1,4 +1,4 @@
-use valt_core::{Result, VaultError};
+use slate_core::{Result, VaultError};
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::Cryptography::{

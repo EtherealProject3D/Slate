@@ -1,4 +1,4 @@
-package com.etherealproject3d.valt
+package com.etherealproject3d.slate
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -12,6 +12,7 @@ import java.util.UUID
 class VaultIntegrationTest {
     @Test fun nativeEncryptionKeystoreRecoveryAndLock() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assertEquals("com.etherealproject3d.valt", context.packageName)
         val root = File(context.noBackupFilesDir, "instrumentation-${UUID.randomUUID()}")
         val pass = "a long synthetic passphrase".toByteArray()
         var device = byteArrayOf()

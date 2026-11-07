@@ -3,11 +3,11 @@ use jni::{
     objects::{JByteArray, JObject, JString},
     sys::{jbyteArray, jint},
 };
+use slate_core::{LocalVault, VaultError};
 use std::{
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
-use valt_core::{LocalVault, VaultError};
 use zeroize::Zeroizing;
 static STORE: OnceLock<Mutex<Option<(PathBuf, LocalVault)>>> = OnceLock::new();
 
@@ -20,7 +20,7 @@ fn close_session() {
     }
 }
 
-fn bytes(env: &JNIEnv, array: &JByteArray, limit: usize) -> valt_core::Result<Zeroizing<Vec<u8>>> {
+fn bytes(env: &JNIEnv, array: &JByteArray, limit: usize) -> slate_core::Result<Zeroizing<Vec<u8>>> {
     let length = env
         .get_array_length(array)
         .map_err(|_| VaultError::InvalidFormat)?;
@@ -33,7 +33,7 @@ fn bytes(env: &JNIEnv, array: &JByteArray, limit: usize) -> valt_core::Result<Ze
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_etherealproject3d_valt_CoreBridge_call(
+pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
     mut env: JNIEnv,
     _object: JObject,
     op: jint,
@@ -45,7 +45,7 @@ pub extern "system" fn Java_com_etherealproject3d_valt_CoreBridge_call(
 ) -> jbyteArray {
     // Never unwind across JNI. Generic errors contain no paths, passwords or media.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || -> valt_core::Result<Zeroizing<Vec<u8>>> {
+        || -> slate_core::Result<Zeroizing<Vec<u8>>> {
             let root: String = env
                 .get_string(&root)
                 .map_err(|_| VaultError::InvalidFormat)?
@@ -84,7 +84,7 @@ pub extern "system" fn Java_com_etherealproject3d_valt_CoreBridge_call(
                     }
                 }
                 3 => {
-                    let data = bytes(&env, &data, valt_core::MAX_MEDIA)?;
+                    let data = bytes(&env, &data, slate_core::MAX_MEDIA)?;
                     let name: String = env
                         .get_string(&name)
                         .map_err(|_| VaultError::InvalidFormat)?

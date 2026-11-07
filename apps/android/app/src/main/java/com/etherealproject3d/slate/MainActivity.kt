@@ -1,4 +1,4 @@
-package com.etherealproject3d.valt
+package com.etherealproject3d.slate
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -78,7 +78,7 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     Column(Modifier.padding(24.dp).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("Valt", style = MaterialTheme.typography.headlineLarge)
+                        Text("Slate", style = MaterialTheme.typography.headlineLarge)
                         Text(status)
                         if (!unlocked) {
                             OutlinedTextField(pass, { if (it.length <= 1024) pass = it },

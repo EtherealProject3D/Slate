@@ -7,5 +7,5 @@ fn main() {
     #[cfg(windows)]
     native::run();
     #[cfg(not(windows))]
-    println!("Valt desktop UI requires Windows.");
+    println!("Slate desktop UI requires Windows.");
 }

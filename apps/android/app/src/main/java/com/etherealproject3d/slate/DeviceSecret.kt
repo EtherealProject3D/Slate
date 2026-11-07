@@ -1,4 +1,4 @@
-package com.etherealproject3d.valt
+package com.etherealproject3d.slate
 
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
@@ -15,6 +15,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /** Keystore protects a random device factor; the passphrase is still required. */
 class DeviceSecret(private val root: File) {
+    // These v1 values are required to decrypt the existing device factor.
     private val alias = "com.etherealproject3d.valt.device.v1"
     private val aad = "Valt device factor v1".toByteArray(Charsets.UTF_8)
     private fun key(): SecretKey {

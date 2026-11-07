@@ -1,4 +1,4 @@
-use valt_core::*;
+use slate_core::*;
 const PASS: &[u8] = b"a long private passphrase";
 const DEVICE: [u8; 32] = [7; 32];
 
@@ -75,7 +75,7 @@ fn encrypt_lock_unlock_recover_and_reject_tampering() {
 #[test]
 fn persistence_and_path_validation() {
     let root =
-        std::env::temp_dir().join(format!("valt-test-{}", hex(&random_secret().unwrap()[..])));
+        std::env::temp_dir().join(format!("slate-test-{}", hex(&random_secret().unwrap()[..])));
     let mut local = LocalVault::new(&root);
     let recovery = local.create(PASS, &DEVICE).unwrap();
     assert!(local.create(PASS, &DEVICE).is_err()); // Never overwrite an existing vault.

@@ -1,7 +1,7 @@
-# Valt
+# Slate
 
-Private Windows and Android photo vault. Product name **Valt**, private repository
-**EtherealProject3D/Vault**. Development milestone: Stage 2 local encrypted photos.
+Private Windows and Android photo vault. Product name **Slate**, private repository
+**EtherealProject3D/Slate**. Development milestone: Stage 2 local encrypted photos.
 
 ## Implemented
 
@@ -21,7 +21,7 @@ and multi-device use are not implemented. Keep original photos and independent b
 
 ## Try the milestone
 
-Run `cargo run -p valt-windows` with Rust 1.99 and MSVC build tools on Windows.
+Run `cargo run -p slate-windows` with Rust 1.99 and MSVC build tools on Windows.
 Android build/install instructions are in [apps/android/README.md](apps/android/README.md).
 
 1. Enter a passphrase with at least 12 characters and create the vault.
@@ -29,10 +29,25 @@ Android build/install instructions are in [apps/android/README.md](apps/android/
 3. Import a JPEG/PNG photo (up to 20 MiB, 8192 pixels per side, 32 million pixels).
 4. Lock, unlock with the passphrase, and view the photo without plaintext disk files.
 
-Windows data lives in `%LOCALAPPDATA%/EtherealProject3D/Valt`, outside the source
-checkout and OneDrive by default. Android uses `noBackupFilesDir/vault`. Android
-locks when the system picker backgrounds it; unlock again to finish the selected import.
+Android locks when the system picker backgrounds it. Unlock again to finish the
+selected import.
 Original files stay where they were. No automatic original deletion occurs.
+
+## Upgrading from Stage 2 Valt
+
+- **Windows.** Close Valt and run `Slate.exe` under the same Windows
+  account on the same machine. Slate opens the same vault at
+  `%LOCALAPPDATA%\EtherealProject3D\Valt`, outside the checkout and OneDrive by
+  default, and uses the existing DPAPI device factor.
+- **Android.** Install Slate as an update signed with the same key as the
+  installed Valt APK. Slate retains the installed app ID, private vault directory
+  and Keystore identity. See the [Android upgrade instructions](apps/android/README.md#upgrade-an-existing-installation)
+  if Android rejects the update.
+
+Both apps use the existing encrypted files in place. Your current passphrase
+and recovery key remain valid across the rename.
+
+## Recovery
 
 For recovery, enter the recovery key and a **new** passphrase, then choose Recover.
 Record the newly issued recovery key; the old key no longer opens the current
@@ -45,7 +60,7 @@ deleted files or an uninstalled Android app. See [security](SECURITY.md).
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo clippy -p valt-bridge --target aarch64-linux-android --locked -- -D warnings
+cargo clippy -p slate-bridge --target aarch64-linux-android --locked -- -D warnings
 ```
 
 See [format and architecture](docs/architecture.md), [security boundaries](SECURITY.md),

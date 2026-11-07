@@ -5,13 +5,13 @@ mod android;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn valt_abi_version() -> u32 {
-    valt_core::ABI_VERSION
+    slate_core::ABI_VERSION
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn bridge_matches_core() {
-        assert_eq!(super::valt_abi_version(), valt_core::ABI_VERSION);
+        assert_eq!(super::valt_abi_version(), slate_core::ABI_VERSION);
     }
 }

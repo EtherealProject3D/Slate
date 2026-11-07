@@ -1,7 +1,7 @@
-name: Valt checks
+name: Slate checks
 on:
   push:
-    branches: [main]
+    branches: [main, codex/slate-rename]
   pull_request:
   workflow_dispatch:
 concurrency:
@@ -25,12 +25,12 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
       - if: runner.os == 'Windows'
-        run: cargo build --release -p valt-windows --locked
+        run: cargo build --release -p slate-windows --locked
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: valt-windows
-          path: target/release/valt-windows.exe
+          name: slate-windows
+          path: target/release/Slate.exe
   android-shell:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -56,12 +56,12 @@ jobs:
         env:
           ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/28.2.13676358
           RUSTFLAGS: '-C link-arg=-Wl,-z,max-page-size=16384'
-        run: cargo ndk -t arm64-v8a -t x86_64 -o target/android-jni build -p valt-bridge --release --locked
+        run: cargo ndk -t arm64-v8a -t x86_64 -o target/slate-android-jni build -p slate-bridge --release --locked
       - run: gradle --no-daemon :app:assembleDebug :app:lintDebug
         working-directory: apps/android
       - uses: actions/upload-artifact@v4
         with:
-          name: valt-android-debug
+          name: slate-android-debug
           path: apps/android/app/build/outputs/apk/debug/app-debug.apk
       - name: Enable emulator acceleration
         run: |
@@ -83,5 +83,5 @@ jobs:
         with:
           targets: aarch64-linux-android
       # Fast bridge lint; the Android shell job also links and packages native code.
-      - run: cargo check -p valt-bridge --target aarch64-linux-android --locked
-      - run: cargo clippy -p valt-bridge --target aarch64-linux-android --locked -- -D warnings
+      - run: cargo check -p slate-bridge --target aarch64-linux-android --locked
+      - run: cargo clippy -p slate-bridge --target aarch64-linux-android --locked -- -D warnings

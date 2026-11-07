@@ -4,9 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 android {
-    namespace = "com.etherealproject3d.valt"
+    namespace = "com.etherealproject3d.slate"
     compileSdk = 36
     defaultConfig {
+        // Preserve the installed app identity, private storage, and Android Keystore access.
         applicationId = "com.etherealproject3d.valt"
         minSdk = 26
         targetSdk = 36
@@ -22,12 +23,12 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
-val nativeOutput = rootProject.layout.projectDirectory.dir("../../target/android-jni")
+val nativeOutput = rootProject.layout.projectDirectory.dir("../../target/slate-android-jni")
 android.sourceSets["main"].jniLibs.srcDir(nativeOutput)
 tasks.named("preBuild") {
     doFirst {
         for (abi in listOf("arm64-v8a", "x86_64")) {
-            check(nativeOutput.file("$abi/libvalt_bridge.so").asFile.exists()) {
+            check(nativeOutput.file("$abi/libslate_bridge.so").asFile.exists()) {
                 "Build the Rust Android libraries first; see apps/android/README.md"
             }
         }
