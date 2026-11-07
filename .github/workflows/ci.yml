@@ -92,6 +92,7 @@ jobs:
           api-level: 35
           arch: x86_64
           target: google_apis
+          disk-size: 2048M
           script: bash .github/scripts/android_upgrade_test.sh
   android-core:
     runs-on: ubuntu-latest

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 legacy="$RUNNER_TEMP/valt-stage2"
 fixture="$RUNNER_TEMP/slate-upgrade-fixture"
@@ -23,14 +24,14 @@ run_test 'com.etherealproject3d.valt.VaultUpgradeTest#prepareLegacyDeviceFactor'
 
 # Stage 2's Android hard-link write is blocked. Create its encrypted files with
 # the same core on the Linux host and seed them into the disposable installation.
-adb exec-out run-as "$app_id" cat files/upgrade-fixture-factor > "$RUNNER_TEMP/upgrade-fixture-factor"
+adb shell -T run-as "$app_id" cat files/upgrade-fixture-factor > "$RUNNER_TEMP/upgrade-fixture-factor"
 adb shell run-as "$app_id" rm files/upgrade-fixture-factor
 "$legacy/target/debug/examples/legacy_vault_fixture" "$RUNNER_TEMP/upgrade-fixture-factor" "$fixture"
 rm "$RUNNER_TEMP/upgrade-fixture-factor"
 for path in "$fixture/vault.header" "$fixture"/*.vobj; do
-    adb exec-in run-as "$app_id" tee "no_backup/vault/${path##*/}" < "$path" > /dev/null
+    adb shell -T run-as "$app_id" tee "no_backup/vault/${path##*/}" < "$path" > /dev/null
 done
-adb exec-in run-as "$app_id" tee files/upgrade-fixture-recovery < "$fixture/recovery.key" > /dev/null
+adb shell -T run-as "$app_id" tee files/upgrade-fixture-recovery < "$fixture/recovery.key" > /dev/null
 run_test 'com.etherealproject3d.valt.VaultUpgradeTest#unlockLegacyFixture'
 
 install_apks apps/android/app
