@@ -67,6 +67,17 @@ impl Picture {
         })
     }
 
+    fn load_trashed(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
+        let photo = store.read_trashed(id)?;
+        let image = decode(&photo.bytes)?;
+        let scaled = image.thumbnail(limit, limit).to_rgba8();
+        let _decoded = Zeroizing::new(image.into_bytes());
+        let (width, height) = (scaled.width() as i32, scaled.height() as i32);
+        let mut pixels = Zeroizing::new(scaled.into_raw());
+        for pixel in pixels.as_chunks_mut::<4>().0 { pixel.swap(0, 2); }
+        Ok(Self { name: photo.name, pixels, width, height })
+    }
+
     fn draw_size(&self, area: RECT, zoom: f64) -> (i32, i32) {
         let width = area.right - area.left;
         let height = area.bottom - area.top;
@@ -195,7 +206,7 @@ pub(super) struct Gallery {
 
 impl Gallery {
     fn page_size(screen: Screen) -> usize {
-        if screen == Screen::Photos {
+        if matches!(screen, Screen::Photos | Screen::Trash) {
             PAGE
         } else {
             ALBUM_PAGE
@@ -251,7 +262,7 @@ impl Gallery {
     fn grid_size(&self, screen: Screen) -> (usize, usize) {
         match screen {
             Screen::Albums | Screen::MovePhotos => (self.album_page, self.album_count()),
-            Screen::Photos => (self.page, self.ids.len()),
+            Screen::Photos | Screen::Trash => (self.page, self.ids.len()),
             _ => (0, 0),
         }
     }
@@ -368,7 +379,7 @@ impl App {
         {
             self.gallery
                 .tiles
-                .push(Picture::load(&mut self.store, id, 320).ok());
+                .push(if self.flow.screen == Screen::Trash { Picture::load_trashed(&mut self.store, id, 320).ok() } else { Picture::load(&mut self.store, id, 320).ok() });
         }
     }
 
@@ -388,12 +399,68 @@ impl App {
         }
     }
 
+    fn open_trash(&mut self) -> Result<()> {
+        self.gallery.ids = self.store.recently_deleted()?;
+        self.gallery.page = 0;
+        self.gallery.selecting = true;
+        self.gallery.selection.clear();
+        self.page(Screen::Trash, "Select photos to restore or delete permanently.");
+        self.load_tiles();
+        self.render();
+        Ok(())
+    }
+
+    fn trash_selected(&mut self) -> Result<()> {
+        if !confirm(self.window, "Move selected photos to Recently Deleted?") { return Ok(()); }
+        let ids: Vec<_> = self.gallery.selection.iter().cloned().collect();
+        for id in &ids { self.store.trash_photo(id)?; }
+        self.reload_albums()?;
+        self.open_album(self.gallery.album);
+        text(self.status, &format!("{} photos moved to Recently Deleted. Cloud backups unchanged.", ids.len()));
+        Ok(())
+    }
+
+    fn restore_selected(&mut self) -> Result<()> {
+        let ids: Vec<_> = self.gallery.selection.iter().cloned().collect();
+        for id in &ids { self.store.restore_trashed_photo(id)?; }
+        self.open_trash()?;
+        text(self.status, &format!("{} photos restored to their original albums.", ids.len()));
+        Ok(())
+    }
+
+    fn delete_selected_forever(&mut self) -> Result<()> {
+        if !confirm(self.window, "PERMANENTLY delete selected photos? This cannot be undone. Cloud backups are unchanged.") { return Ok(()); }
+        let ids: Vec<_> = self.gallery.selection.iter().cloned().collect();
+        for id in &ids { self.store.permanently_delete_trashed(id)?; }
+        self.open_trash()?;
+        text(self.status, &format!("{} local encrypted photos permanently deleted.", ids.len()));
+        Ok(())
+    }
+
+    fn export_selected(&mut self) -> Result<()> {
+        let ids: Vec<_> = self.gallery.selection.iter().cloned().collect();
+        let mut exported = 0;
+        for id in ids {
+            let photo = self.store.read(&id)?;
+            let Some(destination) = export_path(self.window, &photo.name) else { break; };
+            if destination.exists() {
+                text(self.status, "Export cancelled: destination already exists.");
+                return Ok(());
+            }
+            self.store.export_photo(&id, &destination)?;
+            exported += 1;
+        }
+        self.render();
+        text(self.status, &format!("{exported} original photos exported unencrypted. Protect the exported files."));
+        Ok(())
+    }
+
     fn photo_status(&self) {
         let gallery = &self.gallery;
         let count = gallery.ids.len();
         let message = if gallery.selecting {
             format!(
-                "{} selected  ·  Choose photos, then select Move to album.",
+                "{} selected  ·  Use Move, Export, Delete, or Restore.",
                 gallery.selection.len()
             )
         } else if count == 0 {
@@ -428,17 +495,17 @@ impl App {
                 text(self.flow.album_name, "");
                 self.open_album(Album::Custom(self.gallery.catalog.names().len() - 1));
             }
-            (17, NewAlbum | Photos | MovePhotos) => {
+            (17, NewAlbum | Photos | Trash | MovePhotos) => {
                 text(self.flow.album_name, "");
                 self.gallery.tiles.clear();
                 self.gallery.selection.clear();
                 self.open_library("Choose an album to see its photos.")?;
             }
-            (27, Albums | Photos | NewAlbum | MovePhotos) => {
+            (27, Albums | Photos | Trash | NewAlbum | MovePhotos) => {
                 text(self.flow.album_name, "");
                 self.open_album(Album::All);
             }
-            (18, Photos) => {
+            (18, Photos | Trash) => {
                 self.gallery.selecting = !self.gallery.selecting;
                 self.gallery.selection.clear();
                 self.render();
@@ -449,7 +516,12 @@ impl App {
                 self.gallery.tiles.clear();
                 self.page(MovePhotos, "Choose the album for your selected photos.");
             }
-            (20 | 21, Albums | Photos | MovePhotos) => self.step_page(id == 21),
+            (20 | 21, Albums | Photos | Trash | MovePhotos) => self.step_page(id == 21),
+            (46, Albums | Photos | Trash) => self.open_trash()?,
+            (44, Photos) if self.gallery.has_selection() => self.export_selected()?,
+            (45, Photos) if self.gallery.has_selection() => self.trash_selected()?,
+            (47, Trash) if self.gallery.has_selection() => self.restore_selected()?,
+            (48, Trash) if self.gallery.has_selection() => self.delete_selected_forever()?,
             (22..=24, Viewer) => self.zoom_photo(id),
             (25, Viewer) => self.toggle_fullscreen(),
             (26, Viewer | MovePhotos) => self.back_to_photos(),
@@ -459,7 +531,7 @@ impl App {
     }
 
     fn step_page(&mut self, next: bool) {
-        let photo_grid = self.flow.screen == Screen::Photos;
+        let photo_grid = matches!(self.flow.screen, Screen::Photos | Screen::Trash);
         let (page, count) = if photo_grid {
             (&mut self.gallery.page, self.gallery.ids.len())
         } else {
@@ -504,7 +576,7 @@ impl App {
         if self.gallery.busy()
             || !matches!(
                 self.flow.screen,
-                Screen::Albums | Screen::Photos | Screen::MovePhotos
+                Screen::Albums | Screen::Photos | Screen::Trash | Screen::MovePhotos
             )
         {
             return Ok(());
@@ -520,7 +592,7 @@ impl App {
     }
 
     fn activate_tile(&mut self, slot: usize) -> Result<()> {
-        if self.flow.screen != Screen::Photos {
+        if !matches!(self.flow.screen, Screen::Photos | Screen::Trash) {
             let index = self.gallery.album_page * ALBUM_PAGE + slot;
             if index >= self.gallery.album_count() {
                 return Ok(());
@@ -552,8 +624,13 @@ impl App {
                 }
                 self.render();
                 self.photo_status();
-            } else {
+            } else if self.flow.screen == Screen::Photos {
                 self.view_photo(index)?;
+            } else {
+                self.gallery.selecting = true;
+                self.gallery.selection.insert(id.clone());
+                self.render();
+                self.photo_status();
             }
         }
         Ok(())
@@ -924,7 +1001,7 @@ impl App {
             return;
         }
         match self.flow.screen {
-            Screen::Photos => {
+            Screen::Photos | Screen::Trash => {
                 if gallery.ids.is_empty() && !gallery.busy() {
                     let middle = (area.bottom + layout::GRID_TOP) / 2;
                     theme::caption(
@@ -1068,4 +1145,28 @@ impl App {
 
 fn viewer_area(window: HWND, fullscreen: bool) -> RECT {
     layout::viewer(layout::bounds(window), fullscreen)
+}
+
+fn confirm(window: HWND, message: &str) -> bool {
+    unsafe { MessageBoxW(window, wide(message).as_ptr(), wide("Slate confirmation").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
+}
+
+fn export_path(window: HWND, name: &str) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let safe_name = std::path::Path::new(name).file_name()?.to_str()?;
+    let mut path = Zeroizing::new(vec![0u16; 32768]);
+    let encoded: Vec<u16> = safe_name.encode_utf16().collect();
+    if encoded.len() >= path.len() { return None; }
+    path[..encoded.len()].copy_from_slice(&encoded);
+    let filter = wide("Original photo\0*.*\0\0");
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = window;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = path.as_mut_ptr();
+    dialog.nMaxFile = path.len() as u32;
+    dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT;
+    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 { return None; }
+    let end = path.iter().position(|&unit| unit == 0)?;
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(&path[..end])))
 }
