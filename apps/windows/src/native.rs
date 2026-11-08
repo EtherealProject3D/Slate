@@ -1,34 +1,40 @@
-use slate_core::{LocalVault, MAX_MEDIA, Result, VaultError, random_secret, read_bounded};
+use slate_core::{
+    LocalVault, MAX_MEDIA, Result, UnlockKind, VaultError, random_secret, read_bounded,
+};
 use std::{
     cell::RefCell,
     fs::{self, OpenOptions},
     io::{Cursor, Write},
+    os::windows::ffi::OsStringExt,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{LibraryLoader::GetModuleHandleW, RemoteDesktop::*},
-    UI::{
-        Controls::{Dialogs::*, EM_SETLIMITTEXT},
-        WindowsAndMessaging::*,
-    },
+    System::{LibraryLoader::GetModuleHandleW, RemoteDesktop::*, SystemServices::SS_NOPREFIX},
+    UI::{Controls::Dialogs::*, WindowsAndMessaging::*},
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
+
+mod drive;
+mod gallery;
+mod layout;
+mod onboarding;
+mod theme;
+
+use onboarding::{Flow, Screen};
 
 static MUST_LOCK: AtomicBool = AtomicBool::new(false);
+const NAVIGATION_KEY: u32 = WM_APP + 1;
 struct App {
     store: LocalVault,
     root: PathBuf,
-    pass: HWND,
-    recovery: HWND,
     status: HWND,
-    ids: Vec<String>,
-    index: usize,
-    pixels: Zeroizing<Vec<u8>>,
-    width: i32,
-    height: i32,
+    title: HWND,
+    window: HWND,
+    flow: Flow,
+    gallery: gallery::Gallery,
     was_unlocked: bool,
 }
 fn wide(s: &str) -> Zeroizing<Vec<u16>> {
@@ -89,170 +95,105 @@ impl App {
         Ok(secret)
     }
     fn lock(&mut self) {
-        self.store.vault.lock();
-        self.pixels.zeroize();
-        self.ids.clear();
-        self.was_unlocked = false;
-        text(self.pass, "");
-        text(self.recovery, "");
-        text(self.status, "Vault locked.");
-    }
-    fn show(&mut self) -> Result<()> {
-        self.pixels.zeroize();
-        if !self.store.vault.is_unlocked() {
-            return Err(VaultError::Locked);
-        }
-        if self.ids.is_empty() {
-            text(self.status, "Vault unlocked. Import a JPEG or PNG photo.");
-            return Ok(());
-        }
-        self.index = self.index.min(self.ids.len() - 1);
-        let photo = self.store.read(&self.ids[self.index])?;
-        let mut reader = image::ImageReader::new(Cursor::new(&*photo.bytes))
-            .with_guessed_format()
-            .map_err(|_| VaultError::InvalidFormat)?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(128 * 1024 * 1024);
-        reader.limits(limits);
-        let image = reader.decode().map_err(|_| VaultError::InvalidFormat)?;
-        let thumbnail = image.thumbnail(820, 350).to_rgba8();
-        let _decoded = Zeroizing::new(image.into_bytes());
-        let image = thumbnail;
-        self.width = image.width() as i32;
-        self.height = image.height() as i32;
-        self.pixels = Zeroizing::new(image.into_raw());
-        for pixel in self.pixels.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        text(
-            self.status,
-            &format!(
-                "Photo {} of {} — {}",
-                self.index + 1,
-                self.ids.len(),
-                *photo.name
+        let interrupted = self.cancel_import();
+        self.lock_pixels();
+        self.clear_fields();
+        match self.flow.screen {
+            screen if screen.is_library() => self.page(
+                Screen::Unlock,
+                interrupted.as_deref().unwrap_or("Vault locked."),
             ),
-        );
-        Ok(())
+            Screen::SaveRecovery => self.page(
+                Screen::Unlock,
+                "Slate locked and cleared the displayed recovery key.",
+            ),
+            _ => {}
+        }
     }
     fn command(&mut self, id: usize, window: HWND) -> Result<()> {
         match id {
-            1..=3 => {
-                self.lock_pixels();
-                let pass = input(self.pass);
-                text(self.pass, "");
-                let result = (|| {
-                    if id == 1 && self.store.exists() {
-                        return Err(VaultError::Io);
-                    }
-                    let device = self.device(id != 2, id == 3)?;
-                    let recovery = match id {
-                        1 => Some(self.store.create(pass.as_bytes(), &device)?),
-                        2 => {
-                            self.store.unlock(pass.as_bytes(), &device)?;
-                            None
-                        }
-                        _ => {
-                            let key = input(self.recovery);
-                            Some(
-                                self.store
-                                    .recover(key.as_bytes(), pass.as_bytes(), &device)?,
-                            )
-                        }
-                    };
-                    self.was_unlocked = true;
-                    text(self.recovery, "");
-                    self.ids = self.store.list().unwrap_or_default();
-                    text(
-                        self.status,
-                        "Vault unlocked. Use Next to view, or import a JPEG/PNG photo.",
-                    );
-                    if let Some(key) = recovery {
-                        text(self.recovery, &key);
-                        text(
-                            self.status,
-                            "Save the recovery key below somewhere safe, separate from this PC. It disappears when locked.",
-                        );
-                    }
-                    Ok(())
-                })();
-                result?;
-            }
-            4 => self.lock(),
-            5 => {
-                if !self.store.vault.is_unlocked() {
-                    return Err(VaultError::Locked);
-                }
-                let mut path = Zeroizing::new(vec![0u16; 32768]);
-                let filter = wide("Photos (*.jpg;*.jpeg;*.png)\0*.jpg;*.jpeg;*.png\0\0");
-                let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-                dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-                dialog.hwndOwner = window;
-                dialog.lpstrFilter = filter.as_ptr();
-                dialog.lpstrFile = path.as_mut_ptr();
-                dialog.nMaxFile = path.len() as u32;
-                dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-                let selected = unsafe { GetOpenFileNameW(&mut dialog) };
-                if MUST_LOCK.swap(false, Ordering::SeqCst) {
-                    self.lock();
-                    return Err(VaultError::Locked);
-                }
-                if selected == 0 {
-                    return Ok(());
-                }
-                let end = path
-                    .iter()
-                    .position(|c| *c == 0)
-                    .ok_or(VaultError::InvalidFormat)?;
-                let path = PathBuf::from(String::from_utf16_lossy(&path[..end]));
-                let bytes = Zeroizing::new(read_bounded(&path, MAX_MEDIA)?);
-                // Reject unsupported or huge decoded images before persisting them.
-                let reader = image::ImageReader::new(Cursor::new(&*bytes))
-                    .with_guessed_format()
-                    .map_err(|_| VaultError::InvalidFormat)?;
-                let (w, h) = reader
-                    .into_dimensions()
-                    .map_err(|_| VaultError::InvalidFormat)?;
-                if w > 8192 || h > 8192 || w as u64 * h as u64 > 32_000_000 {
-                    return Err(VaultError::TooLarge);
-                }
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .ok_or(VaultError::InvalidFormat)?;
-                let imported = self.store.import(name, &bytes)?;
-                self.ids = self.store.list()?;
-                self.index = self.ids.iter().position(|s| s == &imported).unwrap_or(0);
-                self.show()?;
-            }
-            6 => {
-                self.index = self.index.saturating_sub(1);
-                self.show()?;
-            }
-            7 => {
-                if self.index + 1 < self.ids.len() {
-                    self.index += 1;
-                }
-                self.show()?;
-            }
-            _ => {}
+            1..=3 => self.authenticate(id)?,
+            28..=38 => self.keypad(id)?,
+            4 if self.flow.screen.is_library() => self.lock(),
+            8..=14 => self.onboarding_command(id, window),
+            _ => self.gallery_command(id)?,
         }
         Ok(())
     }
     fn lock_pixels(&mut self) {
         self.store.vault.lock();
-        self.pixels.zeroize();
-        self.ids.clear();
+        self.end_drag();
+        self.gallery.leave_fullscreen(self.window);
+        self.gallery = gallery::Gallery::default();
         self.was_unlocked = false;
     }
+
+    fn report_error(&mut self, error: VaultError, authentication: bool) {
+        if authentication || matches!(error, VaultError::Locked | VaultError::Authentication) {
+            self.lock();
+        } else {
+            if self.gallery.fullscreen() {
+                self.gallery.leave_fullscreen(self.window);
+            }
+            self.render();
+        }
+        text(self.status, &error.to_string());
+    }
+}
+fn choose_file(window: HWND, filter: &str) -> Option<PathBuf> {
+    pick_files(window, filter, false).ok()?.into_iter().next()
+}
+
+fn pick_files(window: HWND, filter: &str, multiple: bool) -> Result<Vec<PathBuf>> {
+    let mut path = Zeroizing::new(vec![0u16; if multiple { 65536 } else { 32768 }]);
+    let filter = wide(filter);
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = window;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = path.as_mut_ptr();
+    dialog.nMaxFile = path.len() as u32;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if multiple {
+        dialog.Flags |= OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+    }
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return if unsafe { CommDlgExtendedError() } == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(VaultError::Io)
+        };
+    }
+    parse_file_picker(&path)
+}
+
+fn parse_file_picker(path: &[u16]) -> Result<Vec<PathBuf>> {
+    let mut parts = path.split(|c| *c == 0).take_while(|part| !part.is_empty());
+    let first = PathBuf::from(std::ffi::OsString::from_wide(
+        parts.next().ok_or(VaultError::InvalidFormat)?,
+    ));
+    let files = parts
+        .map(|part| {
+            let name = PathBuf::from(std::ffi::OsString::from_wide(part));
+            if !matches!(
+                name.components().collect::<Vec<_>>().as_slice(),
+                [std::path::Component::Normal(_)]
+            ) {
+                return Err(VaultError::InvalidFormat);
+            }
+            Ok(first.join(name))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(if files.is_empty() { vec![first] } else { files })
 }
 fn dpapi_unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     super::dpapi::unprotect(blob)
 }
 
 unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if let Some(result) = theme::window_message(message, w, l) {
+        return result;
+    }
     if message == WM_ACTIVATEAPP && w == 0 || message == WM_WTSSESSION_CHANGE {
         MUST_LOCK.store(true, Ordering::SeqCst);
     }
@@ -267,10 +208,26 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 }
             }
             match message {
+                WM_GETMINMAXINFO => {
+                    let size = unsafe { &mut *(l as *mut MINMAXINFO) };
+                    size.ptMinTrackSize.x = 820;
+                    size.ptMinTrackSize.y = 580;
+                    return 0;
+                }
+                WM_SIZE if w != SIZE_MINIMIZED as usize => {
+                    app.render();
+                    app.resize_viewer();
+                    unsafe {
+                        InvalidateRect(window, std::ptr::null(), 0);
+                    }
+                    return 0;
+                }
                 WM_COMMAND => {
-                    if let Err(error) = app.command(w & 0xffff, window) {
-                        app.lock();
-                        text(app.status, &error.to_string());
+                    // EDIT notifications carry the field ID, not a button click.
+                    if w >> 16 == 0
+                        && let Err(error) = app.command(w & 0xffff, window)
+                    {
+                        app.report_error(error, matches!(w & 0xffff, 1..=3));
                     }
                     unsafe {
                         InvalidateRect(window, std::ptr::null(), 1);
@@ -284,37 +241,68 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                             InvalidateRect(window, std::ptr::null(), 1);
                         }
                     }
+                    app.poll_drive();
+                    match app.tick_import() {
+                        Ok(true) => unsafe {
+                            InvalidateRect(window, std::ptr::null(), 1);
+                        },
+                        Err(error) => app.report_error(error, false),
+                        Ok(false) => {}
+                    }
                     return 0;
+                }
+                WM_LBUTTONDOWN if app.begin_drag(l as i16 as i32, (l >> 16) as i16 as i32) => {
+                    return 0;
+                }
+                WM_MOUSEMOVE if app.drag_photo(l as i16 as i32, (l >> 16) as i16 as i32) => {
+                    unsafe {
+                        InvalidateRect(window, std::ptr::null(), 0);
+                    }
+                    return 0;
+                }
+                WM_CAPTURECHANGED => app.end_drag(),
+                WM_LBUTTONUP => {
+                    app.end_drag();
+                    if let Err(error) = app.click_tile(l as i16 as i32, (l >> 16) as i16 as i32) {
+                        app.report_error(error, false);
+                    }
+                    unsafe {
+                        InvalidateRect(window, std::ptr::null(), 1);
+                    }
+                    return 0;
+                }
+                WM_MOUSEWHEEL if app.wheel((w >> 16) as i16) => {
+                    unsafe {
+                        InvalidateRect(window, std::ptr::null(), 1);
+                    }
+                    return 0;
+                }
+                WM_SETFOCUS | WM_KILLFOCUS => unsafe {
+                    InvalidateRect(window, std::ptr::null(), 0);
+                },
+                NAVIGATION_KEY => {
+                    let key = w as u16;
+                    if let Some(id) = app.form_command(key) {
+                        if let Err(error) = app.command(id, window) {
+                            app.report_error(error, matches!(id, 1..=3));
+                        }
+                    } else {
+                        match app.navigation_key(key) {
+                            Ok(false) => return 0,
+                            Ok(true) => {}
+                            Err(error) => app.report_error(error, false),
+                        }
+                    }
+                    unsafe {
+                        InvalidateRect(window, std::ptr::null(), 1);
+                    }
+                    return 1;
                 }
                 WM_PAINT => {
                     let mut paint: PAINTSTRUCT = unsafe { std::mem::zeroed() };
                     let dc = unsafe { BeginPaint(window, &mut paint) };
-                    if !app.pixels.is_empty() {
-                        let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
-                        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                        info.bmiHeader.biWidth = app.width;
-                        info.bmiHeader.biHeight = -app.height;
-                        info.bmiHeader.biPlanes = 1;
-                        info.bmiHeader.biBitCount = 32;
-                        info.bmiHeader.biCompression = BI_RGB;
-                        unsafe {
-                            StretchDIBits(
-                                dc,
-                                24,
-                                300,
-                                app.width,
-                                app.height,
-                                0,
-                                0,
-                                app.width,
-                                app.height,
-                                app.pixels.as_ptr().cast(),
-                                &info,
-                                DIB_RGB_COLORS,
-                                SRCCOPY,
-                            );
-                        }
-                    }
+                    app.paint_shell(dc, &paint.rcPaint);
+                    app.paint_gallery(dc);
                     unsafe {
                         EndPaint(window, &paint);
                     }
@@ -349,7 +337,6 @@ pub fn run() {
             hInstance: instance,
             lpszClassName: class.as_ptr(),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_WINDOW + 1) as HBRUSH,
             ..std::mem::zeroed()
         };
         if RegisterClassW(&definition) == 0 {
@@ -358,11 +345,11 @@ pub fn run() {
         let window = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide("Slate — Private photos").as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            wide("Slate").as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            900,
+            1100,
             720,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -372,6 +359,7 @@ pub fn run() {
         if window.is_null() {
             return;
         }
+        theme::style_caption(window);
         // This debug-only mode uses a fresh synthetic temp vault for UI checks.
         // Release builds always keep screen-capture protection enabled.
         let smoke = cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-test");
@@ -408,91 +396,8 @@ pub fn run() {
             );
             child
         };
-        control(
-            "STATIC",
-            "Slate | Encrypted photos on this device",
-            0,
-            24,
-            20,
-            820,
-            24,
-            0,
-        );
-        control(
-            "STATIC",
-            "Passphrase (12+ characters). For recovery, enter a new passphrase.",
-            0,
-            24,
-            55,
-            820,
-            24,
-            0,
-        );
-        let pass = control(
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | (ES_PASSWORD as u32) | (ES_AUTOHSCROLL as u32),
-            24,
-            80,
-            820,
-            28,
-            100,
-        );
-        SendMessageW(pass, EM_SETLIMITTEXT, 1024, 0);
-        for (i, label) in [
-            "Create vault",
-            "Unlock",
-            "Recover",
-            "Lock",
-            "Import photo",
-            "Previous",
-            "Next",
-        ]
-        .iter()
-        .enumerate()
-        {
-            control(
-                "BUTTON",
-                label,
-                WS_TABSTOP,
-                24 + i as i32 * 118,
-                124,
-                110,
-                32,
-                i + 1,
-            );
-        }
-        let status = control(
-            "STATIC",
-            "Vault locked. Cloud upload and sync are disabled.",
-            0,
-            24,
-            170,
-            820,
-            40,
-            0,
-        );
-        control(
-            "STATIC",
-            "Recovery key (64 hex characters). Keep it separately; never share it.",
-            0,
-            24,
-            216,
-            820,
-            24,
-            0,
-        );
-        let recovery = control(
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL as u32),
-            24,
-            244,
-            820,
-            28,
-            101,
-        );
-        SendMessageW(recovery, EM_SETLIMITTEXT, 64, 0);
+        let title = control("STATIC", "", SS_NOPREFIX, 24, 20, 820, 32, 0);
+        let status = control("STATIC", "", SS_NOPREFIX, 24, 55, 820, 34, 0);
         let Some(local) = std::env::var_os("LOCALAPPDATA") else {
             DestroyWindow(window);
             return;
@@ -504,39 +409,87 @@ pub fn run() {
             // Keep the existing on-disk vault location across the rename.
             PathBuf::from(local).join("EtherealProject3D").join("Valt")
         };
+        let store = LocalVault::new(&root);
+        let (kind, message) = match store.unlock_kind() {
+            Ok(Some(kind)) => (Some(kind), "Unlock Slate to see your photos."),
+            Ok(None) => (None, "Set up your private photo vault."),
+            Err(_) => (
+                Some(UnlockKind::Passphrase),
+                "Slate could not read the existing vault header.",
+            ),
+        };
+        let heading_font = theme::ui_font(-25, FW_SEMIBOLD);
+        let key_font = theme::ui_font(-22, FW_NORMAL);
+        if !heading_font.is_null() {
+            SendMessageW(title, WM_SETFONT, heading_font as usize, 0);
+        }
+        let flow = Flow::new(kind, control);
+        if !key_font.is_null() {
+            flow.set_key_font(key_font);
+        }
+        text(status, message);
         let app = Box::new(RefCell::new(App {
-            store: LocalVault::new(&root),
+            store,
             root,
-            pass,
-            recovery,
             status,
-            ids: Vec::new(),
-            index: 0,
-            pixels: Zeroizing::new(Vec::new()),
-            width: 0,
-            height: 0,
+            title,
+            window,
+            flow,
+            gallery: gallery::Gallery::default(),
             was_unlocked: false,
         }));
+        app.borrow().render();
         let pointer = Box::into_raw(app);
         SetWindowLongPtrW(window, GWLP_USERDATA, pointer as isize);
         WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
-        SetTimer(window, 1, 1000, None);
+        SetTimer(window, 1, 100, None);
         ShowWindow(window, SW_SHOW);
         UpdateWindow(window);
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+            if message.message == WM_KEYDOWN
+                && SendMessageW(window, NAVIGATION_KEY, message.wParam, 0) != 0
+            {
+                continue;
+            }
             if IsDialogMessageW(window, &message) == 0 {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }
         drop(Box::from_raw(pointer));
+        if !heading_font.is_null() {
+            DeleteObject(heading_font);
+        }
+        if !key_font.is_null() {
+            DeleteObject(key_font);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_picker_keeps_single_and_multiple_paths() {
+        let parse = |value: &str| parse_file_picker(&value.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(
+            parse("C:\\photos\\one image.png\0\0").unwrap(),
+            vec![PathBuf::from("C:\\photos\\one image.png")]
+        );
+        assert_eq!(
+            parse("C:\\photos\0one image.png\0two.jpg\0\0").unwrap(),
+            vec![
+                PathBuf::from("C:\\photos\\one image.png"),
+                PathBuf::from("C:\\photos\\two.jpg")
+            ]
+        );
+        assert_eq!(
+            parse("C:\\photos\0..\\outside.jpg\0\0"),
+            Err(VaultError::InvalidFormat)
+        );
+    }
     #[test]
     fn png_round_trip_through_device_protection_and_persistence() {
         let root = std::env::temp_dir().join(format!(

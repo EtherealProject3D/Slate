@@ -78,6 +78,7 @@ fn persistence_and_path_validation() {
         std::env::temp_dir().join(format!("slate-test-{}", hex(&random_secret().unwrap()[..])));
     let mut local = LocalVault::new(&root);
     let recovery = local.create(PASS, &DEVICE).unwrap();
+    assert_eq!(local.unlock_kind().unwrap(), Some(UnlockKind::Passphrase));
     assert!(local.create(PASS, &DEVICE).is_err()); // Never overwrite an existing vault.
     local.unlock(PASS, &DEVICE).unwrap();
     let id = local.import("fixture.png", b"test pixels").unwrap();
@@ -98,6 +99,50 @@ fn persistence_and_path_validation() {
 }
 
 #[test]
+fn pin_vault_keeps_photos_through_recovery() {
+    let root = std::env::temp_dir().join(format!(
+        "slate-pin-test-{}",
+        hex(&random_secret().unwrap()[..])
+    ));
+    let mut local = LocalVault::new(&root);
+    assert_eq!(local.unlock_kind().unwrap(), None);
+    for invalid in [&b"123"[..], &b"12345"[..], &b"12x4"[..]] {
+        assert_eq!(
+            local.create_with(UnlockKind::Pin, invalid, &DEVICE),
+            Err(VaultError::InvalidPin)
+        );
+    }
+    let recovery = local
+        .create_with(UnlockKind::Pin, b"0246", &DEVICE)
+        .unwrap();
+    assert_eq!(local.unlock_kind().unwrap(), Some(UnlockKind::Pin));
+    let id = local.import("pin-fixture.png", b"test pixels").unwrap();
+    local.vault.lock();
+    assert_eq!(
+        local.unlock(b"0247", &DEVICE),
+        Err(VaultError::Authentication)
+    );
+    assert_eq!(
+        local.unlock(b"0246", &[9; 32]),
+        Err(VaultError::Authentication)
+    );
+    local.unlock(b"0246", &DEVICE).unwrap();
+    assert_eq!(&*local.read(&id).unwrap().bytes, b"test pixels");
+    let rotated = local
+        .recover_with(recovery.as_bytes(), UnlockKind::Pin, b"8102", &[9; 32])
+        .unwrap();
+    assert_ne!(recovery, rotated);
+    assert_eq!(local.unlock_kind().unwrap(), Some(UnlockKind::Pin));
+    assert_eq!(
+        local.unlock(b"0246", &DEVICE),
+        Err(VaultError::Authentication)
+    );
+    local.unlock(b"8102", &[9; 32]).unwrap();
+    assert_eq!(&*local.read(&id).unwrap().bytes, b"test pixels");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn policy_and_hostile_formats() {
     assert!(matches!(
         Vault::create(b"1234", &DEVICE),
@@ -111,4 +156,51 @@ fn policy_and_hostile_formats() {
     assert!(vault.import("x", &[]).is_err());
     assert!(vault.import(&"x".repeat(256), b"pixels").is_err());
     assert!(vault.import("x", &vec![0; MAX_MEDIA + 1]).is_err());
+}
+
+#[test]
+fn album_catalog_encrypts_names_and_preserves_membership() {
+    let root = std::env::temp_dir().join(format!(
+        "slate-album-test-{}",
+        hex(&random_secret().unwrap()[..])
+    ));
+    let mut local = LocalVault::new(&root);
+    let recovery = local.create(PASS, &DEVICE).unwrap();
+    let one = local.import("first.png", b"first").unwrap();
+    let two = local.import("second.png", b"second").unwrap();
+    let unassigned = local.import("third.png", b"third").unwrap();
+    assert!(local.albums().unwrap().names().is_empty());
+    local.add_album("Private Weekend").unwrap();
+    assert!(matches!(
+        local.add_album("private weekend"),
+        Err(VaultError::DuplicateAlbum)
+    ));
+    let catalog = local
+        .move_to_album(&[one.clone(), two.clone()], Some(0))
+        .unwrap();
+    assert_eq!(catalog.album_for(&one), Some(0));
+    assert_eq!(catalog.album_for(&two), Some(0));
+    assert_eq!(catalog.album_for(&unassigned), None);
+    let file = root.join("albums.vcat");
+    let mut encrypted = std::fs::read(&file).unwrap();
+    let name = b"Private Weekend";
+    assert!(!encrypted.windows(name.len()).any(|bytes| bytes == name));
+    local.vault.lock();
+    assert!(matches!(local.albums(), Err(VaultError::Locked)));
+    let mut reopened = LocalVault::new(&root);
+    reopened
+        .recover(recovery.as_bytes(), b"a new long passphrase", &[3; 32])
+        .unwrap();
+    assert_eq!(reopened.albums().unwrap().names(), ["Private Weekend"]);
+    assert_eq!(reopened.albums().unwrap().album_for(&one), Some(0));
+    reopened
+        .move_to_album(std::slice::from_ref(&one), None)
+        .unwrap();
+    assert_eq!(reopened.albums().unwrap().album_for(&one), None);
+    assert_eq!(reopened.albums().unwrap().album_for(&two), Some(0));
+    assert_eq!(&*reopened.read(&one).unwrap().bytes, b"first");
+    encrypted[0] ^= 1;
+    std::fs::write(file, encrypted).unwrap();
+    assert!(matches!(reopened.albums(), Err(VaultError::Authentication)));
+    std::fs::remove_dir_all(root).unwrap();
 }

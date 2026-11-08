@@ -7,7 +7,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use std::time::{Duration, Instant};
-pub use store::{LocalVault, read_bounded};
+pub use store::{AlbumCatalog, LocalVault, read_bounded};
 use zeroize::Zeroizing;
 pub const ABI_VERSION: u32 = 2;
 pub const MAX_MEDIA: usize = 20 * 1024 * 1024;
@@ -15,6 +15,7 @@ pub const MAX_ENVELOPE: usize = MAX_MEDIA + 1024;
 pub const HEADER_LEN: usize = 184;
 const TIMEOUT: Duration = Duration::from_secs(300);
 const KEY_MAGIC: &[u8; 8] = b"VLTK0001";
+const PIN_MAGIC: &[u8; 8] = b"VLTP0001";
 const OBJECT_MAGIC: &[u8; 8] = b"VLTO0001";
 
 #[cfg(test)]
@@ -39,6 +40,10 @@ pub enum VaultError {
     InvalidFormat,
     TooLarge,
     WeakPassphrase,
+    InvalidPin,
+    InvalidAlbumName,
+    DuplicateAlbum,
+    AlbumLimit,
     Random,
     Io,
 }
@@ -53,6 +58,10 @@ impl std::fmt::Display for VaultError {
             Self::WeakPassphrase => {
                 "Use a passphrase of at least 12 characters (maximum 1024 bytes)."
             }
+            Self::InvalidPin => "Enter exactly four digits.",
+            Self::InvalidAlbumName => "Enter an album name of up to 120 bytes.",
+            Self::DuplicateAlbum => "An album already uses that name.",
+            Self::AlbumLimit => "This vault has reached its album limit.",
             Self::Random => "Secure randomness is unavailable.",
             Self::Io => "Unable to read or save vault data.",
         })
@@ -130,11 +139,39 @@ fn open(key: &[u8; 32], blob: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         .map(Zeroizing::new)
         .map_err(|_| VaultError::Authentication)
 }
-fn header_check(header: &[u8]) -> Result<()> {
-    if header.len() != HEADER_LEN || &header[..8] != KEY_MAGIC {
-        Err(VaultError::InvalidFormat)
-    } else {
-        Ok(())
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnlockKind {
+    Passphrase,
+    Pin,
+}
+
+impl UnlockKind {
+    fn from_header(header: &[u8]) -> Result<Self> {
+        if header.len() != HEADER_LEN {
+            return Err(VaultError::InvalidFormat);
+        }
+        match &header[..8] {
+            magic if magic == KEY_MAGIC => Ok(Self::Passphrase),
+            magic if magic == PIN_MAGIC => Ok(Self::Pin),
+            _ => Err(VaultError::InvalidFormat),
+        }
+    }
+
+    fn magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::Passphrase => KEY_MAGIC,
+            Self::Pin => PIN_MAGIC,
+        }
+    }
+
+    pub fn validate(self, credential: &[u8]) -> Result<()> {
+        match self {
+            Self::Passphrase => strong(credential),
+            Self::Pin if credential.len() == 4 && credential.iter().all(u8::is_ascii_digit) => {
+                Ok(())
+            }
+            Self::Pin => Err(VaultError::InvalidPin),
+        }
     }
 }
 fn slot_aad(prefix: &[u8], purpose: &[u8]) -> Vec<u8> {
@@ -170,10 +207,17 @@ pub struct Vault {
 }
 impl Vault {
     pub fn create(pass: &[u8], device: &[u8; 32]) -> Result<(Vec<u8>, Zeroizing<String>, Self)> {
-        strong(pass)?;
+        Self::create_with(UnlockKind::Passphrase, pass, device)
+    }
+    fn create_with(
+        kind: UnlockKind,
+        pass: &[u8],
+        device: &[u8; 32],
+    ) -> Result<(Vec<u8>, Zeroizing<String>, Self)> {
+        kind.validate(pass)?;
         let master = random_secret()?;
         let recovery = random_secret()?;
-        let mut header = KEY_MAGIC.to_vec();
+        let mut header = kind.magic().to_vec();
         header.extend_from_slice(&random::<16>()?);
         header.extend_from_slice(&random::<16>()?);
         let key = pass_key(pass, device, &header[24..40])?;
@@ -185,7 +229,7 @@ impl Vault {
         Ok((header, Zeroizing::new(hex(&recovery[..])), vault))
     }
     fn with_master(header: &[u8], master: Zeroizing<[u8; 32]>) -> Result<Self> {
-        header_check(header)?;
+        UnlockKind::from_header(header)?;
         let vault_id = header[8..24]
             .try_into()
             .map_err(|_| VaultError::InvalidFormat)?;
@@ -199,7 +243,9 @@ impl Vault {
     }
     pub fn unlock(&mut self, header: &[u8], pass: &[u8], device: &[u8; 32]) -> Result<()> {
         self.lock();
-        header_check(header)?;
+        if UnlockKind::from_header(header)? == UnlockKind::Pin {
+            UnlockKind::Pin.validate(pass)?;
+        }
         let key = pass_key(pass, device, &header[24..40])?;
         let plain = open(
             &key,
@@ -222,8 +268,17 @@ impl Vault {
         pass: &[u8],
         device: &[u8; 32],
     ) -> Result<(Vec<u8>, Zeroizing<String>, Self)> {
-        header_check(header)?;
-        strong(pass)?;
+        Self::recover_with(header, recovery, UnlockKind::Passphrase, pass, device)
+    }
+    fn recover_with(
+        header: &[u8],
+        recovery: &[u8],
+        kind: UnlockKind,
+        pass: &[u8],
+        device: &[u8; 32],
+    ) -> Result<(Vec<u8>, Zeroizing<String>, Self)> {
+        UnlockKind::from_header(header)?;
+        kind.validate(pass)?;
         let recovery = recovery_bytes(recovery)?;
         let master = open(
             &recovery,
@@ -231,7 +286,8 @@ impl Vault {
             &slot_aad(&header[..40], b"recovery"),
         )?;
         let new_recovery = random_secret()?;
-        let mut next = header[..24].to_vec();
+        let mut next = kind.magic().to_vec();
+        next.extend_from_slice(&header[8..24]);
         next.extend_from_slice(&random::<16>()?);
         let key = pass_key(pass, device, &next[24..40])?;
         let pw = seal(&key, &master, &slot_aad(&next, b"password"))?;

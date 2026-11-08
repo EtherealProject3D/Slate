@@ -24,7 +24,7 @@ master under new credential slots; photos do not need to be rewritten.
 
 | Offset | Bytes | Meaning |
 | --- | --- | --- |
-| 0 | 8 | `VLTK0001` (version, primitive and KDF policy) |
+| 0 | 8 | `VLTK0001` for passphrases or `VLTP0001` for four-digit Windows PINs |
 | 8 | 16 | Random vault ID |
 | 24 | 16 | Argon2id salt |
 | 40 | 72 | Password slot: nonce 24 + encrypted master 32 + tag 16 |
@@ -48,7 +48,8 @@ Data-key AAD is bytes 0..40 followed by ASCII `data-key`. Photo AAD is bytes 0..
 binding the object to its wrapped data key. Decrypted payload is filename byte length
 (u16 little endian), UTF-8 filename (at most 255 bytes), then media bytes (1..20 MiB).
 UI decoders accept JPEG/PNG only and enforce additional dimension limits. Entire
-media (including EXIF) stays encrypted. No thumbnails or video streaming exist yet.
+media (including EXIF) stays encrypted. Windows creates gallery thumbnails in
+memory while unlocked. Video streaming is deferred.
 
 Malformed/unknown versions, truncated/extended ciphertext, altered IDs, nonce or
 tags, wrong vaults and wrong keys are rejected before returning a decrypted photo.
@@ -65,8 +66,20 @@ passphrase. A recovery key bypasses a lost device factor with access to encrypte
 Creation never overwrites an existing header. Photo files publish only after full
 ciphertext writes; incomplete temporary ciphertext is ignored by enumeration.
 
-Cloud remains a later stage: a future user-scoped authorization broker and private
-object storage must only receive authenticated ciphertext with opaque identifiers.
+On Windows, `albums.vcat` is an authenticated catalog of album names and object
+membership, encrypted under the vault master with a separate album purpose and
+vault ID in its associated data. Mutations serialize through an advisory lock and
+replace the catalog atomically. Existing photos without membership appear in
+Main Album. Back up the encrypted catalog with the header and photo objects to
+preserve organization. Locking clears the catalog, thumbnails and viewer pixels
+from the Windows app's owned buffers.
+
+Windows can authorize a Google account in the system browser using a loopback
+callback, PKCE and a random state. It confirms the account and the My Drive
+folder before creating a folder or saving the destination. The authorization
+uses the per-file `drive.file` scope, and the account and folder ID are
+protected locally by DPAPI. Actual cloud storage remains a later stage and
+must only receive authenticated ciphertext with opaque identifiers.
 No server-held decryption key, plaintext preview, filename, EXIF or thumbnail is
 permitted. Authenticated manifests, rollback strategy, recovery export, key rotation,
 provider authorization and integration tests must precede upload enablement.

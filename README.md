@@ -6,7 +6,7 @@ Private Windows and Android photo vault. Product name **Slate**, private reposit
 ## Implemented
 
 - Shared Rust core: authenticated photo/filename encryption, independent per-photo
-  data keys, passphrase unlocking, recovery-key reset, explicit lock and 5-minute expiry.
+  data keys, PIN and passphrase unlocking, recovery-key reset, explicit lock and 5-minute expiry.
 - Windows native Win32 UI with user-scoped DPAPI device-factor protection, JPEG/PNG
   import, in-memory viewing, lock on app deactivation and workstation-session changes.
 - Android Compose UI with Keystore device-factor protection, JNI integration,
@@ -15,8 +15,9 @@ Private Windows and Android photo vault. Product name **Slate**, private reposit
   build/lint and emulator JNI/Keystore integration test in GitHub Actions.
 
 **Development software, not audited or ready for irreplaceable media.** Cloud
-uploads and sync are disabled. No cloud adapter or network permission exists.
-Video, albums, export, encrypted thumbnails, biometric unlock, recovery-kit export
+uploads and sync are disabled. Windows can authorize a Google account and save a
+Drive destination.
+Video, export, persistent thumbnails, biometric unlock, recovery-kit export
 and multi-device use are not implemented. Keep original photos and independent backups.
 
 ## Try the milestone
@@ -24,10 +25,39 @@ and multi-device use are not implemented. Keep original photos and independent b
 Run `cargo run -p slate-windows` with Rust 1.99 and MSVC build tools on Windows.
 Android build/install instructions are in [apps/android/README.md](apps/android/README.md).
 
-1. Enter a passphrase with at least 12 characters and create the vault.
+1. On Windows, choose and confirm a four-digit Slate PIN. An existing Windows
+   passphrase vault opens with its original passphrase. On Android, create your
+   vault with a passphrase of at least 12 characters.
 2. Record the 64-character random recovery key separately. It disappears on lock.
-3. Import a JPEG/PNG photo (up to 20 MiB, 8192 pixels per side, 32 million pixels).
-4. Lock, unlock with the passphrase, and view the photo without plaintext disk files.
+3. On Windows, choose **Connect Google Drive** or **Continue locally**.
+4. On Windows, open **All Photos**, **Main Album**, or create an album with
+   **New album**. Use **+ Add photos** to select up to 128 JPEG/PNG images
+   in a batch (20 MiB, 8192 pixels per side, and 32 million pixels per image).
+5. Click a thumbnail to open the viewer. Press **Left/Right** to browse,
+   scroll or press **+/−** to zoom, and drag a zoomed photo to pan.
+   **F11** toggles fullscreen. **Esc** exits fullscreen or returns to the gallery.
+
+To move photos together, open an album, choose **Select photos**, click the
+thumbnails you want, then choose **Move to album** and pick the destination.
+**All Photos** includes every photo. **Main Album** holds photos without a custom album.
+
+## Connect Google Drive on Windows
+
+1. In Google Cloud, create or select a project and enable the Google Drive API.
+2. Configure Google Auth Platform and add your Google account as a test user if
+   the app is external and in Testing. Create an OAuth client of type **Desktop
+   app** and download its JSON. Keep the JSON outside the checkout.
+3. In Slate, choose **Connect Google Drive**, then select the downloaded JSON.
+   Alternatively, save it as `google-oauth.json` in Slate's local data folder.
+4. Choose your Google account in the browser. Return to Slate to review the email
+   address and folder, then choose **Confirm destination**. Slate reuses an
+   existing app-created folder in My Drive when it finds exactly one. Otherwise
+   it creates **Slate Vault** after you confirm. Slate locks while you use the
+   browser, so enter your PIN again when you return to the library.
+
+Slate saves the account and folder ID locally. This connection sets a destination.
+Photo backup, sync, and restore require a later storage milestone.
+See [Google's desktop OAuth setup](https://developers.google.com/identity/protocols/oauth2/native-app).
 
 Android locks when the system picker backgrounds it. Unlock again to finish the
 selected import.
@@ -49,7 +79,9 @@ and recovery key remain valid across the rename.
 
 ## Recovery
 
-For recovery, enter the recovery key and a **new** passphrase, then choose Recover.
+On Windows, choose **Forgot PIN?** or **Forgot passphrase?**, then enter the
+recovery key and choose a new PIN or passphrase. On Android, enter the recovery
+key and a new passphrase, then choose Recover.
 Record the newly issued recovery key; the old key no longer opens the current
 header. Recovery needs the encrypted vault files; the key alone cannot restore
 deleted files or an uninstalled Android app. See [security](SECURITY.md).

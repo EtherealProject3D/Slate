@@ -2,7 +2,10 @@
 
 Stage 2 is a local development milestone, not a security audit or production release.
 Keep source originals and backups. Use synthetic/non-sensitive photos for testing.
-No cloud media or plaintext media is uploaded; no cloud adapter/network permission exists.
+No cloud media or plaintext media is uploaded. The Windows Google Drive
+connection uses the limited `drive.file` scope to look up the account and locate
+or create the confirmed folder. OAuth access tokens live in memory during setup.
+Windows DPAPI protects the saved account and folder ID.
 
 ## Implemented protections
 
@@ -10,10 +13,13 @@ No cloud media or plaintext media is uploaded; no cloud adapter/network permissi
   per-photo data keys wrapped by a random vault master key. Nonces are 24 random bytes.
 - Argon2id v0x13, 64 MiB, 3 passes, 1 lane derives the passphrase slot key using a
   random salt and a separate 32-byte device secret. Parameters are fixed by format v1;
-  untrusted files cannot request unbounded KDF work. Passphrases must be 12+ characters.
+  untrusted files cannot request unbounded KDF work. Passphrases must be 12+
+  characters. New Windows vaults use a four-digit PIN and a distinct header tag.
 - Device secret protected by user-scoped Windows DPAPI or Android Keystore AES-GCM.
   Keystore requires an unlocked device on API 28+; the app still requires its passphrase.
-  There is no biometric prompt or PIN-only unlock in this milestone.
+  Windows delays further PIN attempts for 30 seconds after five failures in the
+  running app. Restarting resets that delay. Anyone who obtains the device
+  factor and encrypted header can try the 10,000 PINs offline.
 - Separate random 256-bit recovery key wraps the same master key without the
   device factor. Recovery can replace a lost device factor and rotates both slots.
 - Versioned bounded binary parsing; authenticated object/vault IDs and key slots;

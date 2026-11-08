@@ -5,6 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod albums;
+pub use albums::AlbumCatalog;
+
 /// Only ciphertext is persisted. Use an app-private directory, never a sync folder.
 pub struct LocalVault {
     pub vault: Vault,
@@ -21,12 +24,28 @@ impl LocalVault {
         self.root.join("vault.header").exists()
     }
     pub fn create(&mut self, pass: &[u8], device: &[u8; 32]) -> Result<Zeroizing<String>> {
+        self.create_with(UnlockKind::Passphrase, pass, device)
+    }
+    pub fn create_with(
+        &mut self,
+        kind: UnlockKind,
+        pass: &[u8],
+        device: &[u8; 32],
+    ) -> Result<Zeroizing<String>> {
         self.vault.lock();
         fs::create_dir_all(&self.root)?;
-        let (header, recovery, vault) = Vault::create(pass, device)?;
+        let (header, recovery, vault) = Vault::create_with(kind, pass, device)?;
         write_new(&self.root.join("vault.header"), &header)?;
         self.vault = vault;
         Ok(recovery)
+    }
+    pub fn unlock_kind(&self) -> Result<Option<UnlockKind>> {
+        let path = self.root.join("vault.header");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let header = read_bounded(&path, HEADER_LEN)?;
+        UnlockKind::from_header(&header).map(Some)
     }
     pub fn unlock(&mut self, pass: &[u8], device: &[u8; 32]) -> Result<()> {
         self.vault.lock();
@@ -39,9 +58,18 @@ impl LocalVault {
         pass: &[u8],
         device: &[u8; 32],
     ) -> Result<Zeroizing<String>> {
+        self.recover_with(recovery, UnlockKind::Passphrase, pass, device)
+    }
+    pub fn recover_with(
+        &mut self,
+        recovery: &[u8],
+        kind: UnlockKind,
+        pass: &[u8],
+        device: &[u8; 32],
+    ) -> Result<Zeroizing<String>> {
         self.vault.lock();
         let header = read_bounded(&self.root.join("vault.header"), HEADER_LEN)?;
-        let (next, recovery, vault) = Vault::recover(&header, recovery, pass, device)?;
+        let (next, recovery, vault) = Vault::recover_with(&header, recovery, kind, pass, device)?;
         let temp = self.root.join(format!("{}.tmp", hex(&random::<16>()?)));
         write_new(&temp, &next)?;
         fs::rename(temp, self.root.join("vault.header"))?;

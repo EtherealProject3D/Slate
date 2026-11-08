@@ -1,0 +1,505 @@
+use std::{
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use slate_core::{hex, random_secret, read_bounded};
+use ureq::{Agent, Body, http::Response};
+use zeroize::{Zeroize, Zeroizing};
+
+type DriveResult<T> = Result<T, &'static str>;
+const SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const TOKEN: &str = "https://oauth2.googleapis.com/token";
+const DRIVE: &str = "https://www.googleapis.com/drive/v3";
+const CALLBACK: &str = "/";
+const FOLDER: &str = "Slate Vault";
+const FOLDER_TYPE: &str = "application/vnd.google-apps.folder";
+const RECORD: &str = "drive-destination.dpapi";
+const REQUEST_FAILED: &str =
+    "Google Drive did not accept the request. Check the app's Google setup and try again.";
+
+#[derive(Deserialize)]
+struct Credentials {
+    installed: Client,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Client {
+    client_id: String,
+    client_secret: String,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.client_secret.zeroize();
+    }
+}
+
+impl Client {
+    pub(super) fn load(path: &Path) -> DriveResult<Self> {
+        let bytes = Zeroizing::new(
+            read_bounded(path, 8192)
+                .map_err(|_| "Choose the Desktop app OAuth JSON downloaded from Google Cloud.")?,
+        );
+        let Credentials { installed } = serde_json::from_slice(&bytes)
+            .map_err(|_| "That file is not a Google Desktop app OAuth JSON file.")?;
+        if !installed.client_id.ends_with(".apps.googleusercontent.com")
+            || installed.client_id.len() > 256
+            || installed.client_secret.is_empty()
+            || installed.client_secret.len() > 256
+        {
+            return Err("That file is missing a valid Google Desktop app client ID or secret.");
+        }
+        Ok(installed)
+    }
+}
+
+pub(super) struct SignIn {
+    listener: TcpListener,
+    verifier: Zeroizing<String>,
+    state: Zeroizing<String>,
+    redirect: String,
+    client: Client,
+}
+
+impl SignIn {
+    pub(super) fn start(client: Client) -> DriveResult<(Self, String)> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|_| "Could not open the local Google sign-in callback.")?;
+        listener.set_nonblocking(true).map_err(|_| REQUEST_FAILED)?;
+        let port = listener.local_addr().map_err(|_| REQUEST_FAILED)?.port();
+        let redirect = format!("http://127.0.0.1:{port}");
+        let verifier = Zeroizing::new(
+            URL_SAFE_NO_PAD.encode(random_secret().map_err(|_| REQUEST_FAILED)?.as_slice()),
+        );
+        let state = Zeroizing::new(
+            URL_SAFE_NO_PAD.encode(random_secret().map_err(|_| REQUEST_FAILED)?.as_slice()),
+        );
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let query = encode(&[
+            ("client_id", &client.client_id),
+            ("redirect_uri", &redirect),
+            ("response_type", "code"),
+            ("scope", SCOPE),
+            ("prompt", "select_account"),
+            ("state", &state),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ]);
+        Ok((
+            Self {
+                listener,
+                verifier,
+                state,
+                redirect,
+                client,
+            },
+            format!("{AUTH}?{query}"),
+        ))
+    }
+
+    pub(super) fn finish(self, canceled: &AtomicBool) -> DriveResult<Pending> {
+        let code = self.receive(canceled)?;
+        let agent: Agent = Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .max_redirects(0)
+            .build()
+            .into();
+        let form = Zeroizing::new(encode(&[
+            ("client_id", &self.client.client_id),
+            ("client_secret", &self.client.client_secret),
+            ("redirect_uri", &self.redirect),
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("code_verifier", &self.verifier),
+        ]));
+        let token: Token = decode(
+            agent
+                .post(TOKEN)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .send(form.as_str()),
+        )?;
+        if !token.scope.split_whitespace().any(|scope| scope == SCOPE)
+            || token.access_token.is_empty()
+        {
+            return Err("Grant Slate access to the Google Drive files it uses, then try again.");
+        }
+        let about: About = decode(
+            agent
+                .get(format!("{DRIVE}/about"))
+                .query("fields", "user(emailAddress,permissionId)")
+                .header("Authorization", format!("Bearer {}", token.access_token))
+                .call(),
+        )?;
+        if about.user.email_address.is_empty() || about.user.permission_id.is_empty() {
+            return Err("Google Drive did not identify the selected account.");
+        }
+        let folder = find_folder(&agent, &token)?;
+        Ok(Pending {
+            agent,
+            token,
+            user: about.user,
+            folder,
+        })
+    }
+
+    fn receive(&self, canceled: &AtomicBool) -> DriveResult<Zeroizing<String>> {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(180) && !canceled.load(Ordering::Relaxed) {
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    if let Some(code) = callback(&mut stream, &self.state) {
+                        return code;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(80));
+                }
+                Err(_) => return Err("Could not receive the Google sign-in response."),
+            }
+        }
+        Err("Google sign-in timed out or was canceled. Try again when ready.")
+    }
+}
+
+fn encode(params: &[(&str, &str)]) -> String {
+    form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(params)
+        .finish()
+}
+
+fn parse_callback(line: &str, expected_state: &str) -> Option<DriveResult<Zeroizing<String>>> {
+    let mut parts = line.split_ascii_whitespace();
+    if parts.next()? != "GET" {
+        return None;
+    }
+    let (path, query) = parts.next()?.split_once('?')?;
+    if path != CALLBACK || !matches!(parts.next()?, "HTTP/1.1" | "HTTP/1.0") {
+        return None;
+    }
+    let mut state = None;
+    let mut code = None;
+    let mut denied = false;
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "state" if state.is_none() => state = Some(value),
+            "code" if code.is_none() => code = Some(Zeroizing::new(value.into_owned())),
+            "state" | "code" => return None,
+            "error" => denied = true,
+            _ => {}
+        }
+    }
+    if state.as_deref() != Some(expected_state) {
+        return None;
+    }
+    if denied {
+        return Some(Err(
+            "Google sign-in was declined. You can retry or continue locally.",
+        ));
+    }
+    code.filter(|code| !code.is_empty()).map(Ok)
+}
+
+fn callback(stream: &mut TcpStream, state: &str) -> Option<DriveResult<Zeroizing<String>>> {
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout).ok()?;
+    stream.set_write_timeout(timeout).ok()?;
+    let mut line = Zeroizing::new(String::new());
+    BufReader::new((&mut *stream).take(8192))
+        .read_line(&mut line)
+        .ok()?;
+    let result = parse_callback(&line, state);
+    let (status, message) = match &result {
+        Some(Ok(_)) => (
+            "200 OK",
+            "Return to Slate to confirm your Google Drive account.",
+        ),
+        Some(Err(_)) => ("200 OK", "Google sign-in was declined. Return to Slate."),
+        None => (
+            "400 Bad Request",
+            "This sign-in response did not match Slate's request.",
+        ),
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{message}",
+        message.len()
+    );
+    result
+}
+
+#[derive(Deserialize)]
+struct Token {
+    access_token: String,
+    scope: String,
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+    }
+}
+
+#[derive(Deserialize)]
+struct About {
+    user: Account,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Account {
+    email_address: String,
+    permission_id: String,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct Folder {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Folders {
+    files: Vec<Folder>,
+    next_page_token: Option<String>,
+    #[serde(default)]
+    incomplete_search: bool,
+}
+
+fn decode<T: DeserializeOwned>(response: Result<Response<Body>, ureq::Error>) -> DriveResult<T> {
+    let mut response = response.map_err(|_| REQUEST_FAILED)?;
+    if !response.status().is_success() {
+        return Err(REQUEST_FAILED);
+    }
+    let bytes = Zeroizing::new(
+        response
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024)
+            .read_to_vec()
+            .map_err(|_| REQUEST_FAILED)?,
+    );
+    serde_json::from_slice(&bytes).map_err(|_| REQUEST_FAILED)
+}
+
+fn find_folder(agent: &Agent, token: &Token) -> DriveResult<Option<Folder>> {
+    let list: Folders = decode(agent.get(format!("{DRIVE}/files"))
+        .header("Authorization", format!("Bearer {}", token.access_token))
+        .query("q", "trashed = false and 'root' in parents and 'me' in owners and mimeType = 'application/vnd.google-apps.folder' and appProperties has { key='slate-vault' and value='1' }")
+        .query("spaces", "drive")
+        .query("fields", "files(id,name),nextPageToken,incompleteSearch")
+        .call())?;
+    if list.incomplete_search || list.next_page_token.is_some() || list.files.len() > 1 {
+        return Err(
+            "Slate could not identify one Drive vault folder. Review your Drive folders before trying again.",
+        );
+    }
+    Ok(list.files.into_iter().next())
+}
+
+pub(super) struct Pending {
+    agent: Agent,
+    token: Token,
+    user: Account,
+    folder: Option<Folder>,
+}
+
+impl Pending {
+    pub(super) fn summary(&self) -> String {
+        let (action, name) = self
+            .folder
+            .as_ref()
+            .map_or(("Create folder", FOLDER), |folder| {
+                ("Use existing folder", folder.name.as_str())
+            });
+        format!(
+            "Google account: {}\r\n{action}: My Drive / {}",
+            display_name(&self.user.email_address),
+            display_name(name),
+        )
+    }
+
+    pub(super) fn confirm(self, root: &Path) -> DriveResult<String> {
+        if find_folder(&self.agent, &self.token)? != self.folder {
+            return Err("The Drive destination changed. Connect again to review it.");
+        }
+        let folder = match self.folder {
+            Some(folder) => folder,
+            None => decode(
+                self.agent
+                    .post(format!("{DRIVE}/files"))
+                    .header(
+                        "Authorization",
+                        format!("Bearer {}", self.token.access_token),
+                    )
+                    .query("fields", "id,name")
+                    .send_json(serde_json::json!({
+                        "name": FOLDER,
+                        "mimeType": FOLDER_TYPE,
+                        "appProperties": { "slate-vault": "1" }
+                    })),
+            )?,
+        };
+        let destination = Destination {
+            account: self.user,
+            folder,
+        };
+        destination.save(root)?;
+        Ok(destination.summary())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Destination {
+    account: Account,
+    folder: Folder,
+}
+
+impl Destination {
+    fn summary(&self) -> String {
+        format!(
+            "Saved Drive destination: {}\r\nMy Drive / {}",
+            display_name(&self.account.email_address),
+            display_name(&self.folder.name),
+        )
+    }
+
+    fn save(&self, root: &Path) -> DriveResult<()> {
+        let error = "Could not save the Google Drive destination on this PC.";
+        let bytes = Zeroizing::new(serde_json::to_vec(self).map_err(|_| error)?);
+        let encrypted = crate::dpapi::protect(&bytes).map_err(|_| error)?;
+        let temp = root.join(format!(
+            "{}.drive.tmp",
+            hex(&random_secret().map_err(|_| error)?[..16])
+        ));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|_| error)?;
+        let written = file.write_all(&encrypted).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&temp, root.join(RECORD)));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result.map_err(|_| error)
+    }
+}
+
+fn display_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+pub(super) fn saved_destination(root: &Path) -> DriveResult<Option<String>> {
+    let error = "Could not read the saved Google Drive destination on this PC.";
+    let path = root.join(RECORD);
+    if !path.try_exists().map_err(|_| error)? {
+        return Ok(None);
+    }
+    let encrypted = read_bounded(&path, 4096).map_err(|_| error)?;
+    let bytes = crate::dpapi::unprotect(&encrypted).map_err(|_| error)?;
+    let destination: Destination = serde_json::from_slice(&bytes).map_err(|_| error)?;
+    Ok(Some(destination.summary()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_rejects_wrong_state_path_and_duplicates() {
+        for line in [
+            "GET /?state=wrong&code=abc HTTP/1.1",
+            "GET /other?state=expected&code=abc HTTP/1.1",
+            "GET /?state=expected&code=abc&code=def HTTP/1.1",
+        ] {
+            assert!(parse_callback(line, "expected").is_none());
+        }
+        let code = parse_callback("GET /?state=expected&code=abc%2Fdef HTTP/1.1", "expected")
+            .unwrap()
+            .unwrap();
+        assert_eq!(code.as_str(), "abc/def");
+        assert!(
+            parse_callback(
+                "GET /?state=expected&error=access_denied HTTP/1.1",
+                "expected"
+            )
+            .unwrap()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sign_in_uses_pkce_and_only_per_file_access() {
+        let (sign_in, url) = SignIn::start(Client {
+            client_id: "test.apps.googleusercontent.com".into(),
+            client_secret: "synthetic-client-secret".into(),
+        })
+        .unwrap();
+        let (endpoint, query) = url.split_once('?').unwrap();
+        assert_eq!(endpoint, AUTH);
+        let params: std::collections::HashMap<_, _> =
+            form_urlencoded::parse(query.as_bytes()).collect();
+        assert_eq!(params["scope"], SCOPE);
+        assert_eq!(params["prompt"], "select_account");
+        assert_eq!(params["redirect_uri"], sign_in.redirect);
+        assert_eq!(params["state"], sign_in.state.as_str());
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(
+            params["code_challenge"],
+            URL_SAFE_NO_PAD.encode(Sha256::digest(sign_in.verifier.as_bytes()))
+        );
+        assert!(!url.contains("synthetic-client-secret"));
+    }
+
+    #[test]
+    fn confirmed_destination_is_protected_and_can_be_replaced() {
+        let root = std::env::temp_dir().join(format!(
+            "slate-drive-test-{}",
+            hex(&random_secret().unwrap()[..16])
+        ));
+        fs::create_dir(&root).unwrap();
+        assert_eq!(saved_destination(&root).unwrap(), None);
+        let mut destination = Destination {
+            account: Account {
+                email_address: "fixture@example.test".into(),
+                permission_id: "test-user".into(),
+            },
+            folder: Folder {
+                id: "test-id".into(),
+                name: "Slate Vault".into(),
+            },
+        };
+        destination.save(&root).unwrap();
+        let encrypted = fs::read(root.join(RECORD)).unwrap();
+        assert!(
+            !encrypted
+                .windows(20)
+                .any(|bytes| bytes == b"fixture@example.test")
+        );
+        assert_eq!(
+            saved_destination(&root).unwrap(),
+            Some(destination.summary())
+        );
+        destination.folder.name = "Different folder".into();
+        destination.save(&root).unwrap();
+        assert_eq!(
+            saved_destination(&root).unwrap(),
+            Some(destination.summary())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
