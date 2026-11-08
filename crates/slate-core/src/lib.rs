@@ -22,6 +22,17 @@ const OBJECT_MAGIC: &[u8; 8] = b"VLTO0001";
 mod tests {
     use super::*;
     #[test]
+    fn configurable_timeout_and_disabled_timeout() {
+        let (_, _, mut vault) = Vault::create(b"a long test passphrase", &[1; 32]).unwrap();
+        vault.set_timeout(1);
+        vault.session.as_mut().unwrap().touched = Instant::now() - Duration::from_secs(90);
+        assert!(!vault.is_unlocked());
+        let (_, _, mut vault) = Vault::create(b"a long test passphrase", &[1; 32]).unwrap();
+        vault.set_timeout(0);
+        vault.session.as_mut().unwrap().touched = Instant::now() - Duration::from_secs(7200);
+        assert!(vault.is_unlocked());
+    }
+    #[test]
     fn expired_session_drops_access() {
         let (_, _, mut vault) = Vault::create(b"a long test passphrase", &[1; 32]).unwrap();
         vault.session.as_mut().unwrap().touched = Instant::now() - TIMEOUT;
@@ -200,6 +211,7 @@ struct Session {
     master: Zeroizing<[u8; 32]>,
     vault_id: [u8; 16],
     touched: Instant,
+    timeout: Option<Duration>,
 }
 #[derive(Default)]
 pub struct Vault {
@@ -238,6 +250,7 @@ impl Vault {
                 master,
                 vault_id,
                 touched: Instant::now(),
+                timeout: Some(TIMEOUT),
             }),
         })
     }
@@ -308,6 +321,16 @@ impl Vault {
     pub fn lock(&mut self) {
         self.session = None;
     }
+    pub fn set_timeout(&mut self, minutes: u32) {
+        if let Some(session) = &mut self.session {
+            session.timeout = (minutes != 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+        }
+        self.expire();
+    }
+    pub fn touch(&mut self) {
+        self.expire();
+        if let Some(session) = &mut self.session { session.touched = Instant::now(); }
+    }
     pub fn is_unlocked(&mut self) -> bool {
         self.expire();
         self.session.is_some()
@@ -316,7 +339,7 @@ impl Vault {
         if self
             .session
             .as_ref()
-            .is_some_and(|s| s.touched.elapsed() >= TIMEOUT)
+            .is_some_and(|s| s.timeout.is_some_and(|timeout| s.touched.elapsed() >= timeout))
         {
             self.lock();
         }
