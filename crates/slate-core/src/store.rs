@@ -151,6 +151,55 @@ impl LocalVault {
         Ok(true)
     }
 
+    /// Move a photo to the encrypted Recently Deleted area without changing its
+    /// encrypted bytes or its album membership. Does not delete cloud backups.
+    pub fn trash_photo(&mut self, id: &str) -> Result<()> {
+        if !self.vault.is_unlocked() { return Err(VaultError::Locked); }
+        if !valid_id(id) { return Err(VaultError::InvalidFormat); }
+        // Authenticate before moving, so corrupted objects are not silently archived.
+        let _ = self.encrypted_object(id)?;
+        let trash = self.root.join("recently-deleted");
+        fs::create_dir_all(&trash)?;
+        let target = trash.join(format!("{id}.vobj"));
+        if target.try_exists()? { return Err(VaultError::InvalidFormat); }
+        fs::rename(self.root.join(format!("{id}.vobj")), target)?;
+        Ok(())
+    }
+
+    /// List encrypted photos in Recently Deleted. The UI may calculate retention
+    /// from file metadata; no automatic deletion is performed by this method.
+    pub fn recently_deleted(&mut self) -> Result<Vec<String>> {
+        if !self.vault.is_unlocked() { return Err(VaultError::Locked); }
+        let trash = self.root.join("recently-deleted");
+        if !trash.try_exists()? { return Ok(Vec::new()); }
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(trash)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(id) = name.strip_suffix(".vobj") && valid_id(id) {
+                if ids.len() >= 10_000 { return Err(VaultError::TooLarge); }
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Restore an encrypted photo from Recently Deleted to its original vault.
+    pub fn restore_trashed_photo(&mut self, id: &str) -> Result<()> {
+        if !self.vault.is_unlocked() { return Err(VaultError::Locked); }
+        if !valid_id(id) { return Err(VaultError::InvalidFormat); }
+        let source = self.root.join("recently-deleted").join(format!("{id}.vobj"));
+        let blob = read_bounded(&source, MAX_ENVELOPE)?;
+        if blob.len() < 40 || hex(&blob[24..40]) != id { return Err(VaultError::Authentication); }
+        let _ = self.vault.decrypt(&blob)?;
+        let target = self.root.join(format!("{id}.vobj"));
+        if target.try_exists()? { return Err(VaultError::InvalidFormat); }
+        fs::rename(source, target)?;
+        Ok(())
+    }
+
     pub fn read(&mut self, id: &str) -> Result<Photo> {
         if !valid_id(id) {
             return Err(VaultError::InvalidFormat);
@@ -253,6 +302,25 @@ mod cloud_export_tests {
         assert!(!original.exists());
         store.vault.lock();
         assert!(matches!(store.restore_encrypted_object(&id, &blob), Err(VaultError::Locked)));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn trash_and_restore_preserve_ciphertext_and_album_membership() {
+        let root = std::env::temp_dir().join(format!("slate-trash-{}", hex(&random::<16>().unwrap())));
+        let mut store = LocalVault::new(&root);
+        store.create(b"synthetic test passphrase", &[8u8; 32]).unwrap();
+        let id = store.import("photo.png", b"synthetic photo").unwrap();
+        store.add_album("Vacation").unwrap();
+        store.move_to_album(&[id.clone()], Some(0)).unwrap();
+        let blob = store.encrypted_object(&id).unwrap();
+        store.trash_photo(&id).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.recently_deleted().unwrap(), vec![id.clone()]);
+        assert!(store.trash_photo(&id).is_err());
+        store.restore_trashed_photo(&id).unwrap();
+        assert!(store.recently_deleted().unwrap().is_empty());
+        assert_eq!(store.encrypted_object(&id).unwrap(), blob);
+        assert_eq!(store.albums().unwrap().album_for(&id), Some(0));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
