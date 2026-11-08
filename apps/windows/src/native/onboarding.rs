@@ -704,14 +704,22 @@ impl App {
     }
 
     fn begin_drive(&mut self, window: HWND) -> std::result::Result<(), &'static str> {
-        let configured = self.root.join("google-oauth.json");
-        let path = if configured.is_file() {
-            configured
-        } else {
-            choose_file(window, "Google Desktop OAuth JSON (*.json)\0*.json\0\0")
-                .ok_or("Choose a Google Desktop app OAuth JSON file, or continue locally.")?
+        let client = match drive::Client::load_saved(&self.root)? {
+            Some(client) => client,
+            None => {
+                let configured = self.root.join("google-oauth.json");
+                let path = if configured.is_file() {
+                    configured
+                } else {
+                    choose_file(window, "Google Desktop OAuth JSON (*.json)\0*.json\0\0")
+                        .ok_or("Choose a Google Desktop app OAuth JSON file, or continue locally.")?
+                };
+                let client = drive::Client::load(&path)?;
+                client.save(&self.root)?;
+                client
+            }
         };
-        let (sign_in, url) = drive::SignIn::start(drive::Client::load(&path)?)?;
+        let (sign_in, url) = drive::SignIn::start(client)?;
         let opened = unsafe {
             ShellExecuteW(
                 window,
