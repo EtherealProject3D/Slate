@@ -200,6 +200,36 @@ impl LocalVault {
         Ok(())
     }
 
+    /// Export a decrypted original only to a new file. Never overwrite user files.
+    /// The destination is outside Slate's encrypted vault; callers must warn users.
+    pub fn export_photo(&mut self, id: &str, destination: &Path) -> Result<()> {
+        let photo = self.read(id)?;
+        write_new(destination, &photo.bytes)
+    }
+
+    /// Permanently delete an item from Recently Deleted, never from the active vault.
+    pub fn permanently_delete_trashed(&mut self, id: &str) -> Result<()> {
+        if !self.vault.is_unlocked() { return Err(VaultError::Locked); }
+        if !valid_id(id) { return Err(VaultError::InvalidFormat); }
+        let path = self.root.join("recently-deleted").join(format!("{id}.vobj"));
+        let blob = read_bounded(&path, MAX_ENVELOPE)?;
+        if blob.len() < 40 || hex(&blob[24..40]) != id {
+            return Err(VaultError::Authentication);
+        }
+        let _verified = self.vault.decrypt(&blob)?;
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    /// Return the age of a trashed object for a 30-day retention display.
+    /// Does not silently remove data if the filesystem clock is unavailable.
+    pub fn trashed_age(&mut self, id: &str) -> Result<std::time::Duration> {
+        if !self.vault.is_unlocked() { return Err(VaultError::Locked); }
+        if !valid_id(id) { return Err(VaultError::InvalidFormat); }
+        let modified = fs::metadata(self.root.join("recently-deleted").join(format!("{id}.vobj")))?.modified()?;
+        Ok(std::time::SystemTime::now().duration_since(modified).unwrap_or_default())
+    }
+
     pub fn read(&mut self, id: &str) -> Result<Photo> {
         if !valid_id(id) {
             return Err(VaultError::InvalidFormat);
@@ -302,6 +332,25 @@ mod cloud_export_tests {
         assert!(!original.exists());
         store.vault.lock();
         assert!(matches!(store.restore_encrypted_object(&id, &blob), Err(VaultError::Locked)));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn export_and_permanent_delete_do_not_overwrite_or_touch_active_objects() {
+        let root = std::env::temp_dir().join(format!("slate-export-{}", hex(&random::<16>().unwrap())));
+        let mut store = LocalVault::new(&root);
+        store.create(b"synthetic test passphrase", &[8u8; 32]).unwrap();
+        let id = store.import("photo.png", b"synthetic photo").unwrap();
+        let destination = root.join("export.png");
+        store.export_photo(&id, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"synthetic photo");
+        assert!(store.export_photo(&id, &destination).is_err());
+        assert!(store.permanently_delete_trashed(&id).is_err());
+        assert_eq!(store.list().unwrap(), vec![id.clone()]);
+        store.trash_photo(&id).unwrap();
+        assert!(store.trashed_age(&id).unwrap().as_secs() < 60);
+        store.permanently_delete_trashed(&id).unwrap();
+        assert!(store.recently_deleted().unwrap().is_empty());
+        assert!(store.list().unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
