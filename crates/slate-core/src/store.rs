@@ -387,6 +387,7 @@ mod cloud_export_tests {
         assert_eq!(store.list().unwrap(), vec![id.clone()]);
         store.trash_photo(&id).unwrap();
         assert!(store.trashed_age(&id).unwrap().as_secs() < 60);
+        assert_eq!(store.purge_expired_trash().unwrap(), 0);
         store.permanently_delete_trashed(&id).unwrap();
         assert!(store.recently_deleted().unwrap().is_empty());
         assert!(store.list().unwrap().is_empty());
