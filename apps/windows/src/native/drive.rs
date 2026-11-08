@@ -25,6 +25,7 @@ const FOLDER: &str = "Slate Vault";
 const FOLDER_TYPE: &str = "application/vnd.google-apps.folder";
 const RECORD: &str = "drive-destination.dpapi";
 const CLIENT_RECORD: &str = "drive-oauth-client.dpapi";
+const TOKEN_RECORD: &str = "drive-refresh-token.dpapi";
 const REQUEST_FAILED: &str =
     "Google Drive did not accept the request. Check the app's Google setup and try again.";
 
@@ -131,7 +132,8 @@ impl SignIn {
             ("redirect_uri", &redirect),
             ("response_type", "code"),
             ("scope", SCOPE),
-            ("prompt", "select_account"),
+            ("prompt", "consent"),
+            ("access_type", "offline"),
             ("state", &state),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
@@ -281,12 +283,16 @@ fn callback(stream: &mut TcpStream, state: &str) -> Option<DriveResult<Zeroizing
 #[derive(Deserialize)]
 struct Token {
     access_token: String,
+    #[serde(default)]
     scope: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
 }
 
 impl Drop for Token {
     fn drop(&mut self) {
         self.access_token.zeroize();
+        if let Some(token) = &mut self.refresh_token { token.zeroize(); }
     }
 }
 
@@ -348,6 +354,79 @@ fn find_folder(agent: &Agent, token: &Token) -> DriveResult<Option<Folder>> {
     Ok(list.files.into_iter().next())
 }
 
+#[derive(Serialize, Deserialize)]
+struct SavedRefresh {
+    client_id: String,
+    account_id: String,
+    token: String,
+}
+impl Drop for SavedRefresh {
+    fn drop(&mut self) { self.token.zeroize(); }
+}
+fn saved_refresh(root: &Path) -> DriveResult<Option<SavedRefresh>> {
+    let path = root.join(TOKEN_RECORD);
+    if !path.try_exists().map_err(|_| "Could not access saved Google authorization.")? {
+        return Ok(None);
+    }
+    let encrypted = read_bounded(&path, 16384).map_err(|_| "Could not read saved Google authorization.")?;
+    let plain = Zeroizing::new(crate::dpapi::unprotect(&encrypted)
+        .map_err(|_| "Could not unlock saved Google authorization on this PC.")?);
+    serde_json::from_slice(&plain).map(Some).map_err(|_| "Saved Google authorization is invalid.")
+}
+fn save_refresh(root: &Path, client_id: &str, account_id: &str, token: &str) -> DriveResult<()> {
+    let error = "Could not securely save Google authorization.";
+    let saved = SavedRefresh { client_id: client_id.into(), account_id: account_id.into(), token: token.into() };
+    let bytes = Zeroizing::new(serde_json::to_vec(&saved).map_err(|_| error)?);
+    let encrypted = crate::dpapi::protect(&bytes).map_err(|_| error)?;
+    fs::create_dir_all(root).map_err(|_| error)?;
+    let temp = root.join("drive-refresh-token.tmp");
+    {
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&temp).map_err(|_| error)?;
+        file.write_all(&encrypted).and_then(|()| file.sync_all()).map_err(|_| error)?;
+    }
+    let target = root.join(TOKEN_RECORD);
+    if fs::rename(&temp, &target).is_err() {
+        let _ = fs::remove_file(&target);
+        fs::rename(&temp, &target).map_err(|_| error)?;
+    }
+    Ok(())
+}
+
+pub(super) fn has_saved_authorization(root: &Path) -> DriveResult<bool> {
+    Ok(saved_refresh(root)?.is_some())
+}
+
+pub(super) fn refresh(root: &Path, client: Client) -> DriveResult<Pending> {
+    let saved = saved_refresh(root)?.ok_or("No saved Google authorization. Connect again.")?;
+    if saved.client_id != client.client_id {
+        return Err("Google OAuth client changed. Reconnect to authorize the new client.");
+    }
+    let agent: Agent = Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(0)
+        .build().into();
+    let form = Zeroizing::new(encode(&[
+        ("client_id", &client.client_id),
+        ("client_secret", &client.client_secret),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &saved.token),
+    ]));
+    let token: Token = decode(agent.post(TOKEN)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(form.as_str()))
+        .map_err(|_| "Google authorization expired or was revoked. Reconnect Google Drive.")?;
+    if token.access_token.is_empty() { return Err("Google returned an empty access token. Reconnect Google Drive."); }
+    let about: About = decode(agent.get(format!("{DRIVE}/about"))
+        .query("fields", "user(emailAddress,permissionId)")
+        .header("Authorization", format!("Bearer {}", token.access_token))
+        .call())?;
+    if about.user.permission_id != saved.account_id {
+        return Err("Google account changed. Reconnect to review the destination.");
+    }
+    let folder = find_folder(&agent, &token)?;
+    Ok(Pending { agent, token, user: about.user, folder })
+}
+
 pub(super) struct Pending {
     agent: Agent,
     token: Token,
@@ -400,6 +479,11 @@ impl Pending {
             folder,
         };
         destination.save(root)?;
+        if let Some(refresh_token) = &self.token.refresh_token {
+            let client = Client::load_saved(root)?
+                .ok_or("Saved Google OAuth configuration is missing.")?;
+            save_refresh(root, &client.client_id, &destination.account.permission_id, refresh_token)?;
+        }
         if objects.is_empty() { return Ok(destination.summary()); }
         let mut uploaded = 0;
         let mut skipped = 0;
@@ -570,7 +654,8 @@ mod tests {
         let params: std::collections::HashMap<_, _> =
             form_urlencoded::parse(query.as_bytes()).collect();
         assert_eq!(params["scope"], SCOPE);
-        assert_eq!(params["prompt"], "select_account");
+        assert_eq!(params["prompt"], "consent");
+        assert_eq!(params["access_type"], "offline");
         assert_eq!(params["redirect_uri"], sign_in.redirect);
         assert_eq!(params["state"], sign_in.state.as_str());
         assert_eq!(params["code_challenge_method"], "S256");
