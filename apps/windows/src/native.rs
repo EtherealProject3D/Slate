@@ -286,6 +286,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                 }
                 WM_CAPTURECHANGED => app.end_drag(),
+                WM_RBUTTONUP => {
+                    if let Err(error) = app.photo_context_menu(l as i16 as i32, (l >> 16) as i16 as i32) {
+                        app.report_error(error, false);
+                    }
+                    unsafe { InvalidateRect(window, std::ptr::null(), 1); }
+                    return 0;
+                }
                 WM_LBUTTONUP => {
                     app.end_drag();
                     if let Err(error) = app.click_tile(l as i16 as i32, (l >> 16) as i16 as i32) {
