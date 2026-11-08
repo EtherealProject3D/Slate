@@ -479,10 +479,21 @@ impl Pending {
             folder,
         };
         destination.save(root)?;
+        let client = Client::load_saved(root)?
+            .ok_or("Saved Google OAuth configuration is missing.")?;
         if let Some(refresh_token) = &self.token.refresh_token {
-            let client = Client::load_saved(root)?
-                .ok_or("Saved Google OAuth configuration is missing.")?;
+            if refresh_token.is_empty() {
+                return Err("Google returned an empty refresh token. Reconnect Google Drive.");
+            }
             save_refresh(root, &client.client_id, &destination.account.permission_id, refresh_token)?;
+        } else {
+            let already_saved = saved_refresh(root)?.is_some_and(|saved|
+                saved.client_id == client.client_id
+                    && saved.account_id == destination.account.permission_id
+                    && !saved.token.is_empty());
+            if !already_saved {
+                return Err("Google did not issue a refresh token. Slate cannot remember this sign-in. Check Google OAuth consent configuration and reconnect.");
+            }
         }
         if objects.is_empty() { return Ok(destination.summary()); }
         let mut uploaded = 0;
