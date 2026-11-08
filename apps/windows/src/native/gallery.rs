@@ -327,6 +327,7 @@ impl App {
     }
 
     fn reload_albums(&mut self) -> Result<()> {
+        let _expired = self.store.purge_expired_trash()?;
         self.gallery.catalog = self.store.albums()?;
         self.gallery.all = self.store.list()?;
         self.gallery.all.sort_by_cached_key(|id| {
@@ -400,6 +401,7 @@ impl App {
     }
 
     fn open_trash(&mut self) -> Result<()> {
+        let _expired = self.store.purge_expired_trash()?;
         self.gallery.ids = self.store.recently_deleted()?;
         self.gallery.page = 0;
         self.gallery.selecting = true;
