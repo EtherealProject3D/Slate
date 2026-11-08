@@ -103,7 +103,7 @@ impl App {
         self.lock_pixels();
         self.clear_fields();
         match self.flow.screen {
-            screen if screen.is_library() => self.page(
+            screen if screen.is_library() || screen == Screen::Settings => self.page(
                 Screen::Unlock,
                 interrupted.as_deref().unwrap_or("Vault locked."),
             ),
@@ -123,7 +123,7 @@ impl App {
             42 if self.flow.screen == Screen::Settings => { self.security.lock_on_minimize = !self.security.lock_on_minimize; self.save_security(); },
             1..=3 => self.authenticate(id)?,
             28..=38 => self.keypad(id)?,
-            4 if self.flow.screen.is_library() => self.lock(),
+            4 if self.flow.screen.is_library() || self.flow.screen == Screen::Settings => self.lock(),
             8..=14 => self.onboarding_command(id, window),
             _ => self.gallery_command(id)?,
         }
