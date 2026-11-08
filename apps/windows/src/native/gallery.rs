@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use slate_core::AlbumCatalog;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_ADD, VK_DOWN, VK_ESCAPE, VK_F11,
+    GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F11,
     VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SPACE, VK_SUBTRACT, VK_UP,
 };
 
@@ -593,6 +593,48 @@ impl App {
         self.activate_tile(slot)
     }
 
+    pub(super) fn photo_context_menu(&mut self, x: i32, y: i32) -> Result<()> {
+        if self.gallery.busy() || !matches!(self.flow.screen, Screen::Photos | Screen::Trash) { return Ok(()); }
+        let area = layout::bounds(self.window);
+        let Some(slot) = (0..PAGE).find(|slot| {
+            let tile = Gallery::tile(area, *slot, self.flow.screen);
+            x >= tile.left && x < tile.right && y >= tile.top && y < tile.bottom
+        }) else { return Ok(()); };
+        let index = self.gallery.page * PAGE + slot;
+        let Some(id) = self.gallery.ids.get(index).cloned() else { return Ok(()); };
+        if !self.gallery.selection.contains(&id) {
+            self.gallery.selection.clear();
+            self.gallery.selection.insert(id);
+        }
+        self.gallery.selecting = true;
+        self.gallery.focused_tile = Some(slot);
+        self.render();
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() { return Ok(()); }
+            let is_trash = self.flow.screen == Screen::Trash;
+            if is_trash {
+                AppendMenuW(menu, MF_STRING, 47, wide("Restore").as_ptr());
+                AppendMenuW(menu, MF_STRING, 48, wide("Delete permanently...").as_ptr());
+            } else {
+                AppendMenuW(menu, MF_STRING, 44, wide("Export original...").as_ptr());
+                AppendMenuW(menu, MF_STRING, 45, wide("Move to Recently Deleted...").as_ptr());
+            }
+            let mut point = POINT { x, y };
+            ClientToScreen(self.window, &mut point);
+            let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, self.window, std::ptr::null()) as usize;
+            DestroyMenu(menu);
+            match choice {
+                44 => self.export_selected()?,
+                45 => self.trash_selected()?,
+                47 => self.restore_selected()?,
+                48 => self.delete_selected_forever()?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn activate_tile(&mut self, slot: usize) -> Result<()> {
         if !matches!(self.flow.screen, Screen::Photos | Screen::Trash) {
             let index = self.gallery.album_page * ALBUM_PAGE + slot;
@@ -881,8 +923,22 @@ impl App {
 
     fn grid_key(&mut self, key: u16) -> Result<bool> {
         let screen = self.flow.screen;
+        if key == VK_DELETE && matches!(screen, Screen::Photos | Screen::Trash) {
+            if self.gallery.selection.is_empty() {
+                if let Some(slot) = self.gallery.focused_tile {
+                    if let Some(id) = self.gallery.ids.get(self.gallery.page * PAGE + slot) {
+                        self.gallery.selection.insert(id.clone());
+                    }
+                }
+            }
+            if !self.gallery.selection.is_empty() {
+                if screen == Screen::Trash { self.delete_selected_forever()?; }
+                else { self.trash_selected()?; }
+            }
+            return Ok(true);
+        }
         if self.gallery.busy()
-            || !matches!(screen, Screen::Albums | Screen::Photos | Screen::MovePhotos)
+            || !matches!(screen, Screen::Albums | Screen::Photos | Screen::Trash | Screen::MovePhotos)
         {
             return Ok(false);
         }
