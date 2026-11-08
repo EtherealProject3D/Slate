@@ -887,15 +887,15 @@ impl App {
         if key == VK_ESCAPE {
             match screen {
                 Screen::MovePhotos => self.back_to_photos(),
-                Screen::Photos if self.gallery.selecting => self.gallery_command(18)?,
-                Screen::Photos => self.gallery_command(17)?,
+                Screen::Photos | Screen::Trash if self.gallery.selecting => self.gallery_command(18)?,
+                Screen::Photos | Screen::Trash => self.gallery_command(17)?,
                 _ => return Ok(false),
             }
             return Ok(true);
         }
         let (page, total) = self.gallery.grid_size(screen);
         let page_size = Gallery::page_size(screen);
-        let columns = if screen == Screen::Photos { 4 } else { 3 };
+        let columns = if matches!(screen, Screen::Photos | Screen::Trash) { 4 } else { 3 };
         let count = total.saturating_sub(page * page_size).min(page_size);
         if count == 0 {
             return Ok(false);
