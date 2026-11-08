@@ -24,6 +24,7 @@ const CALLBACK: &str = "/";
 const FOLDER: &str = "Slate Vault";
 const FOLDER_TYPE: &str = "application/vnd.google-apps.folder";
 const RECORD: &str = "drive-destination.dpapi";
+const CLIENT_RECORD: &str = "drive-oauth-client.dpapi";
 const REQUEST_FAILED: &str =
     "Google Drive did not accept the request. Check the app's Google setup and try again.";
 
@@ -32,7 +33,7 @@ struct Credentials {
     installed: Client,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct Client {
     client_id: String,
     client_secret: String,
@@ -45,6 +46,52 @@ impl Drop for Client {
 }
 
 impl Client {
+    pub(super) fn load_saved(root: &Path) -> DriveResult<Option<Self>> {
+        let path = root.join(CLIENT_RECORD);
+        if !path.try_exists().map_err(|_| "Could not access saved Google OAuth configuration.")? {
+            return Ok(None);
+        }
+        let encrypted = read_bounded(&path, 16384)
+            .map_err(|_| "Could not read saved Google OAuth configuration.")?;
+        let plain = Zeroizing::new(crate::dpapi::unprotect(&encrypted)
+            .map_err(|_| "Could not unlock saved Google OAuth configuration on this PC.")?);
+        let client: Client = serde_json::from_slice(&plain)
+            .map_err(|_| "Saved Google OAuth configuration is invalid.")?;
+        client.validate()?;
+        Ok(Some(client))
+    }
+
+    pub(super) fn save(&self, root: &Path) -> DriveResult<()> {
+        self.validate()?;
+        let error = "Could not securely save the Google OAuth configuration.";
+        let bytes = Zeroizing::new(serde_json::to_vec(self).map_err(|_| error)?);
+        let encrypted = crate::dpapi::protect(&bytes).map_err(|_| error)?;
+        fs::create_dir_all(root).map_err(|_| error)?;
+        let temp = root.join(format!("{}.tmp", CLIENT_RECORD));
+        let target = root.join(CLIENT_RECORD);
+        {
+            let mut file = OpenOptions::new().write(true).create(true).truncate(true)
+                .open(&temp).map_err(|_| error)?;
+            file.write_all(&encrypted).and_then(|()| file.sync_all()).map_err(|_| error)?;
+        }
+        if fs::rename(&temp, &target).is_err() {
+            let _ = fs::remove_file(&target);
+            fs::rename(&temp, &target).map_err(|_| error)?;
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> DriveResult<()> {
+        if !self.client_id.ends_with(".apps.googleusercontent.com")
+            || self.client_id.len() > 256
+            || self.client_secret.is_empty()
+            || self.client_secret.len() > 256
+        {
+            return Err("Google Desktop app client ID or secret is invalid.");
+        }
+        Ok(())
+    }
+
     pub(super) fn load(path: &Path) -> DriveResult<Self> {
         let bytes = Zeroizing::new(
             read_bounded(path, 8192)
@@ -52,13 +99,7 @@ impl Client {
         );
         let Credentials { installed } = serde_json::from_slice(&bytes)
             .map_err(|_| "That file is not a Google Desktop app OAuth JSON file.")?;
-        if !installed.client_id.ends_with(".apps.googleusercontent.com")
-            || installed.client_id.len() > 256
-            || installed.client_secret.is_empty()
-            || installed.client_secret.len() > 256
-        {
-            return Err("That file is missing a valid Google Desktop app client ID or secret.");
-        }
+        installed.validate()?;
         Ok(installed)
     }
 }
