@@ -301,7 +301,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
                     if app.gallery.actions_open() {
-                        if app.hover_photo_actions(x, y) {
+                        if app.hover_gallery_actions(x, y) {
                             unsafe {
                                 InvalidateRect(window, std::ptr::null(), 0);
                             }
@@ -318,7 +318,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 WM_CAPTURECHANGED => app.end_drag(),
                 WM_RBUTTONUP => {
                     app.activity();
-                    app.photo_context_menu(l as i16 as i32, (l >> 16) as i16 as i32);
+                    app.gallery_context_menu(l as i16 as i32, (l >> 16) as i16 as i32);
                     unsafe {
                         InvalidateRect(window, std::ptr::null(), 1);
                     }
@@ -329,7 +329,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
                     let result = if app.gallery.actions_open() {
                         app.activity();
-                        app.click_photo_actions(x, y)
+                        app.click_gallery_actions(x, y)
                     } else {
                         app.click_tile(x, y)
                     };
@@ -378,7 +378,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     let draw = |target| {
                         app.paint_shell(target, &paint.rcPaint);
                         app.paint_gallery(target);
-                        app.paint_photo_actions(target);
+                        app.paint_gallery_actions(target);
                     };
                     if app.flow.screen == Screen::Viewer {
                         theme::paint_frame(dc, paint.rcPaint, draw);
@@ -533,19 +533,28 @@ pub fn run() {
             {
                 continue;
             }
-            // Painted menus and confirmations own clicks even over child controls.
-            if (*pointer).borrow().gallery.actions_open()
-                && matches!(
-                    message.message,
-                    WM_MOUSEMOVE
-                        | WM_LBUTTONDOWN
-                        | WM_LBUTTONUP
-                        | WM_LBUTTONDBLCLK
-                        | WM_RBUTTONDOWN
-                        | WM_RBUTTONUP
-                        | WM_RBUTTONDBLCLK
-                        | WM_MOUSEWHEEL
+            let (actions_open, sidebar_click) = {
+                let app = (*pointer).borrow();
+                app.flow.normalize_keypad_click(&mut message);
+                (
+                    app.gallery.actions_open(),
+                    message.message == WM_RBUTTONUP && message.hwnd == app.flow.album_list,
                 )
+            };
+            // Painted menus and confirmations own clicks even over child controls.
+            if sidebar_click
+                || actions_open
+                    && matches!(
+                        message.message,
+                        WM_MOUSEMOVE
+                            | WM_LBUTTONDOWN
+                            | WM_LBUTTONUP
+                            | WM_LBUTTONDBLCLK
+                            | WM_RBUTTONDOWN
+                            | WM_RBUTTONUP
+                            | WM_RBUTTONDBLCLK
+                            | WM_MOUSEWHEEL
+                    )
             {
                 if matches!(message.message, WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP) {
                     let mut point = message.pt;

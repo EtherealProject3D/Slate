@@ -163,7 +163,7 @@ fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
 
 struct Import {
     paths: VecDeque<PathBuf>,
-    target: Option<usize>,
+    target: Option<Zeroizing<String>>,
     added: Vec<String>,
     failed: usize,
     total: usize,
@@ -213,22 +213,40 @@ enum RemovePhoto {
     Purge,
 }
 
-enum PhotoActions {
+enum MenuTarget {
+    Photo { id: String, in_trash: bool },
+    Album(Zeroizing<String>),
+}
+
+enum DeleteTarget {
+    Photos { ids: Vec<String>, permanent: bool },
+    Album(Zeroizing<String>),
+}
+
+enum GalleryActions {
     Menu {
-        id: String,
+        target: MenuTarget,
         bounds: RECT,
-        in_trash: bool,
         choice: Option<usize>,
     },
     Confirm {
-        ids: Vec<String>,
-        target: Zeroizing<String>,
-        permanent: bool,
+        target: DeleteTarget,
+        label: Zeroizing<String>,
         choice: usize,
     },
 }
 
-impl PhotoActions {
+impl GalleryActions {
+    fn is_album_menu(&self) -> bool {
+        matches!(
+            self,
+            Self::Menu {
+                target: MenuTarget::Album(_),
+                ..
+            }
+        )
+    }
+
     fn bounds(&self, area: RECT) -> RECT {
         match self {
             Self::Menu { bounds, .. } => *bounds,
@@ -243,7 +261,11 @@ impl PhotoActions {
         match self {
             Self::Menu { .. } => [
                 layout::rect(rect.left + 5, rect.top + 5, 198, 36),
-                layout::rect(rect.left + 5, rect.top + 41, 198, 36),
+                if self.is_album_menu() {
+                    RECT::default()
+                } else {
+                    layout::rect(rect.left + 5, rect.top + 41, 198, 36)
+                },
             ],
             Self::Confirm { .. } => [
                 layout::rect(rect.right - 250, rect.bottom - 50, 96, 34),
@@ -270,7 +292,7 @@ pub(super) struct Gallery {
     selection: BTreeSet<String>,
     selecting: bool,
     in_trash: bool,
-    actions: Option<PhotoActions>,
+    actions: Option<GalleryActions>,
     focused_tile: Option<usize>,
     import: Option<Import>,
     viewer: Option<Viewer>,
@@ -423,12 +445,7 @@ impl App {
     fn reload_albums(&mut self) -> Result<()> {
         let _expired = self.store.purge_expired_trash()?;
         let catalog = self.store.albums()?;
-        let albums_changed = self.gallery.catalog.names() != catalog.names()
-            || unsafe { SendMessageW(self.flow.album_list, LB_GETCOUNT, 0, 0) } == 0;
-        self.gallery.catalog = catalog;
-        if albums_changed {
-            self.populate_album_list();
-        }
+        self.set_album_catalog(catalog);
         self.gallery.all = self.store.list()?;
         self.gallery.all.sort_by_cached_key(|id| {
             std::cmp::Reverse(
@@ -438,6 +455,24 @@ impl App {
             )
         });
         Ok(())
+    }
+
+    fn set_album_catalog(&mut self, catalog: AlbumCatalog) {
+        let changed = self.gallery.catalog.names() != catalog.names()
+            || unsafe { SendMessageW(self.flow.album_list, LB_GETCOUNT, 0, 0) } == 0;
+        if let Album::Custom(index) = self.gallery.album {
+            self.gallery.album = self
+                .gallery
+                .catalog
+                .names()
+                .get(index)
+                .and_then(|name| catalog.album_index(name))
+                .map_or(Album::Main, Album::Custom);
+        }
+        self.gallery.catalog = catalog;
+        if changed {
+            self.populate_album_list();
+        }
     }
 
     fn populate_album_list(&self) {
@@ -573,10 +608,12 @@ impl App {
         } else {
             Zeroizing::new(format!("{} photos", ids.len()))
         };
-        self.gallery.actions = Some(PhotoActions::Confirm {
-            ids,
-            target,
-            permanent: self.gallery.in_trash,
+        self.gallery.actions = Some(GalleryActions::Confirm {
+            target: DeleteTarget::Photos {
+                ids,
+                permanent: self.gallery.in_trash,
+            },
+            label: target,
             choice: 0,
         });
     }
@@ -810,13 +847,18 @@ impl App {
         self.activate_tile(slot)
     }
 
-    pub(super) fn photo_context_menu(&mut self, x: i32, y: i32) {
-        if self.gallery.busy() || matches!(self.gallery.actions, Some(PhotoActions::Confirm { .. }))
+    pub(super) fn gallery_context_menu(&mut self, x: i32, y: i32) {
+        if self.gallery.busy()
+            || matches!(self.gallery.actions, Some(GalleryActions::Confirm { .. }))
         {
             return;
         }
-        self.dismiss_photo_actions();
+        self.dismiss_gallery_actions();
         let area = layout::bounds(self.window);
+        if self.flow.screen.sidebar() && (x < layout::RAIL || self.flow.screen == Screen::Albums) {
+            self.album_context_menu(area, x, y);
+            return;
+        }
         let (index, menu_area) = match self.flow.screen {
             Screen::Viewer => {
                 let Some(viewer) = &self.gallery.viewer else {
@@ -852,31 +894,108 @@ impl App {
         let Some(id) = self.gallery.ids.get(index).cloned() else {
             return;
         };
-        let bounds = layout::rect(
-            x.clamp(menu_area.left, (menu_area.right - 208).max(menu_area.left)),
-            y.clamp(menu_area.top, (menu_area.bottom - 82).max(menu_area.top)),
-            208,
-            82,
+        self.show_context_menu(
+            MenuTarget::Photo {
+                id,
+                in_trash: self.gallery.in_trash,
+            },
+            menu_area,
+            x,
+            y,
         );
-        self.gallery.actions = Some(PhotoActions::Menu {
-            id,
+    }
+
+    fn album_context_menu(&mut self, area: RECT, x: i32, y: i32) {
+        let index = if x < layout::RAIL {
+            if !matches!(
+                self.flow.screen,
+                Screen::Albums | Screen::Photos | Screen::Trash
+            ) {
+                return;
+            }
+            let list = self.flow.album_list;
+            let mut point = POINT { x, y };
+            unsafe {
+                MapWindowPoints(self.window, list, &mut point, 1);
+            }
+            if !layout::contains(layout::bounds(list), point.x, point.y) {
+                return;
+            }
+            let coords = (u32::from(point.x as u16) | u32::from(point.y as u16) << 16) as isize;
+            let item = unsafe { SendMessageW(list, LB_ITEMFROMPOINT, 0, coords) };
+            if item >> 16 != 0 {
+                return;
+            }
+            let row = (item as u16) as usize;
+            let mut rect = RECT::default();
+            if unsafe { SendMessageW(list, LB_GETITEMRECT, row, (&raw mut rect) as isize) }
+                == LB_ERR as isize
+                || !layout::contains(rect, point.x, point.y)
+            {
+                return;
+            }
+            row
+        } else {
+            let Some(slot) = (0..ALBUM_PAGE)
+                .find(|&slot| layout::contains(Gallery::tile(area, slot, Screen::Albums), x, y))
+            else {
+                return;
+            };
+            self.gallery.album_page * ALBUM_PAGE + slot
+        };
+        let Some(index) = index.checked_sub(1) else {
+            return;
+        };
+        let Some(name) = self.gallery.catalog.names().get(index) else {
+            return;
+        };
+        if self
+            .gallery
+            .all
+            .iter()
+            .any(|id| self.gallery.catalog.album_for(id) == Some(index))
+        {
+            return;
+        }
+        let name = Zeroizing::new(name.clone());
+        let content = RECT {
+            left: layout::CONTENT,
+            top: layout::GRID_TOP,
+            ..area
+        };
+        self.show_context_menu(MenuTarget::Album(name), content, x, y);
+    }
+
+    fn show_context_menu(&mut self, target: MenuTarget, area: RECT, x: i32, y: i32) {
+        let height = if matches!(target, MenuTarget::Album(_)) {
+            46
+        } else {
+            82
+        };
+        let bounds = layout::rect(
+            x.clamp(area.left, (area.right - 208).max(area.left)),
+            y.clamp(area.top, (area.bottom - height).max(area.top)),
+            208,
+            height,
+        );
+        self.gallery.actions = Some(GalleryActions::Menu {
+            target,
             bounds,
-            in_trash: self.gallery.in_trash,
             choice: None,
         });
     }
 
-    pub(super) fn dismiss_photo_actions(&mut self) {
+    pub(super) fn dismiss_gallery_actions(&mut self) {
         self.gallery.actions = None;
     }
 
     pub(super) fn dismiss_context_menu(&mut self) {
-        if matches!(self.gallery.actions, Some(PhotoActions::Menu { .. })) {
-            self.dismiss_photo_actions();
+        if matches!(self.gallery.actions, Some(GalleryActions::Menu { .. })) {
+            self.dismiss_gallery_actions();
         }
     }
 
-    pub(super) fn click_photo_actions(&mut self, x: i32, y: i32) -> Result<()> {
+    pub(super) fn click_gallery_actions(&mut self, x: i32, y: i32) -> Result<()> {
         let area = layout::bounds(self.window);
         let choice = self.gallery.actions.as_ref().and_then(|actions| {
             actions
@@ -885,25 +1004,25 @@ impl App {
                 .position(|&rect| layout::contains(rect, x, y))
         });
         if let Some(choice) = choice {
-            self.run_photo_action(choice)
+            self.run_gallery_action(choice)
         } else {
-            if matches!(self.gallery.actions, Some(PhotoActions::Menu { .. })) {
-                self.dismiss_photo_actions();
+            if matches!(self.gallery.actions, Some(GalleryActions::Menu { .. })) {
+                self.dismiss_gallery_actions();
             }
             Ok(())
         }
     }
 
-    pub(super) fn hover_photo_actions(&mut self, x: i32, y: i32) -> bool {
+    pub(super) fn hover_gallery_actions(&mut self, x: i32, y: i32) -> bool {
         let area = layout::bounds(self.window);
-        let Some(actions @ PhotoActions::Menu { .. }) = &mut self.gallery.actions else {
+        let Some(actions @ GalleryActions::Menu { .. }) = &mut self.gallery.actions else {
             return false;
         };
         let hover = actions
             .choices(area)
             .iter()
             .position(|&rect| layout::contains(rect, x, y));
-        if let PhotoActions::Menu { choice, .. } = actions
+        if let GalleryActions::Menu { choice, .. } = actions
             && *choice != hover
         {
             *choice = hover;
@@ -912,24 +1031,28 @@ impl App {
         false
     }
 
-    fn photo_action_key(&mut self, key: u16) -> Result<()> {
+    fn gallery_action_key(&mut self, key: u16) -> Result<()> {
         match key {
-            VK_ESCAPE => self.dismiss_photo_actions(),
+            VK_ESCAPE => self.dismiss_gallery_actions(),
             VK_RETURN | VK_SPACE => {
                 let choice = match self.gallery.actions.as_ref() {
-                    Some(PhotoActions::Menu { choice, .. }) => *choice,
-                    Some(PhotoActions::Confirm { choice, .. }) => Some(*choice),
+                    Some(GalleryActions::Menu { choice, .. }) => *choice,
+                    Some(GalleryActions::Confirm { choice, .. }) => Some(*choice),
                     None => None,
                 };
                 if let Some(choice) = choice {
-                    self.run_photo_action(choice)?;
+                    self.run_gallery_action(choice)?;
                 }
             }
             VK_DOWN | VK_UP | VK_LEFT | VK_RIGHT | VK_TAB => match &mut self.gallery.actions {
-                Some(PhotoActions::Menu { choice, .. }) => {
-                    *choice = Some(choice.map_or(usize::from(key == VK_UP), |choice| 1 - choice));
+                Some(GalleryActions::Menu { choice, target, .. }) => {
+                    *choice = Some(if matches!(target, MenuTarget::Album(_)) {
+                        0
+                    } else {
+                        choice.map_or(usize::from(key == VK_UP), |choice| 1 - choice)
+                    });
                 }
-                Some(PhotoActions::Confirm { choice, .. }) => *choice = 1 - *choice,
+                Some(GalleryActions::Confirm { choice, .. }) => *choice = 1 - *choice,
                 None => {}
             },
             _ => {}
@@ -937,28 +1060,41 @@ impl App {
         Ok(())
     }
 
-    fn run_photo_action(&mut self, choice: usize) -> Result<()> {
+    fn run_gallery_action(&mut self, choice: usize) -> Result<()> {
         match self.gallery.actions.take() {
-            Some(PhotoActions::Menu { id, in_trash, .. }) => match (in_trash, choice) {
-                (true, 0) => self.remove_photos(vec![id], RemovePhoto::Restore)?,
-                (false, 0) => self.export_photos(vec![id])?,
-                (_, 1) => self.ask_to_delete(vec![id]),
-                _ => {}
+            Some(GalleryActions::Menu { target, .. }) => match target {
+                MenuTarget::Photo { id, in_trash } => match (in_trash, choice) {
+                    (true, 0) => self.remove_photos(vec![id], RemovePhoto::Restore)?,
+                    (false, 0) => self.export_photos(vec![id])?,
+                    (_, 1) => self.ask_to_delete(vec![id]),
+                    _ => {}
+                },
+                MenuTarget::Album(name) => {
+                    let label = Zeroizing::new(format!("“{}”", name.as_str()));
+                    self.gallery.actions = Some(GalleryActions::Confirm {
+                        target: DeleteTarget::Album(name),
+                        label,
+                        choice: 0,
+                    });
+                }
             },
-            Some(PhotoActions::Confirm { ids, permanent, .. }) if choice == 1 => {
-                let action = if permanent {
-                    RemovePhoto::Purge
-                } else {
-                    RemovePhoto::Trash
-                };
-                self.remove_photos(ids, action)?;
-            }
+            Some(GalleryActions::Confirm { target, .. }) if choice == 1 => match target {
+                DeleteTarget::Photos { ids, permanent } => {
+                    let action = if permanent {
+                        RemovePhoto::Purge
+                    } else {
+                        RemovePhoto::Trash
+                    };
+                    self.remove_photos(ids, action)?;
+                }
+                DeleteTarget::Album(name) => self.delete_empty_album(&name)?,
+            },
             _ => {}
         }
         Ok(())
     }
 
-    pub(super) fn paint_photo_actions(&self, dc: HDC) {
+    pub(super) fn paint_gallery_actions(&self, dc: HDC) {
         let Some(actions) = &self.gallery.actions else {
             return;
         };
@@ -967,31 +1103,33 @@ impl App {
         let [first, second] = actions.choices(area);
         theme::card(dc, &rect, false, false);
         match actions {
-            PhotoActions::Menu {
-                in_trash, choice, ..
-            } => {
-                let (first_label, second_label) = if *in_trash {
-                    ("Restore", "Delete permanently")
-                } else {
-                    ("Export original…", "Delete")
+            GalleryActions::Menu { target, choice, .. } => {
+                let (first_label, second_label) = match target {
+                    MenuTarget::Photo { in_trash: true, .. } => {
+                        ("Restore", Some("Delete permanently"))
+                    }
+                    MenuTarget::Photo { .. } => ("Export original…", Some("Delete")),
+                    MenuTarget::Album(_) => ("Delete album", None),
                 };
                 theme::action_row(dc, first, first_label, *choice == Some(0));
-                theme::action_row(dc, second, second_label, *choice == Some(1));
+                if let Some(label) = second_label {
+                    theme::action_row(dc, second, label, *choice == Some(1));
+                }
             }
-            PhotoActions::Confirm {
-                ids,
+            GalleryActions::Confirm {
                 target,
-                permanent,
+                label,
                 choice,
             } => {
-                let (title, explanation, button) = if *permanent {
-                    (
+                let (title, explanation, button) = match target {
+                    DeleteTarget::Photos {
+                        permanent: true, ..
+                    } => (
                         "Delete permanently?",
                         "This cannot be undone. Cloud backups are unaffected.",
                         "Delete permanently",
-                    )
-                } else {
-                    (
+                    ),
+                    DeleteTarget::Photos { ids, .. } => (
                         if ids.len() == 1 {
                             "Delete photo?"
                         } else {
@@ -999,16 +1137,41 @@ impl App {
                         },
                         "Moved to Trash and recoverable for 30 days.",
                         "Delete",
-                    )
+                    ),
+                    DeleteTarget::Album(_) => (
+                        "Delete empty album?",
+                        "Photos restored from Trash will go to Main Album.",
+                        "Delete album",
+                    ),
                 };
                 let line = |top, height| layout::rect(rect.left + 8, rect.top + top, 424, height);
                 theme::album_label(dc, line(9, 28), title, false);
-                theme::album_label(dc, line(40, 24), target, false);
+                theme::album_label(dc, line(40, 24), label, false);
                 theme::album_label(dc, line(68, 25), explanation, true);
                 theme::action_button(dc, first, "Cancel", *choice == 0, false);
                 theme::action_button(dc, second, button, *choice == 1, true);
             }
         }
+    }
+
+    fn delete_empty_album(&mut self, name: &str) -> Result<()> {
+        let catalog = self.store.delete_empty_album(name)?;
+        self.set_album_catalog(catalog);
+        self.gallery.clear_tile_focus();
+        match self.flow.screen {
+            Screen::Albums => {
+                self.gallery.album_page = self
+                    .gallery
+                    .album_page
+                    .min(self.gallery.album_count().saturating_sub(1) / ALBUM_PAGE);
+                self.load_album_covers();
+            }
+            Screen::Photos => self.refresh_photos(),
+            _ => {}
+        }
+        self.render();
+        text(self.status, "Album deleted.");
+        Ok(())
     }
 
     fn activate_tile(&mut self, slot: usize) -> Result<()> {
@@ -1020,14 +1183,24 @@ impl App {
             let album = Gallery::album_tile(index);
             if self.flow.screen == Screen::MovePhotos {
                 let objects: Vec<_> = self.gallery.selection.iter().cloned().collect();
-                self.gallery.catalog = self.store.move_to_album(&objects, album.slot())?;
-                self.open_album(album);
+                let destination = if let Album::Custom(index) = album {
+                    let name = &self.gallery.catalog.names()[index];
+                    let catalog = self.store.move_to_named_album(&objects, name)?;
+                    let index = catalog.album_index(name).ok_or(VaultError::AlbumNotFound)?;
+                    self.set_album_catalog(catalog);
+                    Album::Custom(index)
+                } else {
+                    let catalog = self.store.move_to_album(&objects, None)?;
+                    self.set_album_catalog(catalog);
+                    album
+                };
+                self.open_album(destination);
                 text(
                     self.status,
                     &format!(
                         "{} photos moved to {}.",
                         objects.len(),
-                        album.name(&self.gallery.catalog)
+                        destination.name(&self.gallery.catalog)
                     ),
                 );
             } else {
@@ -1081,7 +1254,11 @@ impl App {
         let total = paths.len();
         self.gallery.import = Some(Import {
             paths: paths.into(),
-            target: self.gallery.album.slot(),
+            target: self
+                .gallery
+                .album
+                .slot()
+                .map(|index| Zeroizing::new(self.gallery.catalog.names()[index].clone())),
             added: Vec::new(),
             failed: 0,
             total,
@@ -1121,10 +1298,10 @@ impl App {
             return Ok(true);
         }
         let import = self.gallery.import.take().unwrap();
-        let assigned = match import.target {
+        let assigned = match import.target.as_ref() {
             Some(target) if !import.added.is_empty() => self
                 .store
-                .move_to_album(&import.added, Some(target))
+                .move_to_named_album(&import.added, target)
                 .is_ok(),
             _ => true,
         };
@@ -1289,7 +1466,7 @@ impl App {
 
     pub(super) fn navigation_key(&mut self, key: u16) -> Result<bool> {
         if self.gallery.actions_open() {
-            self.photo_action_key(key)?;
+            self.gallery_action_key(key)?;
             return Ok(true);
         }
         if self.flow.screen != Screen::Viewer {

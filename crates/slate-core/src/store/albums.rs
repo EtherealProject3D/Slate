@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use super::*;
 
@@ -22,6 +23,10 @@ impl AlbumCatalog {
 
     pub fn album_for(&self, object: &str) -> Option<usize> {
         self.membership.get(object).copied()
+    }
+
+    pub fn album_index(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|existing| existing == name)
     }
 }
 
@@ -77,7 +82,47 @@ impl LocalVault {
         objects: &[String],
         album: Option<usize>,
     ) -> Result<AlbumCatalog> {
+        self.move_objects(objects, |_| Ok(album))
+    }
+
+    pub fn move_to_named_album(&mut self, objects: &[String], name: &str) -> Result<AlbumCatalog> {
+        self.move_objects(objects, |catalog| {
+            catalog
+                .album_index(name)
+                .map(Some)
+                .ok_or(VaultError::AlbumNotFound)
+        })
+    }
+
+    pub fn delete_empty_album(&mut self, name: &str) -> Result<AlbumCatalog> {
+        let root = self.root.clone();
         self.update_albums(|catalog| {
+            let album = catalog.album_index(name).ok_or(VaultError::AlbumNotFound)?;
+            for (id, index) in &catalog.membership {
+                if *index == album && root.join(format!("{id}.vobj")).try_exists()? {
+                    return Err(VaultError::AlbumNotEmpty);
+                }
+            }
+            catalog.names.remove(album).zeroize();
+            // Trashed photos from this album restore to Main Album.
+            catalog.membership.retain(|_, index| {
+                if *index == album {
+                    return false;
+                }
+                *index -= usize::from(*index > album);
+                true
+            });
+            Ok(())
+        })
+    }
+
+    fn move_objects(
+        &mut self,
+        objects: &[String],
+        destination: impl FnOnce(&AlbumCatalog) -> Result<Option<usize>>,
+    ) -> Result<AlbumCatalog> {
+        self.update_albums(|catalog| {
+            let album = destination(catalog)?;
             if album.is_some_and(|id| id >= catalog.names.len()) {
                 return Err(VaultError::InvalidFormat);
             }
@@ -103,13 +148,7 @@ impl LocalVault {
         edit: impl FnOnce(&mut AlbumCatalog) -> Result<()>,
     ) -> Result<AlbumCatalog> {
         self.vault.session()?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.root.join("albums.lock"))?;
-        lock.try_lock().map_err(|_| VaultError::Io)?;
+        let _lock = self.lock_albums()?;
         let mut catalog = self.albums()?;
         edit(&mut catalog)?;
         let plain =
@@ -128,5 +167,16 @@ impl LocalVault {
         }
         result?;
         Ok(catalog)
+    }
+
+    pub(super) fn lock_albums(&self) -> Result<File> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("albums.lock"))?;
+        lock.try_lock().map_err(|_| VaultError::Io)?;
+        Ok(lock)
     }
 }

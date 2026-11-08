@@ -204,3 +204,41 @@ fn album_catalog_encrypts_names_and_preserves_membership() {
     assert!(matches!(reopened.albums(), Err(VaultError::Authentication)));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn deleting_empty_album_preserves_other_albums_and_trashed_photos() {
+    let root = std::env::temp_dir().join(format!(
+        "slate-album-delete-test-{}",
+        hex(&random_secret().unwrap()[..16])
+    ));
+    let mut vault = LocalVault::new(&root);
+    vault.create(PASS, &DEVICE).unwrap();
+    vault.add_album("Old").unwrap();
+    vault.add_album("Keep").unwrap();
+    let old = vault.import("old.png", b"old").unwrap();
+    let keep = vault.import("keep.png", b"keep").unwrap();
+    vault
+        .move_to_named_album(std::slice::from_ref(&old), "Old")
+        .unwrap();
+    vault
+        .move_to_named_album(std::slice::from_ref(&keep), "Keep")
+        .unwrap();
+    assert!(matches!(
+        vault.delete_empty_album("Old"),
+        Err(VaultError::AlbumNotEmpty)
+    ));
+    assert!(matches!(
+        vault.delete_empty_album("Main Album"),
+        Err(VaultError::AlbumNotFound)
+    ));
+
+    vault.trash_photo(&old).unwrap();
+    let catalog = vault.delete_empty_album("Old").unwrap();
+    assert_eq!(catalog.names(), ["Keep"]);
+    assert_eq!(catalog.album_for(&keep), Some(0));
+    assert_eq!(catalog.album_for(&old), None);
+    vault.restore_trashed_photo(&old).unwrap();
+    assert_eq!(&*vault.read(&old).unwrap().bytes, b"old");
+    assert_eq!(vault.albums().unwrap().album_for(&old), None);
+    std::fs::remove_dir_all(root).unwrap();
+}

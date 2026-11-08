@@ -44,6 +44,7 @@ impl Screen {
 }
 
 pub(super) const ALBUM_LIST_ID: usize = 103;
+const ALBUM_LIST_TOP: i32 = 172;
 
 type Reply<T> = mpsc::Receiver<std::result::Result<T, &'static str>>;
 
@@ -75,10 +76,21 @@ pub(super) struct Flow {
 
 impl Flow {
     pub(super) fn set_key_font(&self, font: HFONT) {
-        for button in self.buttons[27..].iter().chain(&self.buttons[5..7]) {
+        for button in self.buttons[27..38].iter().chain(&self.buttons[5..7]) {
             unsafe {
                 SendMessageW(*button, WM_SETFONT, font as usize, 0);
             }
+        }
+    }
+
+    pub(super) fn normalize_keypad_click(&self, message: &mut MSG) {
+        if message.message == WM_LBUTTONDBLCLK
+            && self.screen == Screen::Unlock
+            && self.kind == UnlockKind::Pin
+            && self.buttons[27..38].contains(&message.hwnd)
+        {
+            // Process the second press normally, including release and drag-off behavior.
+            message.message = WM_LBUTTONDOWN;
         }
     }
 
@@ -209,7 +221,7 @@ impl Flow {
             "",
             WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED) as u32,
             10,
-            222,
+            ALBUM_LIST_TOP,
             layout::RAIL - 20,
             200,
             ALBUM_LIST_ID,
@@ -297,7 +309,7 @@ impl App {
     }
 
     pub(super) fn page(&mut self, screen: Screen, message: &str) {
-        self.dismiss_photo_actions();
+        self.dismiss_gallery_actions();
         self.flow.screen = screen;
         self.gallery.clear_tile_focus();
         text(self.status, message);
@@ -515,8 +527,8 @@ impl App {
                 let list = self.flow.album_list;
                 layout::position(
                     list,
-                    layout::rect(10, 222, layout::RAIL - 20, area.bottom - 300),
-                    self.flow.buttons[38],
+                    album_list_rect(area),
+                    self.flow.buttons[13],
                     SWP_SHOWWINDOW,
                 );
                 EnableWindow(list, i32::from(!self.gallery.busy()));
@@ -552,7 +564,7 @@ impl App {
                     8 if keypad => 2,
                     17 if screen == Albums => 1,
                     27 if self.gallery.all_photos_active(screen) => 1,
-                    4 | 14 | 17 | 27 => 0,
+                    4 | 14 | 17 | 27 | 39 => 0,
                     _ if screen.sidebar() => 3,
                     _ => 0,
                 };
@@ -560,7 +572,7 @@ impl App {
                 layout::position(
                     button,
                     button_rect(area, screen, keypad, id, position),
-                    if id == 4 && show_albums {
+                    if id == 39 && show_albums {
                         self.flow.album_list
                     } else {
                         previous
@@ -878,6 +890,15 @@ fn poll<T>(reply: &Reply<T>) -> Option<std::result::Result<T, &'static str>> {
     }
 }
 
+fn album_list_rect(area: RECT) -> RECT {
+    layout::rect(
+        10,
+        ALBUM_LIST_TOP,
+        layout::RAIL - 20,
+        area.bottom - 126 - ALBUM_LIST_TOP,
+    )
+}
+
 fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: usize) -> RECT {
     use layout::rect;
     if keypad {
@@ -934,7 +955,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             27 => rect(10, 73, layout::RAIL - 20, 44),
             14 => rect(10, 122, layout::RAIL - 20, 44),
             4 => rect(10, area.bottom - 60, layout::RAIL - 20, 44),
-            39 => rect(10, 171, layout::RAIL - 20, 44),
+            39 => rect(10, area.bottom - 120, layout::RAIL - 20, 44),
             44 => rect(area.right - 409, 22, 116, 38),
             45 => rect(area.right - 535, 22, 116, 38),
             47 => rect(area.right - 283, 22, 116, 38),
@@ -957,6 +978,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quick_pin_clicks_emit_one_digit_command_per_release() {
+        unsafe extern "system" fn record(
+            window: HWND,
+            message: u32,
+            w: WPARAM,
+            l: LPARAM,
+        ) -> LRESULT {
+            if message == WM_COMMAND {
+                let commands =
+                    unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut Vec<usize>;
+                if let Some(commands) = unsafe { commands.as_mut() } {
+                    commands.push(w);
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(window, message, w, l) }
+        }
+
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = wide("SlatePinClickTest");
+            let definition = WNDCLASSW {
+                lpfnWndProc: Some(record),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            assert_ne!(RegisterClassW(&definition), 0);
+            let parent = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                400,
+                400,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!parent.is_null());
+            let flow = Flow::new(
+                Some(UnlockKind::Pin),
+                |kind, label, style, x, y, w, h, id| {
+                    CreateWindowExW(
+                        0,
+                        wide(kind).as_ptr(),
+                        wide(label).as_ptr(),
+                        WS_CHILD | style,
+                        x,
+                        y,
+                        w,
+                        h,
+                        parent,
+                        id as HMENU,
+                        instance,
+                        std::ptr::null(),
+                    )
+                },
+            );
+            let mut commands = Vec::<usize>::new();
+            SetWindowLongPtrW(parent, GWLP_USERDATA, (&raw mut commands) as isize);
+            for (id, press) in [
+                (29, WM_LBUTTONDOWN),
+                (29, WM_LBUTTONDBLCLK),
+                (30, WM_LBUTTONDOWN),
+                (29, WM_LBUTTONDOWN),
+            ] {
+                let button = flow.buttons[id - 1];
+                assert!(!button.is_null());
+                let point = 5 | (5 << 16);
+                let mut message = MSG {
+                    hwnd: button,
+                    message: press,
+                    ..std::mem::zeroed()
+                };
+                flow.normalize_keypad_click(&mut message);
+                SendMessageW(button, message.message, 1, point);
+                SendMessageW(button, WM_LBUTTONUP, 0, point);
+            }
+            DestroyWindow(parent);
+            UnregisterClassW(class.as_ptr(), instance);
+            assert_eq!(commands, [29, 29, 30, 29]);
+        }
+    }
+
+    #[test]
     fn keypad_and_viewer_controls_fit_the_window() {
         let area = layout::rect(0, 0, 810, 535);
         let card = layout::pin_card(area);
@@ -972,5 +1082,9 @@ mod tests {
         assert!(button_rect(area, Screen::Viewer, false, 6, 0).right < image.left);
         assert!(button_rect(area, Screen::Viewer, false, 7, 0).left > image.right);
         assert!(button_rect(area, Screen::Viewer, false, 25, 0).bottom < image.top);
+        let settings = button_rect(area, Screen::Trash, false, 39, 0);
+        let lock = button_rect(area, Screen::Trash, false, 4, 0);
+        assert!(album_list_rect(area).bottom < settings.top);
+        assert!(settings.bottom < area.bottom - 72 && area.bottom - 72 < lock.top);
     }
 }

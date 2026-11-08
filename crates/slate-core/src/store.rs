@@ -203,6 +203,7 @@ impl LocalVault {
         let blob = read_bounded(&source, MAX_ENVELOPE)?;
         if blob.len() < 40 || hex(&blob[24..40]) != id { return Err(VaultError::Authentication); }
         let _ = self.vault.decrypt(&blob)?;
+        let _album_lock = self.lock_albums()?;
         let target = self.root.join(format!("{id}.vobj"));
         if target.try_exists()? { return Err(VaultError::InvalidFormat); }
         fs::rename(source, target)?;

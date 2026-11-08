@@ -361,7 +361,7 @@ pub(super) fn action_button(dc: HDC, rect: RECT, label: &str, focused: bool, des
 fn draw_button(item: &DRAWITEMSTRUCT) {
     let dc = item.hDC;
     let style = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
-    let nav = matches!(item.CtlID, 4 | 14 | 17 | 27);
+    let nav = matches!(item.CtlID, 4 | 14 | 17 | 27 | 39);
     let link = item.CtlID == 8 && style == 2;
     let primary = matches!(item.CtlID, 1 | 2 | 3 | 5 | 10 | 11 | 13 | 16 | 19);
     let disabled = item.itemState & ODS_DISABLED != 0;
@@ -404,13 +404,17 @@ fn draw_button(item: &DRAWITEMSTRUCT) {
                 let marker = layout::rect(rect.left, rect.top + 7, 3, rect.bottom - rect.top - 14);
                 FillRect(dc, &marker, brush(dc, FOCUS));
             }
-            nav_icon(
-                dc,
-                item.CtlID,
-                rect.left + 15,
-                (rect.top + rect.bottom) / 2 - 9,
-            );
-            rect.left += 45;
+            if item.CtlID == 39 {
+                rect.left += 14;
+            } else {
+                nav_icon(
+                    dc,
+                    item.CtlID,
+                    rect.left + 15,
+                    (rect.top + rect.bottom) / 2 - 9,
+                );
+                rect.left += 45;
+            }
         }
         let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT;
         if !font.is_null() {
