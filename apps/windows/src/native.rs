@@ -124,7 +124,7 @@ impl App {
             1..=3 => self.authenticate(id)?,
             28..=38 => self.keypad(id)?,
             4 if self.flow.screen.is_library() || self.flow.screen == Screen::Settings => self.lock(),
-            8..=14 => self.onboarding_command(id, window),
+            8..=14 | 43 => self.onboarding_command(id, window),
             _ => self.gallery_command(id)?,
         }
         Ok(())
