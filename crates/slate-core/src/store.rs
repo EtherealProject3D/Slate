@@ -230,6 +230,14 @@ impl LocalVault {
         Ok(std::time::SystemTime::now().duration_since(modified).unwrap_or_default())
     }
 
+    /// Decrypt a Recently Deleted object only while unlocked.
+    pub fn read_trashed(&mut self, id: &str) -> Result<Photo> {
+        if !valid_id(id) { return Err(VaultError::InvalidFormat); }
+        let blob = read_bounded(&self.root.join("recently-deleted").join(format!("{id}.vobj")), MAX_ENVELOPE)?;
+        if blob.len() < 40 || hex(&blob[24..40]) != id { return Err(VaultError::Authentication); }
+        self.vault.decrypt(&blob)
+    }
+
     pub fn read(&mut self, id: &str) -> Result<Photo> {
         if !valid_id(id) {
             return Err(VaultError::InvalidFormat);
