@@ -26,6 +26,7 @@ pub(super) enum Screen {
     NewAlbum,
     MovePhotos,
     Viewer,
+    Settings,
 }
 
 impl Screen {
@@ -61,7 +62,7 @@ pub(super) struct Flow {
     recovery: HWND,
     album_label: HWND,
     pub(super) album_name: HWND,
-    buttons: [HWND; 38],
+    buttons: [HWND; 42],
     attempts: u8,
     retry_after: Option<Instant>,
     connection: Connection,
@@ -172,6 +173,10 @@ impl Flow {
             "8",
             "9",
             "⌫",
+            "Settings",
+            "Back to albums",
+            "Auto-lock: 5 minutes",
+            "Lock when minimized: On",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -297,13 +302,14 @@ impl App {
                     Connection::Review(_) => &[13, 12],
                     Connection::Saving(_) => &[],
                 },
-                Albums => &[17, 27, 14, 4, 15, 5, 20, 21],
+                Albums => &[17, 27, 14, 39, 4, 15, 5, 20, 21],
                 NewAlbum => &[17, 27, 14, 4, 16],
-                Photos if self.gallery.has_selection() => &[17, 27, 14, 4, 18, 19, 20, 21],
-                Photos if self.gallery.has_photos() => &[17, 27, 14, 4, 18, 5, 20, 21],
-                Photos => &[17, 27, 14, 4, 5],
+                Photos if self.gallery.has_selection() => &[17, 27, 14, 39, 4, 18, 19, 20, 21],
+                Photos if self.gallery.has_photos() => &[17, 27, 14, 39, 4, 18, 5, 20, 21],
+                Photos => &[17, 27, 14, 39, 4, 5],
                 MovePhotos => &[17, 27, 14, 4, 26, 20, 21],
                 Viewer => &[26, 6, 7, 22, 24, 23, 25],
+                Settings => &[40, 41, 42, 4],
             }
         };
         let area = layout::bounds(self.window);
@@ -321,8 +327,13 @@ impl App {
             NewAlbum => "New album",
             MovePhotos => "Move photos",
             Viewer => "Photo viewer",
+            Settings => "Security settings",
         };
         text(self.title, heading);
+        if screen == Settings {
+            text(self.flow.buttons[40], &format!("Automatic lock: {}", self.security.timeout_label()));
+            text(self.flow.buttons[41], if self.security.lock_on_minimize { "Lock when minimized: On" } else { "Lock when minimized: Off" });
+        }
         if screen == Viewer {
             text(self.flow.buttons[23], &self.gallery.zoom_label());
         }
@@ -617,6 +628,8 @@ impl App {
         self.flow.attempts = 0;
         self.flow.retry_after = None;
         self.was_unlocked = true;
+        self.store.vault.set_timeout(self.security.minutes);
+        self.last_activity = Instant::now();
         if let Some(key) = recovery {
             self.page(
                 Screen::SaveRecovery,
@@ -793,6 +806,15 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             46,
         );
     }
+    if screen == Screen::Settings {
+        return match id {
+            40 => rect(24, 122, 180, 40),
+            41 => rect(24, 194, 330, 44),
+            42 => rect(24, 252, 330, 44),
+            4 => rect(24, area.bottom - 64, 180, 40),
+            _ => RECT::default(),
+        };
+    }
     if screen == Screen::Viewer {
         let image = layout::viewer(area, false);
         let middle = (image.top + image.bottom - 42) / 2;
@@ -812,6 +834,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             27 => rect(10, 73, layout::RAIL - 20, 44),
             14 => rect(10, 122, layout::RAIL - 20, 44),
             4 => rect(10, area.bottom - 60, layout::RAIL - 20, 44),
+            39 => rect(10, 171, layout::RAIL - 20, 44),
             5 => rect(area.right - 158, 22, 132, 38),
             15 | 18 => rect(area.right - 283, 22, 116, 38),
             19 => rect(area.right - 158, 22, 132, 38),
