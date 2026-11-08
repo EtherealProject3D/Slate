@@ -162,7 +162,16 @@ impl LocalVault {
         fs::create_dir_all(&trash)?;
         let target = trash.join(format!("{id}.vobj"));
         if target.try_exists()? { return Err(VaultError::InvalidFormat); }
-        fs::rename(self.root.join(format!("{id}.vobj")), target)?;
+        // A durable deletion timestamp is created before moving the ciphertext.
+        // Legacy trash without a timestamp is never silently purged.
+        let stamp = trash.join(format!("{id}.deleted-at"));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map_err(|_| VaultError::InvalidFormat)?.as_secs();
+        write_new(&stamp, now.to_string().as_bytes())?;
+        if let Err(error) = fs::rename(self.root.join(format!("{id}.vobj")), target) {
+            let _ = fs::remove_file(stamp);
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -197,6 +206,7 @@ impl LocalVault {
         let target = self.root.join(format!("{id}.vobj"));
         if target.try_exists()? { return Err(VaultError::InvalidFormat); }
         fs::rename(source, target)?;
+        let _ = fs::remove_file(self.root.join("recently-deleted").join(format!("{id}.deleted-at")));
         Ok(())
     }
 
@@ -218,6 +228,7 @@ impl LocalVault {
         }
         let _verified = self.vault.decrypt(&blob)?;
         fs::remove_file(path)?;
+        let _ = fs::remove_file(self.root.join("recently-deleted").join(format!("{id}.deleted-at")));
         Ok(())
     }
 
@@ -226,8 +237,28 @@ impl LocalVault {
     pub fn trashed_age(&mut self, id: &str) -> Result<std::time::Duration> {
         if !self.vault.is_unlocked() { return Err(VaultError::Locked); }
         if !valid_id(id) { return Err(VaultError::InvalidFormat); }
-        let modified = fs::metadata(self.root.join("recently-deleted").join(format!("{id}.vobj")))?.modified()?;
-        Ok(std::time::SystemTime::now().duration_since(modified).unwrap_or_default())
+        let timestamp = read_bounded(&self.root.join("recently-deleted").join(format!("{id}.deleted-at")), 32)?;
+        let value = std::str::from_utf8(&timestamp).map_err(|_| VaultError::InvalidFormat)?
+            .parse::<u64>().map_err(|_| VaultError::InvalidFormat)?;
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(value);
+        Ok(std::time::SystemTime::now().duration_since(then).unwrap_or_default())
+    }
+
+    /// Purge expired ciphertext after 30 days. Never purge legacy entries lacking
+    /// a valid timestamp; verify authentication before permanently removing each file.
+    pub fn purge_expired_trash(&mut self) -> Result<usize> {
+        let ids = self.recently_deleted()?;
+        let mut count = 0;
+        for id in ids {
+            match self.trashed_age(&id) {
+                Ok(age) if age >= std::time::Duration::from_secs(30 * 24 * 60 * 60) => {
+                    self.permanently_delete_trashed(&id)?;
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(count)
     }
 
     /// Decrypt a Recently Deleted object only while unlocked.
