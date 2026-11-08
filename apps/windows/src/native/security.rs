@@ -1,4 +1,4 @@
-use std::{fs, io, path::Path, time::Duration};
+use std::{fs, io, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Preferences {
