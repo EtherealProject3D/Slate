@@ -2,8 +2,9 @@ use std::collections::{BTreeSet, VecDeque};
 
 use slate_core::AlbumCatalog;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F11,
-    VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SPACE, VK_SUBTRACT, VK_UP,
+    GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_ADD, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_F11, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SPACE,
+    VK_SUBTRACT, VK_TAB, VK_UP,
 };
 
 use super::*;
@@ -50,7 +51,14 @@ struct Picture {
 
 impl Picture {
     fn load(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
-        let photo = store.read(id)?;
+        Self::decode_photo(store.read(id)?, limit)
+    }
+
+    fn load_trashed(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
+        Self::decode_photo(store.read_trashed(id)?, limit)
+    }
+
+    fn decode_photo(photo: slate_core::Photo, limit: u32) -> Result<Self> {
         let image = decode(&photo.bytes)?;
         let scaled = image.thumbnail(limit, limit).to_rgba8();
         let _decoded = Zeroizing::new(image.into_bytes());
@@ -67,17 +75,6 @@ impl Picture {
         })
     }
 
-    fn load_trashed(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
-        let photo = store.read_trashed(id)?;
-        let image = decode(&photo.bytes)?;
-        let scaled = image.thumbnail(limit, limit).to_rgba8();
-        let _decoded = Zeroizing::new(image.into_bytes());
-        let (width, height) = (scaled.width() as i32, scaled.height() as i32);
-        let mut pixels = Zeroizing::new(scaled.into_raw());
-        for pixel in pixels.as_chunks_mut::<4>().0 { pixel.swap(0, 2); }
-        Ok(Self { name: photo.name, pixels, width, height })
-    }
-
     fn draw_size(&self, area: RECT, zoom: f64) -> (i32, i32) {
         let width = area.right - area.left;
         let height = area.bottom - area.top;
@@ -89,10 +86,18 @@ impl Picture {
         )
     }
 
+    fn draw_rect(&self, area: RECT, zoom: f64, pan: (i32, i32)) -> RECT {
+        let (width, height) = self.draw_size(area, zoom);
+        layout::rect(
+            area.left + (area.right - area.left - width) / 2 + pan.0,
+            area.top + (area.bottom - area.top - height) / 2 + pan.1,
+            width,
+            height,
+        )
+    }
+
     fn paint(&self, dc: HDC, area: RECT, zoom: f64, pan: (i32, i32)) {
-        let width = area.right - area.left;
-        let height = area.bottom - area.top;
-        let (w, h) = self.draw_size(area, zoom);
+        let image = self.draw_rect(area, zoom, pan);
         let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = self.width;
@@ -109,10 +114,10 @@ impl Picture {
             SetStretchBltMode(dc, HALFTONE);
             StretchDIBits(
                 dc,
-                area.left + (width - w) / 2 + pan.0,
-                area.top + (height - h) / 2 + pan.1,
-                w,
-                h,
+                image.left,
+                image.top,
+                image.right - image.left,
+                image.bottom - image.top,
                 0,
                 0,
                 self.width,
@@ -173,12 +178,78 @@ struct Viewer {
 }
 
 impl Viewer {
+    fn zoom_at(&mut self, area: RECT, zoom: f64, anchor: Option<(i32, i32)>) {
+        let anchor = anchor
+            .filter(|&(x, y)| layout::contains(area, x, y))
+            .unwrap_or(((area.left + area.right) / 2, (area.top + area.bottom) / 2));
+        let old = self.picture.draw_rect(area, self.zoom, self.pan);
+        let new = self.picture.draw_rect(area, zoom, (0, 0));
+        self.pan = (
+            anchored_pan(anchor.0, old.left, old.right, new.left, new.right),
+            anchored_pan(anchor.1, old.top, old.bottom, new.top, new.bottom),
+        );
+        self.zoom = zoom;
+        self.clamp_pan(area);
+    }
+
     fn clamp_pan(&mut self, area: RECT) {
         let (width, height) = self.picture.draw_size(area, self.zoom);
         let x = (width - (area.right - area.left)).max(0) / 2;
         let y = (height - (area.bottom - area.top)).max(0) / 2;
         self.pan.0 = self.pan.0.clamp(-x, x);
         self.pan.1 = self.pan.1.clamp(-y, y);
+    }
+}
+
+fn anchored_pan(anchor: i32, old_start: i32, old_end: i32, new_start: i32, new_end: i32) -> i32 {
+    let fraction = f64::from(anchor - old_start) / f64::from(old_end - old_start);
+    anchor - new_start - (fraction * f64::from(new_end - new_start)).round() as i32
+}
+
+#[derive(Clone, Copy)]
+enum RemovePhoto {
+    Trash,
+    Restore,
+    Purge,
+}
+
+enum PhotoActions {
+    Menu {
+        id: String,
+        bounds: RECT,
+        in_trash: bool,
+        choice: Option<usize>,
+    },
+    Confirm {
+        ids: Vec<String>,
+        target: Zeroizing<String>,
+        permanent: bool,
+        choice: usize,
+    },
+}
+
+impl PhotoActions {
+    fn bounds(&self, area: RECT) -> RECT {
+        match self {
+            Self::Menu { bounds, .. } => *bounds,
+            Self::Confirm { .. } => {
+                layout::rect((area.right - 440) / 2, (area.bottom - 168) / 2, 440, 168)
+            }
+        }
+    }
+
+    fn choices(&self, area: RECT) -> [RECT; 2] {
+        let rect = self.bounds(area);
+        match self {
+            Self::Menu { .. } => [
+                layout::rect(rect.left + 5, rect.top + 5, 198, 36),
+                layout::rect(rect.left + 5, rect.top + 41, 198, 36),
+            ],
+            Self::Confirm { .. } => [
+                layout::rect(rect.right - 250, rect.bottom - 50, 96, 34),
+                layout::rect(rect.right - 145, rect.bottom - 50, 128, 34),
+            ],
+        }
     }
 }
 
@@ -198,6 +269,8 @@ pub(super) struct Gallery {
     tiles: Vec<Option<Picture>>,
     selection: BTreeSet<String>,
     selecting: bool,
+    in_trash: bool,
+    actions: Option<PhotoActions>,
     focused_tile: Option<usize>,
     import: Option<Import>,
     viewer: Option<Viewer>,
@@ -214,7 +287,7 @@ impl Gallery {
     }
 
     fn tile(area: RECT, slot: usize, screen: Screen) -> RECT {
-        if screen == Screen::Photos {
+        if matches!(screen, Screen::Photos | Screen::Trash) {
             layout::tile(area, slot, 4, 3)
         } else {
             layout::tile(area, slot, 3, 2)
@@ -257,6 +330,27 @@ impl Gallery {
 
     pub(super) fn tile_has_focus(&self) -> bool {
         self.focused_tile.is_some()
+    }
+
+    pub(super) fn photo_screen(&self) -> Screen {
+        if self.in_trash {
+            Screen::Trash
+        } else {
+            Screen::Photos
+        }
+    }
+
+    pub(super) fn active_album_row(&self, screen: Screen) -> isize {
+        match (screen, self.album) {
+            (Screen::Trash, _) => self.album_count() as isize,
+            (Screen::Photos, Album::Main) => 0,
+            (Screen::Photos, Album::Custom(index)) => index as isize + 1,
+            _ => -1,
+        }
+    }
+
+    pub(super) fn actions_open(&self) -> bool {
+        self.actions.is_some()
     }
 
     fn grid_size(&self, screen: Screen) -> (usize, usize) {
@@ -328,7 +422,13 @@ impl App {
 
     fn reload_albums(&mut self) -> Result<()> {
         let _expired = self.store.purge_expired_trash()?;
-        self.gallery.catalog = self.store.albums()?;
+        let catalog = self.store.albums()?;
+        let albums_changed = self.gallery.catalog.names() != catalog.names()
+            || unsafe { SendMessageW(self.flow.album_list, LB_GETCOUNT, 0, 0) } == 0;
+        self.gallery.catalog = catalog;
+        if albums_changed {
+            self.populate_album_list();
+        }
         self.gallery.all = self.store.list()?;
         self.gallery.all.sort_by_cached_key(|id| {
             std::cmp::Reverse(
@@ -340,8 +440,45 @@ impl App {
         Ok(())
     }
 
+    fn populate_album_list(&self) {
+        let list = self.flow.album_list;
+        unsafe {
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+            for name in std::iter::once("Main Album")
+                .chain(self.gallery.catalog.names().iter().map(String::as_str))
+                .chain(std::iter::once("Trash"))
+            {
+                SendMessageW(list, LB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+            }
+            InvalidateRect(list, std::ptr::null(), 1);
+        }
+    }
+
+    pub(super) fn open_sidebar_album(&mut self) -> Result<()> {
+        if self.gallery.busy()
+            || !matches!(
+                self.flow.screen,
+                Screen::Albums | Screen::Photos | Screen::Trash
+            )
+        {
+            return Ok(());
+        }
+        self.activity();
+        let row = unsafe { SendMessageW(self.flow.album_list, LB_GETCURSEL, 0, 0) };
+        if row == self.gallery.active_album_row(self.flow.screen) {
+            return Ok(());
+        }
+        if row == self.gallery.album_count() as isize {
+            self.open_trash()?;
+        } else if (0..self.gallery.album_count() as isize).contains(&row) {
+            self.open_album(Gallery::album_tile(row as usize));
+        }
+        Ok(())
+    }
+
     fn open_album(&mut self, album: Album) {
         self.gallery.album = album;
+        self.gallery.in_trash = false;
         self.gallery.page = 0;
         self.gallery.selecting = false;
         self.gallery.selection.clear();
@@ -351,6 +488,11 @@ impl App {
     }
 
     fn refresh_photos(&mut self) {
+        self.update_photo_ids();
+        self.load_tiles();
+    }
+
+    fn update_photo_ids(&mut self) {
         self.gallery.ids = self
             .gallery
             .all
@@ -366,7 +508,6 @@ impl App {
             .gallery
             .page
             .min(self.gallery.ids.len().saturating_sub(1) / PAGE);
-        self.load_tiles();
     }
 
     fn load_tiles(&mut self) {
@@ -378,9 +519,12 @@ impl App {
             .skip(self.gallery.page * PAGE)
             .take(PAGE)
         {
-            self.gallery
-                .tiles
-                .push(if self.flow.screen == Screen::Trash { Picture::load_trashed(&mut self.store, id, 320).ok() } else { Picture::load(&mut self.store, id, 320).ok() });
+            let picture = if self.gallery.in_trash {
+                Picture::load_trashed(&mut self.store, id, 320)
+            } else {
+                Picture::load(&mut self.store, id, 320)
+            };
+            self.gallery.tiles.push(picture.ok());
         }
     }
 
@@ -401,50 +545,121 @@ impl App {
     }
 
     fn open_trash(&mut self) -> Result<()> {
-        let _expired = self.store.purge_expired_trash()?;
+        self.store.purge_expired_trash()?;
         self.gallery.ids = self.store.recently_deleted()?;
+        self.gallery.in_trash = true;
         self.gallery.page = 0;
-        self.gallery.selecting = true;
+        self.gallery.selecting = false;
         self.gallery.selection.clear();
-        self.page(Screen::Trash, "Select photos to restore or delete permanently.");
         self.load_tiles();
-        self.render();
+        self.page(Screen::Trash, "");
+        self.photo_status();
         Ok(())
     }
 
-    fn trash_selected(&mut self) -> Result<()> {
-        if !confirm(self.window, "Move selected photos to Recently Deleted?") { return Ok(()); }
-        let ids: Vec<_> = self.gallery.selection.iter().cloned().collect();
-        for id in &ids { self.store.trash_photo(id)?; }
-        self.reload_albums()?;
-        self.open_album(self.gallery.album);
-        text(self.status, &format!("{} photos moved to Recently Deleted. Cloud backups unchanged.", ids.len()));
+    fn selected_ids(&self) -> Vec<String> {
+        self.gallery.selection.iter().cloned().collect()
+    }
+
+    fn ask_to_delete(&mut self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let target = if ids.len() == 1 {
+            self.photo_name(&ids[0]).map_or_else(
+                || Zeroizing::new("this photo".into()),
+                |name| Zeroizing::new(format!("“{name}”")),
+            )
+        } else {
+            Zeroizing::new(format!("{} photos", ids.len()))
+        };
+        self.gallery.actions = Some(PhotoActions::Confirm {
+            ids,
+            target,
+            permanent: self.gallery.in_trash,
+            choice: 0,
+        });
+    }
+
+    fn photo_name(&self, id: &str) -> Option<&str> {
+        if let Some(viewer) = &self.gallery.viewer {
+            return Some(viewer.picture.name.as_str());
+        }
+        let start = self.gallery.page * PAGE;
+        let slot = self
+            .gallery
+            .ids
+            .get(start..)?
+            .iter()
+            .position(|entry| entry == id)?;
+        Some(self.gallery.tiles.get(slot)?.as_ref()?.name.as_str())
+    }
+
+    fn remove_photos(&mut self, ids: Vec<String>, action: RemovePhoto) -> Result<()> {
+        let mut completed = 0;
+        let result = ids.iter().try_for_each(|id| {
+            match action {
+                RemovePhoto::Trash => self.store.trash_photo(id)?,
+                RemovePhoto::Restore => self.store.restore_trashed_photo(id)?,
+                RemovePhoto::Purge => self.store.permanently_delete_trashed(id)?,
+            }
+            self.gallery.selection.remove(id);
+            completed += 1;
+            Ok(())
+        });
+        if completed > 0 {
+            if matches!(action, RemovePhoto::Restore) {
+                self.reload_albums()?;
+            }
+            self.refresh_after_removal()?;
+            let message = match action {
+                RemovePhoto::Trash => {
+                    format!("{completed} moved to Trash. Cloud backups unchanged.")
+                }
+                RemovePhoto::Restore => format!("{completed} restored to their original albums."),
+                RemovePhoto::Purge => format!("{completed} permanently deleted from this vault."),
+            };
+            text(self.status, &message);
+        }
+        result
+    }
+
+    fn refresh_after_removal(&mut self) -> Result<()> {
+        let viewer_index = self.gallery.viewer.as_ref().map(|viewer| viewer.index);
+        if self.gallery.in_trash {
+            self.gallery.ids = self.store.recently_deleted()?;
+        } else {
+            self.reload_albums()?;
+            self.update_photo_ids();
+        }
+        self.gallery.page = self
+            .gallery
+            .page
+            .min(self.gallery.ids.len().saturating_sub(1) / PAGE);
+        if let Some(index) = viewer_index {
+            if !self.gallery.ids.is_empty() {
+                return self.view_photo(index.min(self.gallery.ids.len() - 1));
+            }
+            self.back_to_photos();
+        } else {
+            self.gallery.clear_tile_focus();
+            self.load_tiles();
+            self.render();
+        }
         Ok(())
     }
 
-    fn restore_selected(&mut self) -> Result<()> {
-        let ids: Vec<_> = self.gallery.selection.iter().cloned().collect();
-        for id in &ids { self.store.restore_trashed_photo(id)?; }
-        self.open_trash()?;
-        text(self.status, &format!("{} photos restored to their original albums.", ids.len()));
-        Ok(())
-    }
-
-    fn delete_selected_forever(&mut self) -> Result<()> {
-        if !confirm(self.window, "PERMANENTLY delete selected photos? This cannot be undone. Cloud backups are unchanged.") { return Ok(()); }
-        let ids: Vec<_> = self.gallery.selection.iter().cloned().collect();
-        for id in &ids { self.store.permanently_delete_trashed(id)?; }
-        self.open_trash()?;
-        text(self.status, &format!("{} local encrypted photos permanently deleted.", ids.len()));
-        Ok(())
-    }
-
-    fn export_selected(&mut self) -> Result<()> {
-        let ids: Vec<_> = self.gallery.selection.iter().cloned().collect();
+    fn export_photos(&mut self, ids: Vec<String>) -> Result<()> {
         let mut exported = 0;
         for id in ids {
             let photo = self.store.read(&id)?;
-            let Some(destination) = export_path(self.window, &photo.name) else { break; };
+            let Some(destination) = export_path(self.window, &photo.name) else {
+                break;
+            };
+            if MUST_LOCK.swap(false, Ordering::SeqCst) {
+                self.lock();
+                return Ok(());
+            }
             if destination.exists() {
                 text(self.status, "Export cancelled: destination already exists.");
                 return Ok(());
@@ -452,8 +667,14 @@ impl App {
             self.store.export_photo(&id, &destination)?;
             exported += 1;
         }
-        self.render();
-        text(self.status, &format!("{exported} original photos exported unencrypted. Protect the exported files."));
+        if exported > 0 {
+            text(
+                self.status,
+                &format!(
+                    "{exported} original photos exported unencrypted. Protect the exported files."
+                ),
+            );
+        }
         Ok(())
     }
 
@@ -461,10 +682,7 @@ impl App {
         let gallery = &self.gallery;
         let count = gallery.ids.len();
         let message = if gallery.selecting {
-            format!(
-                "{} selected  ·  Use Move, Export, Delete, or Restore.",
-                gallery.selection.len()
-            )
+            format!("{} selected", gallery.selection.len())
         } else if count == 0 {
             String::new()
         } else if count <= PAGE {
@@ -494,6 +712,7 @@ impl App {
             (16, NewAlbum) => {
                 let name = input(self.flow.album_name);
                 self.gallery.catalog = self.store.add_album(&name)?;
+                self.populate_album_list();
                 text(self.flow.album_name, "");
                 self.open_album(Album::Custom(self.gallery.catalog.names().len() - 1));
             }
@@ -519,11 +738,9 @@ impl App {
                 self.page(MovePhotos, "Choose the album for your selected photos.");
             }
             (20 | 21, Albums | Photos | Trash | MovePhotos) => self.step_page(id == 21),
-            (46, Albums | Photos | Trash) => self.open_trash()?,
-            (44, Photos) if self.gallery.has_selection() => self.export_selected()?,
-            (45, Photos) if self.gallery.has_selection() => self.trash_selected()?,
-            (47, Trash) if self.gallery.has_selection() => self.restore_selected()?,
-            (48, Trash) if self.gallery.has_selection() => self.delete_selected_forever()?,
+            (44, Photos) => self.export_photos(self.selected_ids())?,
+            (45, Photos) | (48, Trash) => self.ask_to_delete(self.selected_ids()),
+            (47, Trash) => self.remove_photos(self.selected_ids(), RemovePhoto::Restore)?,
             (22..=24, Viewer) => self.zoom_photo(id),
             (25, Viewer) => self.toggle_fullscreen(),
             (26, Viewer | MovePhotos) => self.back_to_photos(),
@@ -593,46 +810,205 @@ impl App {
         self.activate_tile(slot)
     }
 
-    pub(super) fn photo_context_menu(&mut self, x: i32, y: i32) -> Result<()> {
-        if self.gallery.busy() || !matches!(self.flow.screen, Screen::Photos | Screen::Trash) { return Ok(()); }
-        let area = layout::bounds(self.window);
-        let Some(slot) = (0..PAGE).find(|slot| {
-            let tile = Gallery::tile(area, *slot, self.flow.screen);
-            x >= tile.left && x < tile.right && y >= tile.top && y < tile.bottom
-        }) else { return Ok(()); };
-        let index = self.gallery.page * PAGE + slot;
-        let Some(id) = self.gallery.ids.get(index).cloned() else { return Ok(()); };
-        if !self.gallery.selection.contains(&id) {
-            self.gallery.selection.clear();
-            self.gallery.selection.insert(id);
+    pub(super) fn photo_context_menu(&mut self, x: i32, y: i32) {
+        if self.gallery.busy() || matches!(self.gallery.actions, Some(PhotoActions::Confirm { .. }))
+        {
+            return;
         }
-        self.gallery.selecting = true;
-        self.gallery.focused_tile = Some(slot);
-        self.render();
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() { return Ok(()); }
-            let is_trash = self.flow.screen == Screen::Trash;
-            if is_trash {
-                AppendMenuW(menu, MF_STRING, 47, wide("Restore").as_ptr());
-                AppendMenuW(menu, MF_STRING, 48, wide("Delete permanently...").as_ptr());
-            } else {
-                AppendMenuW(menu, MF_STRING, 44, wide("Export original...").as_ptr());
-                AppendMenuW(menu, MF_STRING, 45, wide("Move to Recently Deleted...").as_ptr());
+        self.dismiss_photo_actions();
+        let area = layout::bounds(self.window);
+        let (index, menu_area) = match self.flow.screen {
+            Screen::Viewer => {
+                let Some(viewer) = &self.gallery.viewer else {
+                    return;
+                };
+                let viewport = viewer_area(self.window, self.gallery.fullscreen());
+                if !layout::contains(viewport, x, y)
+                    || !layout::contains(
+                        viewer.picture.draw_rect(viewport, viewer.zoom, viewer.pan),
+                        x,
+                        y,
+                    )
+                {
+                    return;
+                }
+                (viewer.index, viewport)
             }
-            let mut point = POINT { x, y };
-            ClientToScreen(self.window, &mut point);
-            let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, self.window, std::ptr::null()) as usize;
-            DestroyMenu(menu);
-            match choice {
-                44 => self.export_selected()?,
-                45 => self.trash_selected()?,
-                47 => self.restore_selected()?,
-                48 => self.delete_selected_forever()?,
-                _ => {}
+            Screen::Photos | Screen::Trash => {
+                let Some(slot) = (0..PAGE).find(|&slot| {
+                    layout::contains(Gallery::tile(area, slot, self.flow.screen), x, y)
+                }) else {
+                    return;
+                };
+                let content = RECT {
+                    left: layout::CONTENT,
+                    top: layout::GRID_TOP,
+                    ..area
+                };
+                (self.gallery.page * PAGE + slot, content)
             }
+            _ => return,
+        };
+        let Some(id) = self.gallery.ids.get(index).cloned() else {
+            return;
+        };
+        let bounds = layout::rect(
+            x.clamp(menu_area.left, (menu_area.right - 208).max(menu_area.left)),
+            y.clamp(menu_area.top, (menu_area.bottom - 82).max(menu_area.top)),
+            208,
+            82,
+        );
+        self.gallery.actions = Some(PhotoActions::Menu {
+            id,
+            bounds,
+            in_trash: self.gallery.in_trash,
+            choice: None,
+        });
+    }
+
+    pub(super) fn dismiss_photo_actions(&mut self) {
+        self.gallery.actions = None;
+    }
+
+    pub(super) fn dismiss_context_menu(&mut self) {
+        if matches!(self.gallery.actions, Some(PhotoActions::Menu { .. })) {
+            self.dismiss_photo_actions();
+        }
+    }
+
+    pub(super) fn click_photo_actions(&mut self, x: i32, y: i32) -> Result<()> {
+        let area = layout::bounds(self.window);
+        let choice = self.gallery.actions.as_ref().and_then(|actions| {
+            actions
+                .choices(area)
+                .iter()
+                .position(|&rect| layout::contains(rect, x, y))
+        });
+        if let Some(choice) = choice {
+            self.run_photo_action(choice)
+        } else {
+            if matches!(self.gallery.actions, Some(PhotoActions::Menu { .. })) {
+                self.dismiss_photo_actions();
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn hover_photo_actions(&mut self, x: i32, y: i32) -> bool {
+        let area = layout::bounds(self.window);
+        let Some(actions @ PhotoActions::Menu { .. }) = &mut self.gallery.actions else {
+            return false;
+        };
+        let hover = actions
+            .choices(area)
+            .iter()
+            .position(|&rect| layout::contains(rect, x, y));
+        if let PhotoActions::Menu { choice, .. } = actions
+            && *choice != hover
+        {
+            *choice = hover;
+            return true;
+        }
+        false
+    }
+
+    fn photo_action_key(&mut self, key: u16) -> Result<()> {
+        match key {
+            VK_ESCAPE => self.dismiss_photo_actions(),
+            VK_RETURN | VK_SPACE => {
+                let choice = match self.gallery.actions.as_ref() {
+                    Some(PhotoActions::Menu { choice, .. }) => *choice,
+                    Some(PhotoActions::Confirm { choice, .. }) => Some(*choice),
+                    None => None,
+                };
+                if let Some(choice) = choice {
+                    self.run_photo_action(choice)?;
+                }
+            }
+            VK_DOWN | VK_UP | VK_LEFT | VK_RIGHT | VK_TAB => match &mut self.gallery.actions {
+                Some(PhotoActions::Menu { choice, .. }) => {
+                    *choice = Some(choice.map_or(usize::from(key == VK_UP), |choice| 1 - choice));
+                }
+                Some(PhotoActions::Confirm { choice, .. }) => *choice = 1 - *choice,
+                None => {}
+            },
+            _ => {}
         }
         Ok(())
+    }
+
+    fn run_photo_action(&mut self, choice: usize) -> Result<()> {
+        match self.gallery.actions.take() {
+            Some(PhotoActions::Menu { id, in_trash, .. }) => match (in_trash, choice) {
+                (true, 0) => self.remove_photos(vec![id], RemovePhoto::Restore)?,
+                (false, 0) => self.export_photos(vec![id])?,
+                (_, 1) => self.ask_to_delete(vec![id]),
+                _ => {}
+            },
+            Some(PhotoActions::Confirm { ids, permanent, .. }) if choice == 1 => {
+                let action = if permanent {
+                    RemovePhoto::Purge
+                } else {
+                    RemovePhoto::Trash
+                };
+                self.remove_photos(ids, action)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn paint_photo_actions(&self, dc: HDC) {
+        let Some(actions) = &self.gallery.actions else {
+            return;
+        };
+        let area = layout::bounds(self.window);
+        let rect = actions.bounds(area);
+        let [first, second] = actions.choices(area);
+        theme::card(dc, &rect, false, false);
+        match actions {
+            PhotoActions::Menu {
+                in_trash, choice, ..
+            } => {
+                let (first_label, second_label) = if *in_trash {
+                    ("Restore", "Delete permanently")
+                } else {
+                    ("Export original…", "Delete")
+                };
+                theme::action_row(dc, first, first_label, *choice == Some(0));
+                theme::action_row(dc, second, second_label, *choice == Some(1));
+            }
+            PhotoActions::Confirm {
+                ids,
+                target,
+                permanent,
+                choice,
+            } => {
+                let (title, explanation, button) = if *permanent {
+                    (
+                        "Delete permanently?",
+                        "This cannot be undone. Cloud backups are unaffected.",
+                        "Delete permanently",
+                    )
+                } else {
+                    (
+                        if ids.len() == 1 {
+                            "Delete photo?"
+                        } else {
+                            "Delete photos?"
+                        },
+                        "Moved to Trash and recoverable for 30 days.",
+                        "Delete",
+                    )
+                };
+                let line = |top, height| layout::rect(rect.left + 8, rect.top + top, 424, height);
+                theme::album_label(dc, line(9, 28), title, false);
+                theme::album_label(dc, line(40, 24), target, false);
+                theme::album_label(dc, line(68, 25), explanation, true);
+                theme::action_button(dc, first, "Cancel", *choice == 0, false);
+                theme::action_button(dc, second, button, *choice == 1, true);
+            }
+        }
     }
 
     fn activate_tile(&mut self, slot: usize) -> Result<()> {
@@ -668,13 +1044,8 @@ impl App {
                 }
                 self.render();
                 self.photo_status();
-            } else if self.flow.screen == Screen::Photos {
-                self.view_photo(index)?;
             } else {
-                self.gallery.selecting = true;
-                self.gallery.selection.insert(id.clone());
-                self.render();
-                self.photo_status();
+                self.view_photo(index)?;
             }
         }
         Ok(())
@@ -790,7 +1161,12 @@ impl App {
     }
 
     fn view_photo(&mut self, index: usize) -> Result<()> {
-        let picture = Picture::load(&mut self.store, &self.gallery.ids[index], 4096)?;
+        let id = &self.gallery.ids[index];
+        let picture = if self.gallery.in_trash {
+            Picture::load_trashed(&mut self.store, id, 4096)?
+        } else {
+            Picture::load(&mut self.store, id, 4096)?
+        };
         self.gallery.tiles.clear();
         self.gallery.viewer = Some(Viewer {
             index,
@@ -820,23 +1196,30 @@ impl App {
     fn back_to_photos(&mut self) {
         self.gallery.leave_fullscreen(self.window);
         if let Some(viewer) = self.gallery.viewer.take() {
-            self.gallery.page = viewer.index / PAGE;
+            self.gallery.page =
+                (viewer.index / PAGE).min(self.gallery.ids.len().saturating_sub(1) / PAGE);
         }
         self.load_tiles();
-        self.page(Screen::Photos, "");
+        self.page(self.gallery.photo_screen(), "");
         self.photo_status();
     }
 
     fn zoom_photo(&mut self, id: usize) {
+        self.change_zoom(
+            match id {
+                22 => 0.8,
+                23 => 1.25,
+                _ => 0.0,
+            },
+            None,
+        );
+    }
+
+    fn change_zoom(&mut self, factor: f64, anchor: Option<(i32, i32)>) {
         let area = viewer_area(self.window, self.gallery.fullscreen());
         if let Some(viewer) = &mut self.gallery.viewer {
-            viewer.zoom = match id {
-                22 => (viewer.zoom / 1.25).max(1.0),
-                23 => (viewer.zoom * 1.25).min(4.0),
-                _ => 1.0,
-            };
-            viewer.clamp_pan(area);
-            self.viewer_status();
+            let zoom = (viewer.zoom * factor).clamp(1.0, 4.0);
+            viewer.zoom_at(area, zoom, anchor);
         }
         self.render();
     }
@@ -905,6 +1288,10 @@ impl App {
     }
 
     pub(super) fn navigation_key(&mut self, key: u16) -> Result<bool> {
+        if self.gallery.actions_open() {
+            self.photo_action_key(key)?;
+            return Ok(true);
+        }
         if self.flow.screen != Screen::Viewer {
             return self.grid_key(key);
         }
@@ -916,6 +1303,11 @@ impl App {
             VK_ESCAPE => self.back_to_photos(),
             VK_ADD | VK_OEM_PLUS => self.zoom_photo(23),
             VK_SUBTRACT | VK_OEM_MINUS => self.zoom_photo(22),
+            VK_DELETE => {
+                if let Some(viewer) = &self.gallery.viewer {
+                    self.ask_to_delete(vec![self.gallery.ids[viewer.index].clone()]);
+                }
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -923,19 +1315,26 @@ impl App {
 
     fn grid_key(&mut self, key: u16) -> Result<bool> {
         let screen = self.flow.screen;
-        if key == VK_DELETE && matches!(screen, Screen::Photos | Screen::Trash) {
-            if self.gallery.selection.is_empty() {
-                if let Some(slot) = self.gallery.focused_tile {
-                    if let Some(id) = self.gallery.ids.get(self.gallery.page * PAGE + slot) {
-                        self.gallery.selection.insert(id.clone());
-                    }
-                }
-            }
-            if !self.gallery.selection.is_empty() {
-                if screen == Screen::Trash { self.delete_selected_forever()?; }
-                else { self.trash_selected()?; }
-            }
+        if key == VK_DELETE
+            && matches!(screen, Screen::Photos | Screen::Trash)
+            && !self.gallery.busy()
+        {
+            let ids = if self.gallery.selecting {
+                self.selected_ids()
+            } else {
+                self.gallery
+                    .focused_tile
+                    .filter(|_| unsafe { GetFocus() } == self.window)
+                    .and_then(|slot| self.gallery.ids.get(self.gallery.page * PAGE + slot))
+                    .cloned()
+                    .into_iter()
+                    .collect()
+            };
+            self.ask_to_delete(ids);
             return Ok(true);
+        }
+        if unsafe { GetFocus() } == self.flow.album_list && key != VK_ESCAPE {
+            return Ok(false);
         }
         if self.gallery.busy()
             || !matches!(screen, Screen::Albums | Screen::Photos | Screen::Trash | Screen::MovePhotos)
@@ -984,9 +1383,17 @@ impl App {
         Ok(true)
     }
 
-    pub(super) fn wheel(&mut self, delta: i16) -> bool {
-        if self.flow.screen == Screen::Viewer && delta != 0 {
-            self.zoom_photo(if delta > 0 { 23 } else { 22 });
+    pub(super) fn wheel(&mut self, delta: i16, screen_x: i32, screen_y: i32) -> bool {
+        if self.flow.screen == Screen::Viewer && !self.gallery.actions_open() && delta != 0 {
+            let mut cursor = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            unsafe {
+                ScreenToClient(self.window, &mut cursor);
+            }
+            let factor = 1.15_f64.powf(f64::from(delta) / f64::from(WHEEL_DELTA));
+            self.change_zoom(factor, Some((cursor.x, cursor.y)));
             true
         } else {
             false
@@ -1070,7 +1477,11 @@ impl App {
                             bottom: middle,
                             ..area
                         },
-                        "No photos here yet",
+                        if gallery.in_trash {
+                            "Trash is empty"
+                        } else {
+                            "No photos here yet"
+                        },
                     );
                     theme::caption(
                         dc,
@@ -1080,7 +1491,11 @@ impl App {
                             bottom: middle + 28,
                             ..area
                         },
-                        "Choose + Add photos to import pictures into this album.",
+                        if gallery.in_trash {
+                            "Deleted photos are kept here for 30 days."
+                        } else {
+                            "Choose + Add photos to import pictures into this album."
+                        },
                     );
                 }
                 for (slot, picture) in gallery.tiles.iter().enumerate() {
@@ -1180,9 +1595,11 @@ impl App {
             _ => {}
         }
         if matches!(self.flow.screen, Screen::Albums | Screen::MovePhotos)
-            || self.flow.screen == Screen::Photos && gallery.has_photos()
+            || matches!(self.flow.screen, Screen::Photos | Screen::Trash) && gallery.has_photos()
         {
-            let hint = if gallery.selecting && self.flow.screen == Screen::Photos {
+            let hint = if gallery.selecting
+                && matches!(self.flow.screen, Screen::Photos | Screen::Trash)
+            {
                 "Arrow keys to browse  ·  Space to select  ·  Esc to cancel"
             } else {
                 "Arrow keys to browse  ·  Enter to open"
@@ -1205,10 +1622,6 @@ fn viewer_area(window: HWND, fullscreen: bool) -> RECT {
     layout::viewer(layout::bounds(window), fullscreen)
 }
 
-fn confirm(window: HWND, message: &str) -> bool {
-    unsafe { MessageBoxW(window, wide(message).as_ptr(), wide("Slate confirmation").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
-}
-
 fn export_path(window: HWND, name: &str) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let safe_name = std::path::Path::new(name).file_name()?.to_str()?;
@@ -1223,8 +1636,64 @@ fn export_path(window: HWND, name: &str) -> Option<std::path::PathBuf> {
     dialog.lpstrFilter = filter.as_ptr();
     dialog.lpstrFile = path.as_mut_ptr();
     dialog.nMaxFile = path.len() as u32;
-    dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT;
-    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 { return None; }
+    dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
+        return None;
+    }
     let end = path.iter().position(|&unit| unit == 0)?;
-    Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(&path[..end])))
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+        &path[..end],
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trash_thumbnails_use_the_album_photo_grid() {
+        let area = layout::rect(0, 0, 820, 580);
+        assert_eq!(Gallery::page_size(Screen::Trash), PAGE);
+        for slot in 0..PAGE {
+            let photo = Gallery::tile(area, slot, Screen::Photos);
+            let trash = Gallery::tile(area, slot, Screen::Trash);
+            assert_eq!(
+                (trash.left, trash.top, trash.right, trash.bottom),
+                (photo.left, photo.top, photo.right, photo.bottom),
+            );
+            assert!(trash.right <= area.right && trash.bottom <= area.bottom);
+        }
+    }
+
+    #[test]
+    fn zoom_preserves_the_cursor_anchor_and_fit_recenters_the_photo() {
+        let area = layout::rect(0, 0, 800, 500);
+        let mut viewer = Viewer {
+            index: 0,
+            picture: Picture {
+                name: Zeroizing::new(String::new()),
+                pixels: Zeroizing::new(Vec::new()),
+                width: 500,
+                height: 500,
+            },
+            zoom: 1.0,
+            pan: (0, 0),
+            drag: None,
+        };
+        let anchor = (450, 300);
+        let before = viewer.picture.draw_rect(area, viewer.zoom, viewer.pan);
+        viewer.zoom_at(area, 1.8, Some(anchor));
+        let after = viewer.picture.draw_rect(area, viewer.zoom, viewer.pan);
+        for (point, start, end, new_start, new_end) in [
+            (anchor.0, before.left, before.right, after.left, after.right),
+            (anchor.1, before.top, before.bottom, after.top, after.bottom),
+        ] {
+            assert_eq!(
+                (point - start) * (new_end - new_start),
+                (point - new_start) * (end - start)
+            );
+        }
+        viewer.zoom_at(area, 1.0, Some(anchor));
+        assert_eq!(viewer.pan, (0, 0));
+    }
 }

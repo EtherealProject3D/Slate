@@ -123,6 +123,36 @@ pub(super) fn paint_background(dc: HDC, dirty: &RECT, panel: Option<RECT>) {
     }
 }
 
+pub(super) fn paint_frame(dc: HDC, dirty: RECT, draw: impl Fn(HDC)) {
+    let width = dirty.right - dirty.left;
+    let height = dirty.bottom - dirty.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    unsafe {
+        let buffer = CreateCompatibleDC(dc);
+        if buffer.is_null() {
+            draw(dc);
+            return;
+        }
+        let bitmap = CreateCompatibleBitmap(dc, width, height);
+        if bitmap.is_null() {
+            DeleteDC(buffer);
+            draw(dc);
+            return;
+        }
+        let original = SelectObject(buffer, bitmap);
+        SetViewportOrgEx(buffer, -dirty.left, -dirty.top, std::ptr::null_mut());
+        draw(buffer);
+        BitBlt(
+            dc, dirty.left, dirty.top, width, height, buffer, dirty.left, dirty.top, SRCCOPY,
+        );
+        SelectObject(buffer, original);
+        DeleteObject(bitmap);
+        DeleteDC(buffer);
+    }
+}
+
 pub(super) fn card(dc: HDC, rect: &RECT, selected: bool, focused: bool) {
     rounded(
         dc,
@@ -245,9 +275,11 @@ pub(super) fn style_caption(window: HWND) {
 
 pub(super) fn window_message(message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     match message {
-        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
             let dc = w as HDC;
-            let background = if message == WM_CTLCOLOREDIT {
+            let background = if message == WM_CTLCOLORLISTBOX {
+                RAIL
+            } else if message == WM_CTLCOLOREDIT {
                 INPUT
             } else if unsafe { GetWindowLongPtrW(l as HWND, GWLP_USERDATA) } == 1 {
                 CANVAS
@@ -262,11 +294,68 @@ pub(super) fn window_message(message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
         }
         WM_DRAWITEM => {
             let item = unsafe { &*(l as *const DRAWITEMSTRUCT) };
-            draw_button(item);
+            if item.CtlID as usize == super::onboarding::ALBUM_LIST_ID {
+                draw_album_row(item);
+            } else {
+                draw_button(item);
+            }
             Some(1)
         }
         _ => None,
     }
+}
+
+fn draw_album_row(item: &DRAWITEMSTRUCT) {
+    let rect = item.rcItem;
+    let selected = item.itemState & ODS_SELECTED != 0;
+    let focused = item.itemState & ODS_FOCUS != 0;
+    fill(item.hDC, &rect, RAIL);
+    if item.itemID == u32::MAX {
+        return;
+    }
+    if selected || focused {
+        rounded(
+            item.hDC,
+            &rect,
+            NAV_ACTIVE,
+            if focused { FOCUS } else { NAV_ACTIVE },
+        );
+    }
+    if selected {
+        fill(
+            item.hDC,
+            &layout::rect(rect.left, rect.top + 6, 3, 22),
+            FOCUS,
+        );
+    }
+    let row = item.itemID as usize;
+    let length = unsafe { SendMessageW(item.hwndItem, LB_GETTEXTLEN, row, 0) };
+    if length > 0 {
+        let mut label = zeroize::Zeroizing::new(vec![0u16; length as usize + 1]);
+        let read =
+            unsafe { SendMessageW(item.hwndItem, LB_GETTEXT, row, label.as_mut_ptr() as isize) };
+        if read > 0 {
+            let name = zeroize::Zeroizing::new(String::from_utf16_lossy(&label[..read as usize]));
+            album_label(item.hDC, rect, &name, false);
+        }
+    }
+}
+
+pub(super) fn action_row(dc: HDC, rect: RECT, label: &str, active: bool) {
+    if active {
+        rounded(dc, &rect, NAV_ACTIVE, FOCUS);
+    }
+    album_label(dc, rect, label, false);
+}
+
+pub(super) fn action_button(dc: HDC, rect: RECT, label: &str, focused: bool, destructive: bool) {
+    let color = if destructive {
+        rgb(106, 47, 52)
+    } else {
+        BUTTON
+    };
+    rounded(dc, &rect, color, if focused { FOCUS } else { BORDER });
+    caption(dc, rect, label);
 }
 
 fn draw_button(item: &DRAWITEMSTRUCT) {

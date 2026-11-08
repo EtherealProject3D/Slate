@@ -43,6 +43,8 @@ impl Screen {
     }
 }
 
+pub(super) const ALBUM_LIST_ID: usize = 103;
+
 type Reply<T> = mpsc::Receiver<std::result::Result<T, &'static str>>;
 
 enum Connection {
@@ -63,6 +65,7 @@ pub(super) struct Flow {
     recovery: HWND,
     album_label: HWND,
     pub(super) album_name: HWND,
+    pub(super) album_list: HWND,
     buttons: [HWND; 48],
     attempts: u8,
     retry_after: Option<Instant>,
@@ -182,11 +185,14 @@ impl Flow {
             "Upload encrypted",
             "Export",
             "Delete",
-            "Recently Deleted",
+            "",
             "Restore",
             "Delete Forever",
         ];
         let buttons = std::array::from_fn(|i| {
+            if i == 45 {
+                return std::ptr::null_mut();
+            }
             control(
                 "BUTTON",
                 labels[i],
@@ -198,6 +204,19 @@ impl Flow {
                 i + 1,
             )
         });
+        let album_list = control(
+            "LISTBOX",
+            "",
+            WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED) as u32,
+            10,
+            222,
+            layout::RAIL - 20,
+            200,
+            ALBUM_LIST_ID,
+        );
+        unsafe {
+            SendMessageW(album_list, LB_SETITEMHEIGHT, 0, 34);
+        }
         Self {
             screen: if kind.is_some() {
                 Screen::Unlock
@@ -213,6 +232,7 @@ impl Flow {
             recovery,
             album_label,
             album_name,
+            album_list,
             buttons,
             attempts: 0,
             retry_after: None,
@@ -277,6 +297,7 @@ impl App {
     }
 
     pub(super) fn page(&mut self, screen: Screen, message: &str) {
+        self.dismiss_photo_actions();
         self.flow.screen = screen;
         self.gallery.clear_tile_focus();
         text(self.status, message);
@@ -311,13 +332,16 @@ impl App {
                     Connection::Review(_) => &[13, 12],
                     Connection::Saving(_) => &[],
                 },
-                Albums => &[17, 27, 14, 39, 46, 4, 15, 5, 20, 21],
+                Albums => &[17, 27, 14, 39, 4, 15, 5, 20, 21],
                 NewAlbum => &[17, 27, 14, 4, 16],
-                Photos if self.gallery.has_selection() => &[17, 27, 14, 39, 46, 4, 18, 19, 44, 45, 20, 21],
-                Photos if self.gallery.has_photos() => &[17, 27, 14, 39, 46, 4, 18, 5, 20, 21],
-                Photos => &[17, 27, 14, 39, 46, 4, 5],
+                Photos if self.gallery.has_selection() => {
+                    &[17, 27, 14, 39, 4, 18, 19, 44, 45, 20, 21]
+                }
+                Photos if self.gallery.has_photos() => &[17, 27, 14, 39, 4, 18, 5, 20, 21],
+                Photos => &[17, 27, 14, 39, 4, 5],
                 Trash if self.gallery.has_selection() => &[17, 27, 14, 39, 4, 18, 47, 48, 20, 21],
-                Trash => &[17, 27, 14, 39, 4, 18, 20, 21],
+                Trash if self.gallery.has_photos() => &[17, 27, 14, 39, 4, 18, 20, 21],
+                Trash => &[17, 27, 14, 39, 4],
                 MovePhotos => &[17, 27, 14, 4, 26, 20, 21],
                 Viewer => &[26, 6, 7, 22, 24, 23, 25],
                 Settings => &[40, 41, 42, 4],
@@ -335,7 +359,7 @@ impl App {
             Drive => "Google Drive",
             Albums => "Albums",
             Photos => self.gallery.album_name(),
-            Trash => "Recently Deleted",
+            Trash => "Trash",
             NewAlbum => "New album",
             MovePhotos => "Move photos",
             Viewer => "Photo viewer",
@@ -351,10 +375,10 @@ impl App {
         }
         text(
             self.flow.buttons[25],
-            if screen == MovePhotos {
-                "Cancel"
-            } else {
-                "← Back to album"
+            match screen {
+                MovePhotos => "Cancel",
+                Viewer if self.gallery.photo_screen() == Trash => "← Back to Trash",
+                _ => "← Back to album",
             },
         );
         text(
@@ -486,6 +510,23 @@ impl App {
             ] {
                 ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
             }
+            let show_albums = matches!(screen, Albums | Photos | Trash);
+            if show_albums {
+                let list = self.flow.album_list;
+                layout::position(
+                    list,
+                    layout::rect(10, 222, layout::RAIL - 20, area.bottom - 300),
+                    self.flow.buttons[38],
+                    SWP_SHOWWINDOW,
+                );
+                EnableWindow(list, i32::from(!self.gallery.busy()));
+                let active = self.gallery.active_album_row(screen);
+                if SendMessageW(list, LB_GETCURSEL, 0, 0) != active {
+                    SendMessageW(list, LB_SETCURSEL, active as usize, 0);
+                }
+            } else {
+                ShowWindow(self.flow.album_list, SW_HIDE);
+            }
             for (i, button) in self.flow.buttons.iter().enumerate() {
                 if !visible(i + 1) {
                     ShowWindow(*button, SW_HIDE);
@@ -493,7 +534,8 @@ impl App {
             }
             let mut previous = self.flow.album_name;
             let mut first_enabled = None;
-            let mut keep_focus = focus == self.window && self.gallery.tile_has_focus();
+            let mut keep_focus = focus == self.window && self.gallery.tile_has_focus()
+                || show_albums && focus == self.flow.album_list;
             for (position, id) in buttons
                 .iter()
                 .copied()
@@ -508,7 +550,7 @@ impl App {
                 };
                 let appearance = match id {
                     8 if keypad => 2,
-                    17 if !self.gallery.all_photos_active(screen) => 1,
+                    17 if screen == Albums => 1,
                     27 if self.gallery.all_photos_active(screen) => 1,
                     4 | 14 | 17 | 27 => 0,
                     _ if screen.sidebar() => 3,
@@ -518,7 +560,11 @@ impl App {
                 layout::position(
                     button,
                     button_rect(area, screen, keypad, id, position),
-                    previous,
+                    if id == 4 && show_albums {
+                        self.flow.album_list
+                    } else {
+                        previous
+                    },
                     SWP_SHOWWINDOW,
                 );
                 InvalidateRect(button, std::ptr::null(), 0);
@@ -889,7 +935,6 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             14 => rect(10, 122, layout::RAIL - 20, 44),
             4 => rect(10, area.bottom - 60, layout::RAIL - 20, 44),
             39 => rect(10, 171, layout::RAIL - 20, 44),
-            46 => rect(10, 220, layout::RAIL - 20, 44),
             44 => rect(area.right - 409, 22, 116, 38),
             45 => rect(area.right - 535, 22, 116, 38),
             47 => rect(area.right - 283, 22, 116, 38),

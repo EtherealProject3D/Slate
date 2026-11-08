@@ -22,6 +22,10 @@ pub(super) fn rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
     }
 }
 
+pub(super) fn contains(rect: RECT, x: i32, y: i32) -> bool {
+    (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
+}
+
 pub(super) fn pin_card(area: RECT) -> RECT {
     rect(
         (area.right - 322) / 2,

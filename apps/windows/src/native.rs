@@ -145,6 +145,9 @@ impl App {
         self.end_drag();
         self.gallery.leave_fullscreen(self.window);
         self.gallery = gallery::Gallery::default();
+        unsafe {
+            SendMessageW(self.flow.album_list, LB_RESETCONTENT, 0, 0);
+        }
         self.was_unlocked = false;
     }
 
@@ -239,6 +242,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     return 0;
                 }
                 WM_SIZE if w != SIZE_MINIMIZED as usize => {
+                    app.dismiss_context_menu();
                     app.render();
                     app.resize_viewer();
                     unsafe {
@@ -246,12 +250,25 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     return 0;
                 }
+                WM_ACTIVATE if w as u16 == WA_INACTIVE as u16 => {
+                    app.dismiss_context_menu();
+                    unsafe {
+                        InvalidateRect(window, std::ptr::null(), 0);
+                    }
+                }
                 WM_COMMAND => {
                     // EDIT notifications carry the field ID, not a button click.
-                    if w >> 16 == 0
-                        && let Err(error) = app.command(w & 0xffff, window)
-                    {
-                        app.report_error(error, matches!(w & 0xffff, 1..=3));
+                    let id = w & 0xffff;
+                    let notification = w >> 16;
+                    let result = match (id, notification) {
+                        (onboarding::ALBUM_LIST_ID, code) if code == LBN_SELCHANGE as usize => {
+                            app.open_sidebar_album()
+                        }
+                        (_, 0) if !app.gallery.actions_open() => app.command(id, window),
+                        _ => Ok(()),
+                    };
+                    if let Err(error) = result {
+                        app.report_error(error, matches!(id, 1..=3));
                     }
                     unsafe {
                         InvalidateRect(window, std::ptr::null(), 1);
@@ -279,23 +296,44 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     return 0;
                 }
                 WM_MOUSEMOVE => {
-                    if w != 0 || unsafe { GetForegroundWindow() } == window { app.activity(); }
-                    if app.drag_photo(l as i16 as i32, (l >> 16) as i16 as i32) {
-                        unsafe { InvalidateRect(window, std::ptr::null(), 0); }
+                    if w != 0 || unsafe { GetForegroundWindow() } == window {
+                        app.activity();
+                    }
+                    let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
+                    if app.gallery.actions_open() {
+                        if app.hover_photo_actions(x, y) {
+                            unsafe {
+                                InvalidateRect(window, std::ptr::null(), 0);
+                            }
+                        }
+                        return 0;
+                    }
+                    if app.drag_photo(x, y) {
+                        unsafe {
+                            InvalidateRect(window, std::ptr::null(), 0);
+                        }
                         return 0;
                     }
                 }
                 WM_CAPTURECHANGED => app.end_drag(),
                 WM_RBUTTONUP => {
-                    if let Err(error) = app.photo_context_menu(l as i16 as i32, (l >> 16) as i16 as i32) {
-                        app.report_error(error, false);
+                    app.activity();
+                    app.photo_context_menu(l as i16 as i32, (l >> 16) as i16 as i32);
+                    unsafe {
+                        InvalidateRect(window, std::ptr::null(), 1);
                     }
-                    unsafe { InvalidateRect(window, std::ptr::null(), 1); }
                     return 0;
                 }
                 WM_LBUTTONUP => {
                     app.end_drag();
-                    if let Err(error) = app.click_tile(l as i16 as i32, (l >> 16) as i16 as i32) {
+                    let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
+                    let result = if app.gallery.actions_open() {
+                        app.activity();
+                        app.click_photo_actions(x, y)
+                    } else {
+                        app.click_tile(x, y)
+                    };
+                    if let Err(error) = result {
                         app.report_error(error, false);
                     }
                     unsafe {
@@ -303,9 +341,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     return 0;
                 }
-                WM_MOUSEWHEEL if app.wheel((w >> 16) as i16) => {
+                WM_MOUSEWHEEL
+                    if app.wheel((w >> 16) as i16, l as i16 as i32, (l >> 16) as i16 as i32) =>
+                {
+                    app.activity();
                     unsafe {
-                        InvalidateRect(window, std::ptr::null(), 1);
+                        InvalidateRect(window, std::ptr::null(), 0);
                     }
                     return 0;
                 }
@@ -334,8 +375,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 WM_PAINT => {
                     let mut paint: PAINTSTRUCT = unsafe { std::mem::zeroed() };
                     let dc = unsafe { BeginPaint(window, &mut paint) };
-                    app.paint_shell(dc, &paint.rcPaint);
-                    app.paint_gallery(dc);
+                    let draw = |target| {
+                        app.paint_shell(target, &paint.rcPaint);
+                        app.paint_gallery(target);
+                        app.paint_photo_actions(target);
+                    };
+                    if app.flow.screen == Screen::Viewer {
+                        theme::paint_frame(dc, paint.rcPaint, draw);
+                    } else {
+                        draw(dc);
+                    }
                     unsafe {
                         EndPaint(window, &paint);
                     }
@@ -482,6 +531,29 @@ pub fn run() {
             if message.message == WM_KEYDOWN
                 && SendMessageW(window, NAVIGATION_KEY, message.wParam, 0) != 0
             {
+                continue;
+            }
+            // Painted menus and confirmations own clicks even over child controls.
+            if (*pointer).borrow().gallery.actions_open()
+                && matches!(
+                    message.message,
+                    WM_MOUSEMOVE
+                        | WM_LBUTTONDOWN
+                        | WM_LBUTTONUP
+                        | WM_LBUTTONDBLCLK
+                        | WM_RBUTTONDOWN
+                        | WM_RBUTTONUP
+                        | WM_RBUTTONDBLCLK
+                        | WM_MOUSEWHEEL
+                )
+            {
+                if matches!(message.message, WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP) {
+                    let mut point = message.pt;
+                    ScreenToClient(window, &mut point);
+                    let client =
+                        (u32::from(point.x as u16) | u32::from(point.y as u16) << 16) as isize;
+                    SendMessageW(window, message.message, message.wParam, client);
+                }
                 continue;
             }
             if IsDialogMessageW(window, &message) == 0 {
