@@ -62,10 +62,11 @@ pub(super) struct Flow {
     recovery: HWND,
     album_label: HWND,
     pub(super) album_name: HWND,
-    buttons: [HWND; 42],
+    buttons: [HWND; 43],
     attempts: u8,
     retry_after: Option<Instant>,
     connection: Connection,
+    upload_requested: bool,
 }
 
 impl Flow {
@@ -177,6 +178,7 @@ impl Flow {
             "Back to albums",
             "Auto-lock: 5 minutes",
             "Lock when minimized: On",
+            "Upload encrypted photos",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -209,6 +211,7 @@ impl Flow {
             attempts: 0,
             retry_after: None,
             connection: Connection::Idle,
+            upload_requested: false,
         }
     }
 }
@@ -297,7 +300,7 @@ impl App {
                 Recover => &[3, 9],
                 SaveRecovery => &[10],
                 Drive => match self.flow.connection {
-                    Connection::Idle => &[11, 12],
+                    Connection::Idle => &[11, 43, 12],
                     Connection::SigningIn(..) => &[12],
                     Connection::Review(_) => &[13, 12],
                     Connection::Saving(_) => &[],
@@ -656,7 +659,12 @@ impl App {
                 self.clear_fields();
                 self.drive_page();
             }
+            (43, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
+                self.flow.upload_requested = true;
+                if let Err(message) = self.begin_drive(window) { self.flow.upload_requested = false; text(self.status, message); }
+            }
             (11, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
+                self.flow.upload_requested = false;
                 if let Err(message) = self.begin_drive(window) {
                     text(self.status, message);
                 }
@@ -666,6 +674,7 @@ impl App {
                     cancel.store(true, Ordering::Relaxed);
                 }
                 self.flow.connection = Connection::Idle;
+                self.flow.upload_requested = false;
                 self.leave_drive("Continue with your local vault.");
             }
             (13, Screen::Drive) => self.confirm_drive(),
@@ -740,12 +749,18 @@ impl App {
             return;
         };
         let root = self.root.clone();
+        let objects = if self.flow.upload_requested {
+            match self.store.list().and_then(|ids| ids.into_iter().map(|id| self.store.encrypted_object(&id).map(|blob| (id, blob))).collect::<Result<Vec<_>>>()) {
+                Ok(objects) => objects,
+                Err(error) => { text(self.status, &format!("Could not prepare encrypted photos: {error}")); return; }
+            }
+        } else { Vec::new() };
         let (send, receive) = mpsc::channel();
         thread::spawn(move || {
-            let _ = send.send(pending.confirm(&root));
+            let _ = send.send(pending.confirm_upload(&root, &objects));
         });
         self.flow.connection = Connection::Saving(receive);
-        self.page(Screen::Drive, "Saving your Google Drive destination...");
+        self.page(Screen::Drive, if self.flow.upload_requested { "Uploading encrypted photos to Google Drive..." } else { "Saving your Google Drive destination..." });
     }
 
     pub(super) fn poll_drive(&mut self) {
@@ -762,6 +777,7 @@ impl App {
             Connection::Saving(receive) => match poll(receive) {
                 Some(Ok(saved)) => {
                     self.flow.connection = Connection::Idle;
+                    self.flow.upload_requested = false;
                     self.leave_drive(&saved);
                 }
                 Some(Err(message)) => self.drive_failed(message),
@@ -773,6 +789,7 @@ impl App {
 
     fn drive_failed(&mut self, message: &str) {
         self.flow.connection = Connection::Idle;
+        self.flow.upload_requested = false;
         self.page(Screen::Drive, message);
     }
 }
@@ -805,6 +822,9 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             86,
             46,
         );
+    }
+    if screen == Screen::Drive && id == 43 {
+        return rect(24, 332, 240, 38);
     }
     if screen == Screen::Settings {
         return match id {
