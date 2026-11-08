@@ -8,6 +8,7 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -22,6 +23,7 @@ mod gallery;
 mod layout;
 mod onboarding;
 mod theme;
+mod security;
 
 use onboarding::{Flow, Screen};
 
@@ -36,6 +38,8 @@ struct App {
     flow: Flow,
     gallery: gallery::Gallery,
     was_unlocked: bool,
+    security: security::Preferences,
+    last_activity: Instant,
 }
 fn wide(s: &str) -> Zeroizing<Vec<u16>> {
     Zeroizing::new(s.encode_utf16().chain(Some(0)).collect())
@@ -111,7 +115,12 @@ impl App {
         }
     }
     fn command(&mut self, id: usize, window: HWND) -> Result<()> {
+        self.activity();
         match id {
+            39 if self.flow.screen.is_library() => self.page(Screen::Settings, "Security preferences"),
+            40 if self.flow.screen == Screen::Settings => { self.open_library("Choose an album to see its photos.")?; },
+            41 if self.flow.screen == Screen::Settings => { self.security.cycle_timeout(); self.save_security(); },
+            42 if self.flow.screen == Screen::Settings => { self.security.lock_on_minimize = !self.security.lock_on_minimize; self.save_security(); },
             1..=3 => self.authenticate(id)?,
             28..=38 => self.keypad(id)?,
             4 if self.flow.screen.is_library() => self.lock(),
@@ -119,6 +128,17 @@ impl App {
             _ => self.gallery_command(id)?,
         }
         Ok(())
+    }
+    fn activity(&mut self) {
+        self.last_activity = Instant::now();
+        self.store.vault.touch();
+    }
+    fn save_security(&mut self) {
+        self.store.vault.set_timeout(self.security.minutes);
+        match self.security.save(&self.root) {
+            Ok(()) => self.page(Screen::Settings, "Security settings saved."),
+            Err(_) => self.page(Screen::Settings, "Could not save security settings."),
+        }
     }
     fn lock_pixels(&mut self) {
         self.store.vault.lock();
@@ -194,7 +214,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
     if let Some(result) = theme::window_message(message, w, l) {
         return result;
     }
-    if message == WM_ACTIVATEAPP && w == 0 || message == WM_WTSSESSION_CHANGE {
+    if message == WM_WTSSESSION_CHANGE && matches!(w as u32, 0x6 | 0x7) {
         MUST_LOCK.store(true, Ordering::SeqCst);
     }
     let pointer = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const RefCell<App>;
@@ -212,6 +232,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     let size = unsafe { &mut *(l as *mut MINMAXINFO) };
                     size.ptMinTrackSize.x = 820;
                     size.ptMinTrackSize.y = 580;
+                    return 0;
+                }
+                WM_SIZE if w == SIZE_MINIMIZED as usize && app.security.lock_on_minimize => {
+                    app.lock();
                     return 0;
                 }
                 WM_SIZE if w != SIZE_MINIMIZED as usize => {
@@ -254,11 +278,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 WM_LBUTTONDOWN if app.begin_drag(l as i16 as i32, (l >> 16) as i16 as i32) => {
                     return 0;
                 }
-                WM_MOUSEMOVE if app.drag_photo(l as i16 as i32, (l >> 16) as i16 as i32) => {
-                    unsafe {
-                        InvalidateRect(window, std::ptr::null(), 0);
+                WM_MOUSEMOVE => {
+                    if w != 0 || unsafe { GetForegroundWindow() } == window { app.activity(); }
+                    if app.drag_photo(l as i16 as i32, (l >> 16) as i16 as i32) {
+                        unsafe { InvalidateRect(window, std::ptr::null(), 0); }
+                        return 0;
                     }
-                    return 0;
                 }
                 WM_CAPTURECHANGED => app.end_drag(),
                 WM_LBUTTONUP => {
@@ -281,6 +306,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     InvalidateRect(window, std::ptr::null(), 0);
                 },
                 NAVIGATION_KEY => {
+                    app.activity();
                     let key = w as u16;
                     if let Some(id) = app.form_command(key) {
                         if let Err(error) = app.command(id, window) {
@@ -360,12 +386,8 @@ pub fn run() {
             return;
         }
         theme::style_caption(window);
-        // This debug-only mode uses a fresh synthetic temp vault for UI checks.
-        // Release builds always keep screen-capture protection enabled.
+        // Debug-only synthetic vault for UI testing. Screenshots are allowed.
         let smoke = cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-test");
-        if !smoke {
-            SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
-        }
         let control = |kind: &str,
                        label: &str,
                        style: u32,
@@ -409,6 +431,7 @@ pub fn run() {
             // Keep the existing on-disk vault location across the rename.
             PathBuf::from(local).join("EtherealProject3D").join("Valt")
         };
+        let security = security::Preferences::load(&root);
         let store = LocalVault::new(&root);
         let (kind, message) = match store.unlock_kind() {
             Ok(Some(kind)) => (Some(kind), "Unlock Slate to see your photos."),
@@ -437,6 +460,8 @@ pub fn run() {
             flow,
             gallery: gallery::Gallery::default(),
             was_unlocked: false,
+            security,
+            last_activity: Instant::now(),
         }));
         app.borrow().render();
         let pointer = Box::into_raw(app);
