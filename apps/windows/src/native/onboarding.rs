@@ -178,7 +178,7 @@ impl Flow {
             "Back to albums",
             "Auto-lock: 5 minutes",
             "Lock when minimized: On",
-            "Upload encrypted photos",
+            "Upload encrypted",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
