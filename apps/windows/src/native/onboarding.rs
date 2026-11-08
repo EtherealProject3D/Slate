@@ -824,7 +824,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
         );
     }
     if screen == Screen::Drive && id == 43 {
-        return rect(24, 332, 240, 38);
+        return rect(356, 282, 240, 38);
     }
     if screen == Screen::Settings {
         return match id {
