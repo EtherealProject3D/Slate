@@ -123,6 +123,34 @@ impl LocalVault {
         Ok(blob)
     }
 
+    /// Restore a downloaded encrypted object into this *unlocked* vault.
+    ///
+    /// Authenticate before writing. Existing objects are never overwritten,
+    /// and no plaintext is persisted. This does not restore vault keys or headers.
+    pub fn restore_encrypted_object(&mut self, id: &str, blob: &[u8]) -> Result<bool> {
+        if !self.vault.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        if !valid_id(id) || blob.len() > MAX_ENVELOPE || blob.len() < 40
+            || hex(&blob[24..40]) != id
+        {
+            return Err(VaultError::InvalidFormat);
+        }
+        let path = self.root.join(format!("{id}.vobj"));
+        if path.try_exists()? {
+            let existing = read_bounded(&path, MAX_ENVELOPE)?;
+            if existing == blob {
+                let _verified = self.vault.decrypt(blob)?;
+                return Ok(false);
+            }
+            return Err(VaultError::Authentication);
+        }
+        // The authenticated envelope must belong to the currently unlocked vault.
+        let _verified = self.vault.decrypt(blob)?;
+        write_new(&path, blob)?;
+        Ok(true)
+    }
+
     pub fn read(&mut self, id: &str) -> Result<Photo> {
         if !valid_id(id) {
             return Err(VaultError::InvalidFormat);
@@ -203,6 +231,44 @@ mod cloud_export_tests {
         store.vault.lock();
         assert!(matches!(store.encrypted_object(&id), Err(VaultError::Locked)));
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn restore_authenticates_and_never_overwrites() {
+        let root = std::env::temp_dir().join(format!("slate-restore-{}", hex(&random::<16>().unwrap())));
+        let mut store = LocalVault::new(&root);
+        store.create(b"synthetic test passphrase", &[8u8; 32]).unwrap();
+        let id = store.import("photo.png", b"synthetic photo").unwrap();
+        let blob = store.encrypted_object(&id).unwrap();
+        assert!(!store.restore_encrypted_object(&id, &blob).unwrap());
+        let original = root.join(format!("{id}.vobj"));
+        fs::remove_file(&original).unwrap();
+        assert!(store.restore_encrypted_object(&id, &blob).unwrap());
+        assert_eq!(fs::read(&original).unwrap(), blob);
+        let mut damaged = blob.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(store.restore_encrypted_object(&id, &damaged).is_err());
+        assert_eq!(fs::read(&original).unwrap(), blob);
+        fs::remove_file(&original).unwrap();
+        assert!(store.restore_encrypted_object(&id, &damaged).is_err());
+        assert!(!original.exists());
+        store.vault.lock();
+        assert!(matches!(store.restore_encrypted_object(&id, &blob), Err(VaultError::Locked)));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn restore_rejects_objects_from_other_vaults() {
+        let root1 = std::env::temp_dir().join(format!("slate-source-{}", hex(&random::<16>().unwrap())));
+        let root2 = std::env::temp_dir().join(format!("slate-target-{}", hex(&random::<16>().unwrap())));
+        let mut source = LocalVault::new(&root1);
+        let mut target = LocalVault::new(&root2);
+        source.create(b"synthetic test passphrase", &[8u8; 32]).unwrap();
+        target.create(b"synthetic test passphrase", &[9u8; 32]).unwrap();
+        let id = source.import("photo.png", b"synthetic photo").unwrap();
+        let blob = source.encrypted_object(&id).unwrap();
+        assert!(target.restore_encrypted_object(&id, &blob).is_err());
+        assert!(!root2.join(format!("{id}.vobj")).exists());
+        fs::remove_dir_all(root1).unwrap();
+        fs::remove_dir_all(root2).unwrap();
     }
     #[test]
     fn transport_rejects_tampering() {
