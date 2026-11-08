@@ -719,6 +719,17 @@ impl App {
                 client
             }
         };
+        if drive::has_saved_authorization(&self.root)? {
+            let root = self.root.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (send, receive) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = send.send(drive::refresh(&root, client));
+            });
+            self.flow.connection = Connection::SigningIn(cancel, receive);
+            self.page(Screen::Drive, "Reconnecting securely to Google Drive...");
+            return Ok(());
+        }
         let (sign_in, url) = drive::SignIn::start(client)?;
         let opened = unsafe {
             ShellExecuteW(
