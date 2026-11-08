@@ -102,6 +102,27 @@ impl LocalVault {
         ids.sort();
         Ok(ids)
     }
+    /// Return an authenticated encrypted object for cloud transport.
+    ///
+    /// This API never exposes decrypted media to the transfer layer.
+    /// The caller must not upload the device-bound vault header or DPAPI secrets.
+    pub fn encrypted_object(&mut self, id: &str) -> Result<Vec<u8>> {
+        if !self.vault.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        if !valid_id(id) {
+            return Err(VaultError::InvalidFormat);
+        }
+        let blob = read_bounded(&self.root.join(format!("{id}.vobj")), MAX_ENVELOPE)?;
+        if blob.len() < 40 || hex(&blob[24..40]) != id {
+            return Err(VaultError::Authentication);
+        }
+        // Verify the AEAD tag before allowing the ciphertext to leave this device.
+        // Plaintext is dropped immediately; only ciphertext is returned.
+        let _verified = self.vault.decrypt(&blob)?;
+        Ok(blob)
+    }
+
     pub fn read(&mut self, id: &str) -> Result<Photo> {
         if !valid_id(id) {
             return Err(VaultError::InvalidFormat);
@@ -163,4 +184,37 @@ fn publish_new(temp: &Path, path: &Path) -> std::io::Result<()> {
 
     // Android app policy forbids hard links.
     renameat_with(CWD, temp, CWD, path, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(test)]
+mod cloud_export_tests {
+    use super::*;
+    #[test]
+    fn encrypted_transport_never_returns_plaintext() {
+        let root = std::env::temp_dir().join(format!("slate-transport-{}", hex(&random::<16>().unwrap())));
+        let mut store = LocalVault::new(&root);
+        let device = [42u8; 32];
+        store.create(b"synthetic test passphrase", &device).unwrap();
+        let secret = b"private synthetic image bytes";
+        let id = store.import("test.png", secret).unwrap();
+        let envelope = store.encrypted_object(&id).unwrap();
+        assert!(!envelope.windows(secret.len()).any(|window| window == secret));
+        assert_eq!(envelope, fs::read(root.join(format!("{id}.vobj"))).unwrap());
+        store.vault.lock();
+        assert!(matches!(store.encrypted_object(&id), Err(VaultError::Locked)));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn transport_rejects_tampering() {
+        let root = std::env::temp_dir().join(format!("slate-tamper-{}", hex(&random::<16>().unwrap())));
+        let mut store = LocalVault::new(&root);
+        store.create(b"synthetic test passphrase", &[7u8; 32]).unwrap();
+        let id = store.import("test.png", b"sample image").unwrap();
+        let path = root.join(format!("{id}.vobj"));
+        let mut envelope = fs::read(&path).unwrap();
+        *envelope.last_mut().unwrap() ^= 1;
+        fs::write(&path, envelope).unwrap();
+        assert!(matches!(store.encrypted_object(&id), Err(VaultError::Authentication)));
+        fs::remove_dir_all(root).unwrap();
+    }
 }
