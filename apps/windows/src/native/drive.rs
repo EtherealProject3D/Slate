@@ -330,6 +330,10 @@ impl Pending {
     }
 
     pub(super) fn confirm(self, root: &Path) -> DriveResult<String> {
+        self.confirm_upload(root, &[])
+    }
+
+    pub(super) fn confirm_upload(self, root: &Path, objects: &[(String, Vec<u8>)]) -> DriveResult<String> {
         if find_folder(&self.agent, &self.token)? != self.folder {
             return Err("The Drive destination changed. Connect again to review it.");
         }
@@ -355,8 +359,79 @@ impl Pending {
             folder,
         };
         destination.save(root)?;
-        Ok(destination.summary())
+        if objects.is_empty() { return Ok(destination.summary()); }
+        let mut uploaded = 0;
+        let mut skipped = 0;
+        for (id, blob) in objects {
+            if upload_object(&self.agent, &self.token, &destination.folder.id, id, blob)? {
+                uploaded += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        Ok(format!("Encrypted upload complete: {uploaded} uploaded, {skipped} already present."))
     }
+}
+
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteObject {
+    id: String,
+    #[serde(default)]
+    md5_checksum: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteObjects {
+    files: Vec<RemoteObject>,
+    next_page_token: Option<String>,
+    #[serde(default)]
+    incomplete_search: bool,
+}
+fn upload_object(agent: &Agent, token: &Token, folder: &str, id: &str, blob: &[u8]) -> DriveResult<bool> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        return Err("Invalid encrypted object identifier.");
+    }
+    let checksum = format!("{:x}", md5::compute(blob));
+    let query = format!("trashed = false and '{}' in parents and appProperties has {{ key='slate-id' and value='{}' }}", folder, id);
+    let existing: RemoteObjects = decode(agent.get(format!("{DRIVE}/files"))
+        .header("Authorization", format!("Bearer {}", token.access_token))
+        .query("q", &query)
+        .query("fields", "files(id,md5Checksum),nextPageToken,incompleteSearch")
+        .call())?;
+    if existing.incomplete_search || existing.next_page_token.is_some() || existing.files.len() > 1 {
+        return Err("Google Drive returned ambiguous encrypted object matches.");
+    }
+    if let Some(file) = existing.files.first() {
+        if file.md5_checksum.as_deref() == Some(&checksum) {
+            return Ok(false);
+        }
+        return Err("An encrypted object with this ID already exists but has different content.");
+    }
+    let boundary = format!("slate{}", hex(&random_secret().map_err(|_| REQUEST_FAILED)?[..16]));
+    let metadata = serde_json::json!({
+        "name": format!("{id}.vobj"),
+        "parents": [folder],
+        "mimeType": "application/octet-stream",
+        "appProperties": { "slate-id": id, "slate-sha256": hex(Sha256::digest(blob).as_slice()) }
+    });
+    let header = format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n", metadata);
+    let footer = format!("\r\n--{boundary}--\r\n");
+    let mut body = Vec::with_capacity(header.len() + blob.len() + footer.len());
+    body.extend_from_slice(header.as_bytes());
+    body.extend_from_slice(blob);
+    body.extend_from_slice(footer.as_bytes());
+    let created: RemoteObject = decode(agent.post("https://www.googleapis.com/upload/drive/v3/files")
+        .header("Authorization", format!("Bearer {}", token.access_token))
+        .header("Content-Type", format!("multipart/related; boundary={boundary}"))
+        .query("uploadType", "multipart")
+        .query("fields", "id,md5Checksum")
+        .send(body.as_slice()))?;
+    if created.id.is_empty() || created.md5_checksum.as_deref() != Some(&checksum) {
+        return Err("Google Drive upload verification failed; inspect the destination before retrying.");
+    }
+    Ok(true)
 }
 
 #[derive(Deserialize, Serialize)]
