@@ -1,6 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- No network or media permission exists in the Stage 1 shell. -->
-    <application android:label="Slate" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+    <application android:label="${slateAppLabel}" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name="com.etherealproject3d.slate.MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -36,4 +36,5 @@ run_test 'com.etherealproject3d.valt.VaultUpgradeTest#unlockLegacyFixture'
 
 install_apks apps/android/app
 run_test 'com.etherealproject3d.slate.VaultUpgradeTest#recoverAfterUpgrade'
-run_test 'com.etherealproject3d.slate.VaultIntegrationTest'
+run_test 'com.etherealproject3d.slate.VaultIntegrationTest#nativeEncryptionKeystoreRecoveryAndLock'
+run_test 'com.etherealproject3d.slate.VaultIntegrationTest#pinCreationAndPassphraseRecovery'

@@ -13,7 +13,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** Keystore protects a random device factor; the passphrase is still required. */
+/** Keystore protects a random device factor used alongside the PIN or passphrase. */
 class DeviceSecret(private val root: File) {
     // These v1 values are required to decrypt the existing device factor.
     private val alias = "com.etherealproject3d.valt.device.v1"

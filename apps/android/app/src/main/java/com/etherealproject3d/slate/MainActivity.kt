@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -19,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -27,6 +29,19 @@ import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
+private val SlateColors = darkColorScheme(
+    primary = Color(0xFFA0CAFF),
+    onPrimary = Color(0xFF00325A),
+    background = Color(0xFF12161D),
+    surface = Color(0xFF161C25),
+    onBackground = Color(0xFFE0E7F1),
+    onSurface = Color(0xFFE0E7F1),
+    onSurfaceVariant = Color(0xFFAEBBCD),
+    outline = Color(0xFF8294AC),
+)
+
+private enum class VaultKind { Loading, New, Passphrase, Pin, Unavailable }
+
 class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val epoch = AtomicLong(0)
@@ -34,9 +49,15 @@ class MainActivity : ComponentActivity() {
     private var unlocked by mutableStateOf(false)
     private var busy by mutableStateOf(false)
     private var pass by mutableStateOf("")
+    private var confirmation by mutableStateOf("")
+    private var recovering by mutableStateOf(false)
+    private var kind by mutableStateOf(VaultKind.Loading)
+    private var failedPins = 0
+    private var retryAt = 0L
+    private var retrySeconds by mutableIntStateOf(0)
     private var recoveryInput by mutableStateOf("")
     private var recoveryOutput by mutableStateOf("")
-    private var status by mutableStateOf("Vault locked. Cloud uploads and sync are disabled.")
+    private var status by mutableStateOf("Checking this device for a vault…")
     private var ids by mutableStateOf(emptyList<String>())
     private var bitmap by mutableStateOf<Bitmap?>(null)
     private var pendingUri: Uri? = null
@@ -52,12 +73,14 @@ class MainActivity : ComponentActivity() {
     }
     private fun clearPhoto() { bitmap?.eraseColor(0); bitmap?.recycle(); bitmap = null }
     private fun lock() {
-        epoch.incrementAndGet(); unlocked = false; pass = ""; recoveryInput = ""; recoveryOutput = ""
+        epoch.incrementAndGet(); unlocked = false
+        pass = ""; confirmation = ""; recovering = false; recoveryInput = ""; recoveryOutput = ""
         ids = emptyList(); clearPhoto(); status = "Vault locked."
         worker.execute { runCatching { native(6) } }
     }
     private val timer = object : Runnable {
         override fun run() {
+            retrySeconds = ((retryAt - SystemClock.elapsedRealtime() + 999) / 1000).toInt().coerceAtLeast(0)
             if (unlocked && !busy) {
                 val token = epoch.get()
                 worker.execute {
@@ -74,30 +97,17 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         handler.post(timer)
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = SlateColors) {
                 Surface(Modifier.fillMaxSize()) {
-                    Column(Modifier.padding(24.dp).verticalScroll(rememberScrollState()),
+                    Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(24.dp).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Slate", style = MaterialTheme.typography.headlineLarge)
                         Text(status)
                         if (!unlocked) {
-                            OutlinedTextField(pass, { if (it.length <= 1024) pass = it },
-                                label = { Text("Passphrase (12+ characters)") }, singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (!File(root, "vault.header").exists()) {
-                                    Button(onClick = { authenticate(0) }, enabled = !busy) { Text("Create vault") }
-                                } else {
-                                    Button(onClick = { authenticate(1) }, enabled = !busy) { Text("Unlock") }
-                                }
-                            }
-                            OutlinedTextField(recoveryInput, { if (it.length <= 64) recoveryInput = it },
-                                label = { Text("Recovery key (if needed)") }, singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                            TextButton(onClick = { authenticate(2) }, enabled = !busy && recoveryInput.length == 64) {
-                                Text("Recover with a new passphrase")
+                            if (kind in listOf(VaultKind.New, VaultKind.Pin, VaultKind.Passphrase)) {
+                                UnlockForm()
+                            } else if (kind == VaultKind.Unavailable) {
+                                Button(onClick = { readVaultKind() }) { Text("Check vault again") }
                             }
                         } else {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -119,30 +129,143 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    @Composable
+    private fun UnlockForm() {
+        val creating = kind == VaultKind.New
+        val settingPin = creating || recovering
+        val pin = settingPin || kind == VaultKind.Pin
+        val waiting = !settingPin && pin && retrySeconds > 0
+        OutlinedTextField(
+            pass,
+            { value -> if (pin) {
+                if (value.length <= 4 && value.all { it in '0'..'9' }) pass = value
+            } else if (value.length <= 1024) pass = value },
+            label = { Text(if (pin) "Four-digit PIN" else "Vault passphrase") },
+            enabled = !busy && !waiting,
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = if (pin) KeyboardType.NumberPassword else KeyboardType.Password),
+        )
+        if (settingPin) {
+            OutlinedTextField(
+                confirmation,
+                { value -> if (value.length <= 4 && value.all { it in '0'..'9' }) confirmation = value },
+                label = { Text("Confirm PIN") },
+                enabled = !busy,
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                isError = confirmation.length == 4 && confirmation != pass,
+                supportingText = { if (confirmation.length == 4 && confirmation != pass) Text("The PINs don’t match.") },
+            )
+        }
+        if (recovering) {
+            OutlinedTextField(
+                recoveryInput,
+                { if (it.length <= 64) recoveryInput = it },
+                label = { Text("Recovery key") },
+                enabled = !busy,
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            )
+        }
+        val ready = when {
+            settingPin -> pass.length == 4 && pass == confirmation && (!recovering || recoveryInput.length == 64)
+            pin -> pass.length == 4
+            else -> pass.isNotEmpty()
+        }
+        Button(
+            onClick = {
+                authenticate(when {
+                    creating -> CoreBridge.CREATE_PIN
+                    recovering -> CoreBridge.RECOVER_TO_PIN
+                    else -> CoreBridge.UNLOCK
+                })
+            },
+            enabled = !busy && !waiting && ready,
+        ) {
+            Text(when {
+                creating -> "Create vault"
+                recovering -> "Recover and set PIN"
+                waiting -> "Try again in ${retrySeconds}s"
+                else -> "Unlock"
+            })
+        }
+        if (!creating) {
+            TextButton(onClick = {
+                pass = ""; confirmation = ""; recoveryInput = ""; recovering = !recovering
+            }, enabled = !busy) { Text(if (recovering) "Back to unlock" else "Use recovery key") }
+        }
+    }
+
+    private fun readVaultKind(updateStatus: Boolean = true) {
+        val token = epoch.get()
+        worker.execute {
+            val detected = runCatching {
+                when (native(CoreBridge.VAULT_KIND).single().toInt()) {
+                    0 -> VaultKind.New
+                    1 -> VaultKind.Passphrase
+                    2 -> VaultKind.Pin
+                    else -> VaultKind.Unavailable
+                }
+            }.getOrDefault(VaultKind.Unavailable)
+            runOnUiThread {
+                if (token != epoch.get() || unlocked) return@runOnUiThread
+                kind = detected
+                if (updateStatus) status = when (detected) {
+                    VaultKind.New -> "Choose a PIN for your encrypted vault on this device."
+                    VaultKind.Pin -> if (pendingUri == null) "Enter your PIN to unlock Slate." else
+                        "Photo selected. Enter your PIN to import it."
+                    VaultKind.Passphrase -> if (pendingUri == null) "Enter the passphrase for your existing vault." else
+                        "Photo selected. Enter your passphrase to import it."
+                    else -> "Could not read the vault on this device."
+                }
+            }
+        }
+    }
+
     private fun authenticate(op: Int) {
         val token = epoch.incrementAndGet()
+        val pinAttempt = op == CoreBridge.UNLOCK && kind == VaultKind.Pin
         val password = pass.toByteArray(Charsets.UTF_8)
         val recovery = recoveryInput.toByteArray(Charsets.UTF_8)
-        pass = ""; recoveryInput = ""; busy = true
+        pass = ""; confirmation = ""; recoveryInput = ""; busy = true
         worker.execute {
             var key: ByteArray? = null
             var result: ByteArray? = null
             try {
                 check(token == epoch.get()) { "Vault locked." }
-                check(op != 0 || !File(root, "vault.header").exists()) { "Vault already exists." }
-                key = DeviceSecret(root).readOrCreate(op != 1, op == 2)
+                check(op != CoreBridge.CREATE_PIN || !File(root, "vault.header").exists()) { "Vault already exists." }
+                key = DeviceSecret(root).readOrCreate(op != CoreBridge.UNLOCK, op == CoreBridge.RECOVER_TO_PIN)
                 result = native(op, password, key, recovery)
                 if (token != epoch.get()) { native(6); return@execute }
                 val listed = native(4).toString(Charsets.UTF_8).lines().filter { it.isNotEmpty() }
                 val output = result.toString(Charsets.UTF_8)
                 runOnUiThread {
                     if (token == epoch.get()) {
+                        if (op != CoreBridge.UNLOCK) kind = VaultKind.Pin
+                        failedPins = 0; retryAt = 0; retrySeconds = 0; recovering = false
                         unlocked = true; ids = listed; recoveryOutput = output; busy = false
                         status = "Vault unlocked. Photos stay encrypted on this device."
                         pendingUri?.let { uri -> pendingUri = null; importPhoto(uri) }
                     }
                 }
-            } catch (e: Exception) { fail(token, e) }
+            } catch (e: Exception) {
+                runCatching { native(6) }
+                runOnUiThread {
+                    if (token == epoch.get()) {
+                        lock(); busy = false
+                        if (pinAttempt && ++failedPins >= 5) {
+                            retryAt = SystemClock.elapsedRealtime() + 30_000
+                            retrySeconds = 30
+                            failedPins = 0
+                        }
+                        status = e.message ?: "Vault operation failed."
+                        readVaultKind(updateStatus = false)
+                    }
+                }
+            }
             finally { password.fill(0); recovery.fill(0); key?.fill(0); result?.fill(0) }
         }
     }
@@ -211,6 +334,10 @@ class MainActivity : ComponentActivity() {
         runOnUiThread {
             if (token == epoch.get()) { lock(); busy = false; status = error.message ?: "Vault operation failed." }
         }
+    }
+    override fun onStart() {
+        super.onStart()
+        if (::root.isInitialized && !unlocked) readVaultKind()
     }
     override fun onStop() { lock(); busy = false; super.onStop() }
     override fun onDestroy() { handler.removeCallbacks(timer); worker.shutdown(); super.onDestroy() }

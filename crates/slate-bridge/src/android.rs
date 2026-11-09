@@ -3,7 +3,7 @@ use jni::{
     objects::{JByteArray, JObject, JString},
     sys::{jbyteArray, jint},
 };
-use slate_core::{LocalVault, VaultError};
+use slate_core::{LocalVault, UnlockKind, VaultError};
 use std::{
     path::PathBuf,
     sync::{Mutex, OnceLock},
@@ -63,7 +63,7 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
             }
             let local = &mut guard.as_mut().ok_or(VaultError::Locked)?.1;
             let output = match op {
-                0..=2 => {
+                0..=2 | 9 | 10 => {
                     local.vault.lock();
                     let pass = bytes(&env, &pass, 1024)?;
                     let device = bytes(&env, &device, 32)?;
@@ -77,10 +77,23 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                             local.unlock(&pass, device)?;
                             Vec::new()
                         }
-                        _ => {
+                        9 => local
+                            .create_with(UnlockKind::Pin, &pass, device)?
+                            .as_bytes()
+                            .to_vec(),
+                        2 | 10 => {
                             let recovery = bytes(&env, &data, 64)?;
-                            local.recover(&recovery, &pass, device)?.as_bytes().to_vec()
+                            let kind = if op == 10 {
+                                UnlockKind::Pin
+                            } else {
+                                UnlockKind::Passphrase
+                            };
+                            local
+                                .recover_with(&recovery, kind, &pass, device)?
+                                .as_bytes()
+                                .to_vec()
                         }
+                        _ => return Err(VaultError::InvalidFormat),
                     }
                 }
                 3 => {
@@ -104,6 +117,11 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                     Vec::new()
                 }
                 7 => vec![u8::from(local.vault.is_unlocked())],
+                8 => vec![match local.unlock_kind()? {
+                    None => 0,
+                    Some(UnlockKind::Passphrase) => 1,
+                    Some(UnlockKind::Pin) => 2,
+                }],
                 _ => return Err(VaultError::InvalidFormat),
             };
             Ok(Zeroizing::new(output))

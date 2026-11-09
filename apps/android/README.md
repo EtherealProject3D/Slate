@@ -21,10 +21,14 @@ The second command needs an unlocked emulator/device. CI builds ARM64 and x86_64
 native libraries, packages the app, then tests JNI/Keystore on an x86_64 emulator.
 The libraries are required: the app never silently falls back to plaintext storage.
 
-Use a 12+ character passphrase. Save the displayed recovery key separately.
+New vaults use a four-digit PIN. Existing vaults still use their passphrase.
+Save the displayed recovery key separately. Recovery on this device can set a new PIN.
 Selecting a photo backgrounds and locks Slate; unlock again to finish importing it.
 Only JPEG/PNG up to 20 MiB and 32 million pixels are accepted. Originals are kept.
 No network/media permission or cloud adapter exists.
+
+The CI `slate-android-preview` APK installs alongside Slate as **Slate Preview**
+with a separate vault, so you can test setup without replacing a previous debug build.
 
 ## Upgrade an existing installation
 

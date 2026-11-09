@@ -10,6 +10,59 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class VaultIntegrationTest {
+    @Test fun pinCreationAndPassphraseRecovery() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val fresh = File(context.noBackupFilesDir, "pin-test-${UUID.randomUUID()}")
+        val legacy = File(context.noBackupFilesDir, "pin-recovery-test-${UUID.randomUUID()}")
+        val pin = "0724".toByteArray()
+        val legacyPass = "a synthetic legacy passphrase".toByteArray()
+        var freshDevice = byteArrayOf()
+        var legacyDevice = byteArrayOf()
+        var recovery = byteArrayOf()
+        fun call(root: File, op: Int, pass: ByteArray = byteArrayOf(), device: ByteArray = byteArrayOf(),
+                 data: ByteArray = byteArrayOf(), name: String = "") =
+            CoreBridge.call(op, root.absolutePath, pass, device, data, name)
+        try {
+            assertArrayEquals(byteArrayOf(0), call(fresh, CoreBridge.VAULT_KIND))
+            freshDevice = DeviceSecret(fresh).readOrCreate(true)
+            call(fresh, CoreBridge.CREATE_PIN, pin, freshDevice).also {
+                assertEquals(64, it.size)
+                it.fill(0)
+            }
+            assertArrayEquals(byteArrayOf(2), call(fresh, CoreBridge.VAULT_KIND))
+            call(fresh, 6)
+            try {
+                call(fresh, CoreBridge.UNLOCK, "9999".toByteArray(), freshDevice)
+                fail("Wrong PIN unlocked the vault")
+            } catch (_: IllegalStateException) { }
+            call(fresh, CoreBridge.UNLOCK, pin, freshDevice)
+            assertArrayEquals(byteArrayOf(1), call(fresh, 7))
+            call(fresh, 6)
+
+            legacyDevice = DeviceSecret(legacy).readOrCreate(true)
+            recovery = call(legacy, 0, legacyPass, legacyDevice)
+            assertArrayEquals(byteArrayOf(1), call(legacy, CoreBridge.VAULT_KIND))
+            val pixels = "synthetic photo".toByteArray()
+            val id = call(legacy, 3, data = pixels, name = "sample.jpg").toString(Charsets.UTF_8)
+            call(legacy, 6)
+            call(legacy, CoreBridge.UNLOCK, legacyPass, legacyDevice)
+            assertArrayEquals(pixels, call(legacy, 5, name = id))
+            call(legacy, CoreBridge.RECOVER_TO_PIN, pin, legacyDevice, recovery).also {
+                assertFalse(recovery.contentEquals(it))
+                it.fill(0)
+            }
+            assertArrayEquals(byteArrayOf(2), call(legacy, CoreBridge.VAULT_KIND))
+            call(legacy, 6)
+            call(legacy, CoreBridge.UNLOCK, pin, legacyDevice)
+            assertArrayEquals(pixels, call(legacy, 5, name = id))
+        } finally {
+            call(legacy, 6)
+            pin.fill(0); legacyPass.fill(0); freshDevice.fill(0); legacyDevice.fill(0); recovery.fill(0)
+            fresh.deleteRecursively()
+            legacy.deleteRecursively()
+        }
+    }
+
     @Test fun nativeEncryptionKeystoreRecoveryAndLock() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         assertEquals("com.etherealproject3d.valt", context.packageName)
