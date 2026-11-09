@@ -13,6 +13,33 @@ pub(super) fn bounds(window: HWND) -> RECT {
     area
 }
 
+pub(super) fn physical_pixel_ratio(window: HWND) -> f64 {
+    use windows_sys::Win32::UI::HiDpi::LogicalToPhysicalPointForPerMonitorDPI;
+
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(window, &mut rect) } == 0 || rect.right - rect.left < 64 {
+        return 1.0;
+    }
+    let y = (rect.top + rect.bottom) / 2;
+    let mut left = POINT {
+        x: rect.left + 1,
+        y,
+    };
+    let mut right = POINT {
+        x: rect.right - 2,
+        y,
+    };
+    let logical = right.x - left.x;
+    if unsafe { LogicalToPhysicalPointForPerMonitorDPI(window, &mut left) } == 0
+        || unsafe { LogicalToPhysicalPointForPerMonitorDPI(window, &mut right) } == 0
+        || right.x <= left.x
+    {
+        return 1.0;
+    }
+    // Round the measured ratio to the nearest DPI to remove endpoint rounding.
+    (96.0 * f64::from(right.x - left.x) / f64::from(logical)).round() / 96.0
+}
+
 pub(super) fn rect(x: i32, y: i32, width: i32, height: i32) -> RECT {
     RECT {
         left: x,
@@ -54,7 +81,7 @@ pub(super) fn viewer(area: RECT, fullscreen: bool) -> RECT {
     } else {
         (74, VIEWER_BAR + 10)
     };
-    rect(margin, top, area.right - margin * 2, area.bottom - top - 38)
+    rect(margin, top, area.right - margin * 2, area.bottom - top - 55)
 }
 
 pub(super) fn position(control: HWND, bounds: RECT, after: HWND, flags: u32) {

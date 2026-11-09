@@ -25,6 +25,9 @@ const FOCUS: COLORREF = rgb(116, 183, 255);
 const WHITE: COLORREF = rgb(255, 255, 255);
 const RAIL: COLORREF = rgb(24, 31, 41);
 const NAV_ACTIVE: COLORREF = rgb(32, 57, 85);
+const BADGE_WIDTH: i32 = 128;
+const BADGE_MARGIN: i32 = 4;
+const BADGE_TEXT_INSET: i32 = 23;
 
 fn brush(dc: HDC, color: COLORREF) -> HBRUSH {
     unsafe {
@@ -207,6 +210,8 @@ pub(super) fn folder(dc: HDC, rect: &RECT) {
     }
 }
 
+pub(super) const BODY_FONT_HEIGHT: i32 = -15;
+
 pub(super) fn ui_font(height: i32, weight: u32) -> HFONT {
     let mut font = LOGFONTW {
         lfHeight: height,
@@ -237,9 +242,7 @@ pub(super) fn album_label(dc: HDC, mut rect: RECT, text: &str, secondary: bool) 
 }
 
 fn draw_label(dc: HDC, rect: RECT, text: &str, color: COLORREF, align: DRAW_TEXT_FORMAT) {
-    draw_label_font(dc, rect, text, color, align, unsafe {
-        GetStockObject(DEFAULT_GUI_FONT)
-    });
+    draw_label_font(dc, rect, text, color, align, std::ptr::null_mut());
 }
 
 fn draw_label_font(
@@ -252,7 +255,11 @@ fn draw_label_font(
 ) {
     let wide = super::wide(text);
     unsafe {
-        let previous = SelectObject(dc, font);
+        let previous = if font.is_null() {
+            std::ptr::null_mut()
+        } else {
+            SelectObject(dc, font)
+        };
         SetTextColor(dc, color);
         SetBkMode(dc, TRANSPARENT as i32);
         DrawTextW(
@@ -262,7 +269,9 @@ fn draw_label_font(
             &mut rect,
             align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
-        SelectObject(dc, previous);
+        if !previous.is_null() {
+            SelectObject(dc, previous);
+        }
     }
 }
 
@@ -343,11 +352,11 @@ pub(super) fn preference_divider(dc: HDC, mut rect: RECT) {
 
 pub(super) fn backup_badge(dc: HDC, tile: RECT, status: super::drive::BackupStatus) {
     use super::drive::BackupStatus;
-    let width = 114.min(tile.right - tile.left - 12);
+    let width = BADGE_WIDTH.min(tile.right - tile.left - BADGE_MARGIN * 2);
     if width < 48 {
         return;
     }
-    let rect = layout::rect(tile.right - width - 8, tile.top + 8, width, 23);
+    let rect = layout::rect(tile.right - width - BADGE_MARGIN, tile.top + 8, width, 25);
     let (background, foreground) = match status {
         BackupStatus::BackedUp => (rgb(25, 54, 47), rgb(172, 232, 199)),
         BackupStatus::Missing => (rgb(56, 45, 27), rgb(240, 205, 139)),
@@ -357,14 +366,14 @@ pub(super) fn backup_badge(dc: HDC, tile: RECT, status: super::drive::BackupStat
     unsafe {
         let saved = SaveDC(dc);
         if saved != 0 {
-            nav_icon(dc, 14, rect.left + 6, rect.top + 3);
+            nav_icon(dc, 14, rect.left + 2, rect.top + 4);
             RestoreDC(dc, saved);
         }
     }
     draw_label(
         dc,
         RECT {
-            left: rect.left + 27,
+            left: rect.left + BADGE_TEXT_INSET,
             ..rect
         },
         status.label(),
@@ -539,6 +548,48 @@ fn nav_icon(dc: HDC, id: u32, x: i32, y: i32) {
                 Ellipse(dc, x + 4, y + 5, x + 8, y + 9);
                 line(&[(2, 14), (7, 10), (10, 13), (14, 8), (18, 12)]);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn larger_badge_and_viewer_text_fit_the_minimum_window() {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!dc.is_null());
+            let font = ui_font(BODY_FONT_HEIGHT, FW_NORMAL);
+            assert!(!font.is_null());
+            let previous = SelectObject(dc, font);
+            let measure = |label: &str| {
+                let label = super::super::wide(label);
+                let mut size = SIZE::default();
+                assert_ne!(
+                    GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32 - 1, &mut size),
+                    0
+                );
+                size.cx
+            };
+            let area = layout::rect(0, 0, 800, 535);
+            let tile = layout::tile(area, 0, 4, 3);
+            let badge_width =
+                BADGE_WIDTH.min(tile.right - tile.left - BADGE_MARGIN * 2) - BADGE_TEXT_INSET;
+            let label_width = measure("Not backed up");
+            assert!(
+                label_width <= badge_width,
+                "{label_width}px label in {badge_width}px"
+            );
+            assert!(
+                measure(
+                    "Double-click or wheel: zoom   ·   Drag: pan   ·   ← / →: browse   ·   Esc: exit fullscreen"
+                ) <= area.right - 32
+            );
+            SelectObject(dc, previous);
+            DeleteObject(font);
+            DeleteDC(dc);
         }
     }
 }

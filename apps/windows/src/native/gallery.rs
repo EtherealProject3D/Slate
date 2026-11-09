@@ -13,6 +13,8 @@ const PAGE: usize = 12;
 const ALBUM_PAGE: usize = 6;
 pub(super) const MAX_BATCH: usize = 128;
 const MAX_ZOOM: f64 = 10.0;
+const ZOOM_PRESETS: [f64; 4] = [1.0, 2.0, 3.0, 4.0];
+const MAX_IMAGE_EDGE: u32 = 8192;
 
 #[derive(Clone, Copy, Default)]
 enum Album {
@@ -158,12 +160,15 @@ fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
     let (width, height) = image::ImageReader::with_format(Cursor::new(bytes), format)
         .into_dimensions()
         .map_err(|_| VaultError::InvalidFormat)?;
-    if width > 8192 || height > 8192 || u64::from(width) * u64::from(height) > 32_000_000 {
+    if width > MAX_IMAGE_EDGE
+        || height > MAX_IMAGE_EDGE
+        || u64::from(width) * u64::from(height) > 32_000_000
+    {
         return Err(VaultError::TooLarge);
     }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
+    limits.max_image_width = Some(MAX_IMAGE_EDGE);
+    limits.max_image_height = Some(MAX_IMAGE_EDGE);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     reader.decode().map_err(|_| VaultError::InvalidFormat)
@@ -180,32 +185,92 @@ struct Import {
 struct Viewer {
     index: usize,
     picture: Picture,
-    zoom: f64,
+    zoom: Option<f64>,
     pan: (i32, i32),
     drag: Option<(i32, i32)>,
+    pressed_on_photo: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Viewport {
+    area: RECT,
+    pixel_ratio: f64,
 }
 
 impl Viewer {
-    fn zoom_at(&mut self, area: RECT, zoom: f64, anchor: Option<(i32, i32)>) {
+    fn fit_scale(&self, viewport: Viewport) -> f64 {
+        let area = viewport.area;
+        let (width, height) = self.picture.original;
+        (f64::from((area.right - area.left).max(1)) / f64::from(width))
+            .min(f64::from((area.bottom - area.top).max(1)) / f64::from(height))
+            * viewport.pixel_ratio
+    }
+
+    fn relative_zoom(&self, viewport: Viewport) -> f64 {
+        self.zoom
+            .map_or(1.0, |zoom| zoom / self.fit_scale(viewport))
+    }
+
+    fn hit_test(&self, viewport: Viewport, x: i32, y: i32) -> bool {
+        layout::contains(viewport.area, x, y)
+            && layout::contains(
+                self.picture
+                    .draw_rect(viewport.area, self.relative_zoom(viewport), self.pan),
+                x,
+                y,
+            )
+    }
+
+    fn next_preset(&self, viewport: Viewport) -> Option<f64> {
+        let start = usize::from(self.fit_scale(viewport) >= 1.0);
+        match self.zoom {
+            None => Some(ZOOM_PRESETS[start]),
+            Some(current) => ZOOM_PRESETS[start..]
+                .iter()
+                .copied()
+                .find(|&preset| preset - current > 1e-8),
+        }
+    }
+
+    fn zoom_label(&self, viewport: Viewport) -> String {
+        match self.zoom {
+            Some(zoom) => format!("{:.0}%", zoom * 100.0),
+            None => format!("Fit ({:.0}%)", self.fit_scale(viewport) * 100.0),
+        }
+    }
+
+    fn zoom_at(&mut self, viewport: Viewport, zoom: Option<f64>, anchor: Option<(i32, i32)>) {
+        let area = viewport.area;
         let anchor = anchor
             .filter(|&(x, y)| layout::contains(area, x, y))
             .unwrap_or(((area.left + area.right) / 2, (area.top + area.bottom) / 2));
-        let old = self.picture.draw_rect(area, self.zoom, self.pan);
-        let new = self.picture.draw_rect(area, zoom, (0, 0));
+        let old = self
+            .picture
+            .draw_rect(area, self.relative_zoom(viewport), self.pan);
+        self.zoom = zoom;
+        let new = self
+            .picture
+            .draw_rect(area, self.relative_zoom(viewport), (0, 0));
         self.pan = (
             anchored_pan(anchor.0, old.left, old.right, new.left, new.right),
             anchored_pan(anchor.1, old.top, old.bottom, new.top, new.bottom),
         );
-        self.zoom = zoom;
-        self.clamp_pan(area);
+        self.clamp_pan(viewport);
     }
 
-    fn clamp_pan(&mut self, area: RECT) {
-        let (width, height) = self.picture.draw_size(area, self.zoom);
+    fn clamp_pan(&mut self, viewport: Viewport) {
+        let area = viewport.area;
+        let (width, height) = self.picture.draw_size(area, self.relative_zoom(viewport));
         let x = (width - (area.right - area.left)).max(0) / 2;
         let y = (height - (area.bottom - area.top)).max(0) / 2;
         self.pan.0 = self.pan.0.clamp(-x, x);
         self.pan.1 = self.pan.1.clamp(-y, y);
+    }
+
+    fn can_pan(&self, viewport: Viewport) -> bool {
+        let area = viewport.area;
+        let (width, height) = self.picture.draw_size(area, self.relative_zoom(viewport));
+        width > area.right - area.left || height > area.bottom - area.top
     }
 }
 
@@ -330,7 +395,9 @@ impl Gallery {
 
     pub(super) fn zoom_label(&self) -> String {
         match &self.viewer {
-            Some(viewer) if viewer.zoom > 1.0 => format!("{:.0}%", viewer.zoom * 100.0),
+            Some(Viewer {
+                zoom: Some(zoom), ..
+            }) => format!("{:.0}%", zoom * 100.0),
             _ => "Fit".into(),
         }
     }
@@ -387,12 +454,20 @@ impl Gallery {
         (page, count.div_ceil(Self::page_size(screen)))
     }
 
-    pub(super) fn viewer_action_enabled(&self, id: usize) -> bool {
+    pub(super) fn viewer_action_enabled(&self, id: usize, window: HWND) -> bool {
         self.viewer.as_ref().is_none_or(|viewer| match id {
             6 => viewer.index > 0,
             7 => viewer.index + 1 < self.ids.len(),
-            22 | 24 => viewer.zoom > 1.0,
-            23 => viewer.zoom < MAX_ZOOM,
+            22 | 23 => {
+                let fit = viewer.fit_scale(viewer_viewport(window, self.fullscreen()));
+                let zoom = viewer.zoom.unwrap_or(fit);
+                if id == 22 {
+                    zoom > fit.min(2.0)
+                } else {
+                    zoom < fit.max(MAX_ZOOM)
+                }
+            }
+            24 => viewer.zoom.is_some(),
             _ => true,
         })
     }
@@ -822,17 +897,11 @@ impl App {
                 let Some(viewer) = &self.gallery.viewer else {
                     return;
                 };
-                let viewport = viewer_area(self.window, self.gallery.fullscreen());
-                if !layout::contains(viewport, x, y)
-                    || !layout::contains(
-                        viewer.picture.draw_rect(viewport, viewer.zoom, viewer.pan),
-                        x,
-                        y,
-                    )
-                {
+                let viewport = viewer_viewport(self.window, self.gallery.fullscreen());
+                if !viewer.hit_test(viewport, x, y) {
                     return;
                 }
-                (viewer.index, viewport)
+                (viewer.index, viewport.area)
             }
             Screen::Photos | Screen::Trash => {
                 let Some(slot) = (0..PAGE).find(|&slot| {
@@ -1278,17 +1347,18 @@ impl App {
     fn view_photo(&mut self, index: usize) -> Result<()> {
         let id = &self.gallery.ids[index];
         let picture = if self.gallery.in_trash {
-            Picture::load_trashed(&mut self.store, id, 4096)?
+            Picture::load_trashed(&mut self.store, id, MAX_IMAGE_EDGE)?
         } else {
-            Picture::load(&mut self.store, id, 4096)?
+            Picture::load(&mut self.store, id, MAX_IMAGE_EDGE)?
         };
         self.gallery.tiles.clear();
         self.gallery.viewer = Some(Viewer {
             index,
             picture,
-            zoom: 1.0,
+            zoom: None,
             pan: (0, 0),
             drag: None,
+            pressed_on_photo: false,
         });
         self.page(Screen::Viewer, "");
         self.viewer_status();
@@ -1331,12 +1401,31 @@ impl App {
     }
 
     fn change_zoom(&mut self, factor: f64, anchor: Option<(i32, i32)>) {
-        let area = viewer_area(self.window, self.gallery.fullscreen());
+        let viewport = viewer_viewport(self.window, self.gallery.fullscreen());
         if let Some(viewer) = &mut self.gallery.viewer {
-            let zoom = (viewer.zoom * factor).clamp(1.0, MAX_ZOOM);
-            viewer.zoom_at(area, zoom, anchor);
+            let fit = viewer.fit_scale(viewport);
+            let zoom = (viewer.zoom.unwrap_or(fit) * factor).clamp(fit.min(2.0), fit.max(MAX_ZOOM));
+            let zoom = (factor != 0.0 && (zoom - fit).abs() > 1e-8).then_some(zoom);
+            viewer.zoom_at(viewport, zoom, anchor);
         }
         self.render();
+    }
+
+    pub(super) fn double_click_photo(&mut self, x: i32, y: i32) -> bool {
+        if self.gallery.actions_open() {
+            return false;
+        }
+        let Some(viewer) = &mut self.gallery.viewer else {
+            return false;
+        };
+        let viewport = viewer_viewport(self.window, self.gallery.fullscreen.is_some());
+        if !std::mem::take(&mut viewer.pressed_on_photo) || !viewer.hit_test(viewport, x, y) {
+            return false;
+        }
+        viewer.zoom_at(viewport, viewer.next_preset(viewport), Some((x, y)));
+        self.activity();
+        self.render();
+        true
     }
 
     fn viewer_status(&self) {
@@ -1388,7 +1477,7 @@ impl App {
                 );
             }
         }
-        let area = viewer_area(window, self.gallery.fullscreen());
+        let area = viewer_viewport(window, self.gallery.fullscreen());
         if let Some(viewer) = &mut self.gallery.viewer {
             viewer.clamp_pan(area);
         }
@@ -1396,7 +1485,7 @@ impl App {
     }
 
     pub(super) fn resize_viewer(&mut self) {
-        let area = viewer_area(self.window, self.gallery.fullscreen());
+        let area = viewer_viewport(self.window, self.gallery.fullscreen());
         if let Some(viewer) = &mut self.gallery.viewer {
             viewer.clamp_pan(area);
         }
@@ -1513,16 +1602,19 @@ impl App {
     }
 
     pub(super) fn begin_drag(&mut self, x: i32, y: i32) -> bool {
-        if let Some(viewer) = &mut self.gallery.viewer
-            && viewer.zoom > 1.0
-        {
-            viewer.drag = Some((x, y));
-            unsafe {
-                SetCapture(self.window);
-            }
-            return true;
+        let Some(viewer) = &mut self.gallery.viewer else {
+            return false;
+        };
+        let viewport = viewer_viewport(self.window, self.gallery.fullscreen.is_some());
+        viewer.pressed_on_photo = viewer.hit_test(viewport, x, y);
+        if !viewer.can_pan(viewport) {
+            return false;
         }
-        false
+        viewer.drag = Some((x, y));
+        unsafe {
+            SetCapture(self.window);
+        }
+        true
     }
 
     pub(super) fn drag_photo(&mut self, x: i32, y: i32) -> bool {
@@ -1532,7 +1624,10 @@ impl App {
             viewer.pan.0 += x - last.0;
             viewer.pan.1 += y - last.1;
             *last = (x, y);
-            viewer.clamp_pan(viewer_area(self.window, self.gallery.fullscreen.is_some()));
+            viewer.clamp_pan(viewer_viewport(
+                self.window,
+                self.gallery.fullscreen.is_some(),
+            ));
             return true;
         }
         false
@@ -1554,8 +1649,13 @@ impl App {
         let gallery = &self.gallery;
         if self.flow.screen == Screen::Viewer {
             if let Some(viewer) = &gallery.viewer {
-                let area = viewer_area(self.window, gallery.fullscreen());
-                viewer.picture.paint(dc, area, viewer.zoom, viewer.pan);
+                let footer_width = area.right - 24;
+                let viewport = viewer_viewport(self.window, gallery.fullscreen());
+                let area = viewport.area;
+                viewer
+                    .picture
+                    .paint(dc, area, viewer.relative_zoom(viewport), viewer.pan);
+                let zoom = viewer.zoom_label(viewport);
                 let (width, height) = viewer.picture.original;
                 let backup = self.backup.status(&gallery.ids[viewer.index]).label();
                 let position = if gallery.fullscreen() {
@@ -1563,15 +1663,21 @@ impl App {
                 } else {
                     String::new()
                 };
+                let escape = if gallery.fullscreen() {
+                    "Esc: exit fullscreen"
+                } else {
+                    "Esc: gallery"
+                };
                 theme::caption(
                     dc,
-                    RECT {
-                        top: area.bottom,
-                        bottom: area.bottom + 28,
-                        ..area
-                    },
+                    layout::rect(12, area.bottom + 1, footer_width, 24),
+                    &format!("{position}{width} × {height} px   ·   {zoom}   ·   {backup}"),
+                );
+                theme::caption(
+                    dc,
+                    layout::rect(12, area.bottom + 25, footer_width, 24),
                     &format!(
-                        "{position}{width} × {height} px   ·   {backup}   ·   Wheel: zoom   ·   Drag: pan"
+                        "Double-click or wheel: zoom   ·   Drag: pan   ·   ← / →: browse   ·   {escape}"
                     ),
                 );
             }
@@ -1733,8 +1839,11 @@ impl App {
     }
 }
 
-fn viewer_area(window: HWND, fullscreen: bool) -> RECT {
-    layout::viewer(layout::bounds(window), fullscreen)
+fn viewer_viewport(window: HWND, fullscreen: bool) -> Viewport {
+    Viewport {
+        area: layout::viewer(layout::bounds(window), fullscreen),
+        pixel_ratio: layout::physical_pixel_ratio(window),
+    }
 }
 
 fn export_path(window: HWND, name: &str) -> Option<std::path::PathBuf> {
@@ -1764,6 +1873,102 @@ fn export_path(window: HWND, name: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_viewer() -> Viewer {
+        Viewer {
+            index: 0,
+            picture: Picture {
+                name: Zeroizing::new(String::new()),
+                pixels: Zeroizing::new(Vec::new()),
+                width: 500,
+                height: 500,
+                original: (500, 500),
+            },
+            zoom: None,
+            pan: (0, 0),
+            drag: None,
+            pressed_on_photo: false,
+        }
+    }
+
+    #[test]
+    fn double_click_presets_start_from_the_physical_fit_scale() {
+        for (area, pixel_ratio, fit_label, presets) in [
+            (
+                layout::rect(0, 0, 800, 300),
+                1.25,
+                "Fit (75%)",
+                &ZOOM_PRESETS[..],
+            ),
+            (
+                layout::rect(0, 0, 800, 400),
+                1.25,
+                "Fit (100%)",
+                &ZOOM_PRESETS[1..],
+            ),
+            (
+                layout::rect(0, 0, 1200, 1000),
+                1.25,
+                "Fit (250%)",
+                &ZOOM_PRESETS[1..],
+            ),
+        ] {
+            let mut viewer = test_viewer();
+            let viewport = Viewport { area, pixel_ratio };
+            assert_eq!(viewer.zoom_label(viewport), fit_label);
+            for &preset in presets {
+                assert_eq!(viewer.next_preset(viewport), Some(preset));
+                viewer.zoom_at(viewport, Some(preset), None);
+                let (width, _) = viewer
+                    .picture
+                    .draw_size(area, viewer.relative_zoom(viewport));
+                assert_eq!((f64::from(width) * pixel_ratio).round(), 500.0 * preset);
+            }
+            assert_eq!(viewer.next_preset(viewport), None);
+            viewer.zoom_at(viewport, Some(2.5), None);
+            assert_eq!(viewer.next_preset(viewport), Some(3.0));
+            viewer.zoom_at(viewport, Some(5.0), None);
+            assert_eq!(viewer.next_preset(viewport), None);
+        }
+    }
+
+    #[test]
+    fn large_image_paints_at_the_maximum_zoom() {
+        let picture = Picture {
+            name: Zeroizing::new(String::new()),
+            pixels: Zeroizing::new([0, 0, 255, 255].repeat(MAX_IMAGE_EDGE as usize * 16)),
+            width: MAX_IMAGE_EDGE as i32,
+            height: 16,
+            original: (MAX_IMAGE_EDGE, 16),
+        };
+        let viewer = Viewer {
+            picture,
+            zoom: Some(MAX_ZOOM),
+            ..test_viewer()
+        };
+        let area = layout::rect(0, 0, 200, 140);
+        let viewport = Viewport {
+            area,
+            pixel_ratio: 1.0,
+        };
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, area.right, area.bottom);
+            assert!(!dc.is_null() && !bitmap.is_null());
+            let previous = SelectObject(dc, bitmap);
+            viewer
+                .picture
+                .paint(dc, area, viewer.relative_zoom(viewport), (0, 0));
+            let pixel = GetPixel(dc, 100, 70);
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            assert_eq!(pixel, 0x0000ff);
+        }
+    }
 
     #[test]
     fn viewer_keeps_original_dimensions_when_downsampling() {
@@ -1802,23 +2007,19 @@ mod tests {
     #[test]
     fn zoom_preserves_the_cursor_anchor_and_fit_recenters_the_photo() {
         let area = layout::rect(0, 0, 800, 500);
-        let mut viewer = Viewer {
-            index: 0,
-            picture: Picture {
-                name: Zeroizing::new(String::new()),
-                pixels: Zeroizing::new(Vec::new()),
-                width: 500,
-                height: 500,
-                original: (500, 500),
-            },
-            zoom: 1.0,
-            pan: (0, 0),
-            drag: None,
-        };
+        let mut viewer = test_viewer();
         let anchor = (450, 300);
-        let before = viewer.picture.draw_rect(area, viewer.zoom, viewer.pan);
-        viewer.zoom_at(area, 1.8, Some(anchor));
-        let after = viewer.picture.draw_rect(area, viewer.zoom, viewer.pan);
+        let viewport = Viewport {
+            area,
+            pixel_ratio: 1.0,
+        };
+        let before = viewer
+            .picture
+            .draw_rect(area, viewer.relative_zoom(viewport), viewer.pan);
+        viewer.zoom_at(viewport, Some(1.8), Some(anchor));
+        let after = viewer
+            .picture
+            .draw_rect(area, viewer.relative_zoom(viewport), viewer.pan);
         for (point, start, end, new_start, new_end) in [
             (anchor.0, before.left, before.right, after.left, after.right),
             (anchor.1, before.top, before.bottom, after.top, after.bottom),
@@ -1828,7 +2029,7 @@ mod tests {
                 (point - new_start) * (end - start)
             );
         }
-        viewer.zoom_at(area, 1.0, Some(anchor));
+        viewer.zoom_at(viewport, None, Some(anchor));
         assert_eq!(viewer.pan, (0, 0));
     }
 }

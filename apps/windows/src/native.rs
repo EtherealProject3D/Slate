@@ -38,6 +38,7 @@ struct App {
     root: PathBuf,
     status: HWND,
     title: HWND,
+    body_font: HFONT,
     window: HWND,
     flow: Flow,
     gallery: gallery::Gallery,
@@ -353,6 +354,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 WM_LBUTTONDOWN if app.begin_drag(l as i16 as i32, (l >> 16) as i16 as i32) => {
                     return 0;
                 }
+                WM_LBUTTONDBLCLK
+                    if app.double_click_photo(l as i16 as i32, (l >> 16) as i16 as i32) =>
+                {
+                    unsafe {
+                        InvalidateRect(window, std::ptr::null(), 0);
+                    }
+                    return 0;
+                }
                 WM_MOUSEMOVE => {
                     if w != 0 || unsafe { GetForegroundWindow() } == window {
                         app.activity();
@@ -434,9 +443,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     let mut paint: PAINTSTRUCT = unsafe { std::mem::zeroed() };
                     let dc = unsafe { BeginPaint(window, &mut paint) };
                     let draw = |target| {
+                        let previous = unsafe { SelectObject(target, app.body_font) };
                         app.paint_shell(target, &paint.rcPaint);
                         app.paint_gallery(target);
                         app.paint_gallery_actions(target);
+                        if !previous.is_null() {
+                            unsafe {
+                                SelectObject(target, previous);
+                            }
+                        }
                     };
                     if app.flow.screen == Screen::Viewer {
                         theme::paint_frame(dc, paint.rcPaint, draw);
@@ -473,6 +488,7 @@ pub fn run() {
         let instance = GetModuleHandleW(std::ptr::null());
         let class = wide("SlateNativeWindow");
         let definition = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(procedure),
             hInstance: instance,
             lpszClassName: class.as_ptr(),
@@ -556,6 +572,13 @@ pub fn run() {
             ),
         };
         let heading_font = theme::ui_font(-25, FW_SEMIBOLD);
+        let custom_body_font = theme::ui_font(theme::BODY_FONT_HEIGHT, FW_NORMAL);
+        let body_font = if custom_body_font.is_null() {
+            GetStockObject(DEFAULT_GUI_FONT)
+        } else {
+            custom_body_font
+        };
+        SendMessageW(status, WM_SETFONT, body_font as usize, 0);
         let key_font = theme::ui_font(-22, FW_NORMAL);
         if !heading_font.is_null() {
             SendMessageW(title, WM_SETFONT, heading_font as usize, 0);
@@ -570,6 +593,7 @@ pub fn run() {
             root,
             status,
             title,
+            body_font,
             window,
             flow,
             gallery: gallery::Gallery::default(),
@@ -628,6 +652,9 @@ pub fn run() {
         drop(Box::from_raw(pointer));
         if !heading_font.is_null() {
             DeleteObject(heading_font);
+        }
+        if !custom_body_font.is_null() {
+            DeleteObject(custom_body_font);
         }
         if !key_font.is_null() {
             DeleteObject(key_font);

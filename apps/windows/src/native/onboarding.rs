@@ -576,7 +576,7 @@ impl App {
                 let enabled = match id {
                     20 => current_page > 0,
                     21 => current_page + 1 < page_count,
-                    _ => self.gallery.viewer_action_enabled(id),
+                    _ => self.gallery.viewer_action_enabled(id, self.window),
                 };
                 let appearance = match id {
                     8 if keypad => 2,
