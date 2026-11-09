@@ -236,10 +236,23 @@ pub(super) fn album_label(dc: HDC, mut rect: RECT, text: &str, secondary: bool) 
     );
 }
 
-fn draw_label(dc: HDC, mut rect: RECT, text: &str, color: COLORREF, align: DRAW_TEXT_FORMAT) {
+fn draw_label(dc: HDC, rect: RECT, text: &str, color: COLORREF, align: DRAW_TEXT_FORMAT) {
+    draw_label_font(dc, rect, text, color, align, unsafe {
+        GetStockObject(DEFAULT_GUI_FONT)
+    });
+}
+
+fn draw_label_font(
+    dc: HDC,
+    mut rect: RECT,
+    text: &str,
+    color: COLORREF,
+    align: DRAW_TEXT_FORMAT,
+    font: HFONT,
+) {
     let wide = super::wide(text);
     unsafe {
-        let font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+        let previous = SelectObject(dc, font);
         SetTextColor(dc, color);
         SetBkMode(dc, TRANSPARENT as i32);
         DrawTextW(
@@ -249,7 +262,7 @@ fn draw_label(dc: HDC, mut rect: RECT, text: &str, color: COLORREF, align: DRAW_
             &mut rect,
             align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
-        SelectObject(dc, font);
+        SelectObject(dc, previous);
     }
 }
 
@@ -275,11 +288,9 @@ pub(super) fn style_caption(window: HWND) {
 
 pub(super) fn window_message(message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     match message {
-        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let dc = w as HDC;
-            let background = if message == WM_CTLCOLORLISTBOX {
-                RAIL
-            } else if message == WM_CTLCOLOREDIT {
+            let background = if message == WM_CTLCOLOREDIT {
                 INPUT
             } else if unsafe { GetWindowLongPtrW(l as HWND, GWLP_USERDATA) } == 1 {
                 CANVAS
@@ -294,51 +305,72 @@ pub(super) fn window_message(message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
         }
         WM_DRAWITEM => {
             let item = unsafe { &*(l as *const DRAWITEMSTRUCT) };
-            if item.CtlID as usize == super::onboarding::ALBUM_LIST_ID {
-                draw_album_row(item);
-            } else {
-                draw_button(item);
-            }
+            draw_button(item);
             Some(1)
         }
         _ => None,
     }
 }
 
-fn draw_album_row(item: &DRAWITEMSTRUCT) {
-    let rect = item.rcItem;
-    let selected = item.itemState & ODS_SELECTED != 0;
-    let focused = item.itemState & ODS_FOCUS != 0;
-    fill(item.hDC, &rect, RAIL);
-    if item.itemID == u32::MAX {
+pub(super) fn preference_text(dc: HDC, rect: RECT, text: &str, secondary: bool) {
+    draw_label(
+        dc,
+        rect,
+        text,
+        if secondary { MUTED } else { TEXT },
+        DT_LEFT,
+    );
+}
+
+pub(super) fn preference_heading(dc: HDC, mut rect: RECT, text: &str) {
+    rect.left += 14;
+    let font = ui_font(-17, FW_SEMIBOLD);
+    if font.is_null() {
+        preference_text(dc, rect, text, false);
         return;
     }
-    if selected || focused {
-        rounded(
-            item.hDC,
-            &rect,
-            NAV_ACTIVE,
-            if focused { FOCUS } else { NAV_ACTIVE },
-        );
+    draw_label_font(dc, rect, text, TEXT, DT_LEFT, font);
+    unsafe {
+        DeleteObject(font);
     }
-    if selected {
-        fill(
-            item.hDC,
-            &layout::rect(rect.left, rect.top + 6, 3, 22),
-            FOCUS,
-        );
+}
+
+pub(super) fn preference_divider(dc: HDC, mut rect: RECT) {
+    rect.left += 14;
+    rect.right -= 14;
+    fill(dc, &rect, BUTTON);
+}
+
+pub(super) fn backup_badge(dc: HDC, tile: RECT, status: super::drive::BackupStatus) {
+    use super::drive::BackupStatus;
+    let width = 114.min(tile.right - tile.left - 12);
+    if width < 48 {
+        return;
     }
-    let row = item.itemID as usize;
-    let length = unsafe { SendMessageW(item.hwndItem, LB_GETTEXTLEN, row, 0) };
-    if length > 0 {
-        let mut label = zeroize::Zeroizing::new(vec![0u16; length as usize + 1]);
-        let read =
-            unsafe { SendMessageW(item.hwndItem, LB_GETTEXT, row, label.as_mut_ptr() as isize) };
-        if read > 0 {
-            let name = zeroize::Zeroizing::new(String::from_utf16_lossy(&label[..read as usize]));
-            album_label(item.hDC, rect, &name, false);
+    let rect = layout::rect(tile.right - width - 8, tile.top + 8, width, 23);
+    let (background, foreground) = match status {
+        BackupStatus::BackedUp => (rgb(25, 54, 47), rgb(172, 232, 199)),
+        BackupStatus::Missing => (rgb(56, 45, 27), rgb(240, 205, 139)),
+        BackupStatus::Unverified => (PANEL, MUTED),
+    };
+    rounded(dc, &rect, background, background);
+    unsafe {
+        let saved = SaveDC(dc);
+        if saved != 0 {
+            nav_icon(dc, 14, rect.left + 6, rect.top + 3);
+            RestoreDC(dc, saved);
         }
     }
+    draw_label(
+        dc,
+        RECT {
+            left: rect.left + 27,
+            ..rect
+        },
+        status.label(),
+        foreground,
+        DT_CENTER,
+    );
 }
 
 pub(super) fn action_row(dc: HDC, rect: RECT, label: &str, active: bool) {
@@ -361,7 +393,7 @@ pub(super) fn action_button(dc: HDC, rect: RECT, label: &str, focused: bool, des
 fn draw_button(item: &DRAWITEMSTRUCT) {
     let dc = item.hDC;
     let style = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
-    let nav = matches!(item.CtlID, 4 | 14 | 17 | 27 | 39);
+    let nav = matches!(item.CtlID, 4 | 14 | 17 | 27 | 39 | 46);
     let link = item.CtlID == 8 && style == 2;
     let primary = matches!(item.CtlID, 1 | 2 | 3 | 5 | 10 | 11 | 13 | 16 | 19);
     let disabled = item.itemState & ODS_DISABLED != 0;
@@ -404,17 +436,13 @@ fn draw_button(item: &DRAWITEMSTRUCT) {
                 let marker = layout::rect(rect.left, rect.top + 7, 3, rect.bottom - rect.top - 14);
                 FillRect(dc, &marker, brush(dc, FOCUS));
             }
-            if item.CtlID == 39 {
-                rect.left += 14;
-            } else {
-                nav_icon(
-                    dc,
-                    item.CtlID,
-                    rect.left + 15,
-                    (rect.top + rect.bottom) / 2 - 9,
-                );
-                rect.left += 45;
-            }
+            nav_icon(
+                dc,
+                item.CtlID,
+                rect.left + 15,
+                (rect.top + rect.bottom) / 2 - 9,
+            );
+            rect.left += 45;
         }
         let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT;
         if !font.is_null() {
@@ -469,6 +497,43 @@ fn nav_icon(dc: HDC, id: u32, x: i32, y: i32) {
                 (17, 15),
                 (4, 15),
             ]),
+            39 => {
+                line(&[
+                    (8, 1),
+                    (12, 1),
+                    (13, 4),
+                    (15, 5),
+                    (18, 4),
+                    (20, 8),
+                    (18, 10),
+                    (18, 12),
+                    (20, 14),
+                    (18, 17),
+                    (15, 16),
+                    (13, 17),
+                    (12, 20),
+                    (8, 20),
+                    (7, 17),
+                    (5, 16),
+                    (2, 17),
+                    (0, 14),
+                    (2, 12),
+                    (2, 10),
+                    (0, 8),
+                    (2, 4),
+                    (5, 5),
+                    (7, 4),
+                    (8, 1),
+                ]);
+                Ellipse(dc, x + 7, y + 7, x + 14, y + 14);
+            }
+            46 => {
+                line(&[(2, 5), (18, 5)]);
+                line(&[(7, 5), (7, 2), (13, 2), (13, 5)]);
+                line(&[(4, 6), (5, 18), (15, 18), (16, 6)]);
+                line(&[(8, 8), (8, 15)]);
+                line(&[(12, 8), (12, 15)]);
+            }
             _ => {
                 RoundRect(dc, x + 1, y + 2, x + 19, y + 17, 3, 3);
                 Ellipse(dc, x + 4, y + 5, x + 8, y + 9);

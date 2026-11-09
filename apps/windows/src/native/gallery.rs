@@ -11,7 +11,8 @@ use super::*;
 
 const PAGE: usize = 12;
 const ALBUM_PAGE: usize = 6;
-const MAX_BATCH: usize = 128;
+pub(super) const MAX_BATCH: usize = 128;
+const MAX_ZOOM: f64 = 10.0;
 
 #[derive(Clone, Copy, Default)]
 enum Album {
@@ -47,6 +48,7 @@ struct Picture {
     pixels: Zeroizing<Vec<u8>>,
     width: i32,
     height: i32,
+    original: (u32, u32),
 }
 
 impl Picture {
@@ -60,7 +62,12 @@ impl Picture {
 
     fn decode_photo(photo: slate_core::Photo, limit: u32) -> Result<Self> {
         let image = decode(&photo.bytes)?;
-        let scaled = image.thumbnail(limit, limit).to_rgba8();
+        let original = (image.width(), image.height());
+        let scaled = if original.0.max(original.1) > limit {
+            image.thumbnail(limit, limit).into_rgba8()
+        } else {
+            image.to_rgba8()
+        };
         let _decoded = Zeroizing::new(image.into_bytes());
         let (width, height) = (scaled.width() as i32, scaled.height() as i32);
         let mut pixels = Zeroizing::new(scaled.into_raw());
@@ -72,6 +79,7 @@ impl Picture {
             pixels,
             width,
             height,
+            original,
         })
     }
 
@@ -362,15 +370,6 @@ impl Gallery {
         }
     }
 
-    pub(super) fn active_album_row(&self, screen: Screen) -> isize {
-        match (screen, self.album) {
-            (Screen::Trash, _) => self.album_count() as isize,
-            (Screen::Photos, Album::Main) => 0,
-            (Screen::Photos, Album::Custom(index)) => index as isize + 1,
-            _ => -1,
-        }
-    }
-
     pub(super) fn actions_open(&self) -> bool {
         self.actions.is_some()
     }
@@ -393,7 +392,7 @@ impl Gallery {
             6 => viewer.index > 0,
             7 => viewer.index + 1 < self.ids.len(),
             22 | 24 => viewer.zoom > 1.0,
-            23 => viewer.zoom < 4.0,
+            23 => viewer.zoom < MAX_ZOOM,
             _ => true,
         })
     }
@@ -458,8 +457,6 @@ impl App {
     }
 
     fn set_album_catalog(&mut self, catalog: AlbumCatalog) {
-        let changed = self.gallery.catalog.names() != catalog.names()
-            || unsafe { SendMessageW(self.flow.album_list, LB_GETCOUNT, 0, 0) } == 0;
         if let Album::Custom(index) = self.gallery.album {
             self.gallery.album = self
                 .gallery
@@ -470,45 +467,6 @@ impl App {
                 .map_or(Album::Main, Album::Custom);
         }
         self.gallery.catalog = catalog;
-        if changed {
-            self.populate_album_list();
-        }
-    }
-
-    fn populate_album_list(&self) {
-        let list = self.flow.album_list;
-        unsafe {
-            SendMessageW(list, LB_RESETCONTENT, 0, 0);
-            for name in std::iter::once("Main Album")
-                .chain(self.gallery.catalog.names().iter().map(String::as_str))
-                .chain(std::iter::once("Trash"))
-            {
-                SendMessageW(list, LB_ADDSTRING, 0, wide(name).as_ptr() as isize);
-            }
-            InvalidateRect(list, std::ptr::null(), 1);
-        }
-    }
-
-    pub(super) fn open_sidebar_album(&mut self) -> Result<()> {
-        if self.gallery.busy()
-            || !matches!(
-                self.flow.screen,
-                Screen::Albums | Screen::Photos | Screen::Trash
-            )
-        {
-            return Ok(());
-        }
-        self.activity();
-        let row = unsafe { SendMessageW(self.flow.album_list, LB_GETCURSEL, 0, 0) };
-        if row == self.gallery.active_album_row(self.flow.screen) {
-            return Ok(());
-        }
-        if row == self.gallery.album_count() as isize {
-            self.open_trash()?;
-        } else if (0..self.gallery.album_count() as isize).contains(&row) {
-            self.open_album(Gallery::album_tile(row as usize));
-        }
-        Ok(())
     }
 
     fn open_album(&mut self, album: Album) {
@@ -749,10 +707,10 @@ impl App {
             (16, NewAlbum) => {
                 let name = input(self.flow.album_name);
                 self.gallery.catalog = self.store.add_album(&name)?;
-                self.populate_album_list();
                 text(self.flow.album_name, "");
                 self.open_album(Album::Custom(self.gallery.catalog.names().len() - 1));
             }
+            (46, Albums | Photos | NewAlbum | MovePhotos) => self.open_trash()?,
             (17, NewAlbum | Photos | Trash | MovePhotos) => {
                 text(self.flow.album_name, "");
                 self.gallery.tiles.clear();
@@ -855,7 +813,7 @@ impl App {
         }
         self.dismiss_gallery_actions();
         let area = layout::bounds(self.window);
-        if self.flow.screen.sidebar() && (x < layout::RAIL || self.flow.screen == Screen::Albums) {
+        if self.flow.screen == Screen::Albums {
             self.album_context_menu(area, x, y);
             return;
         }
@@ -906,43 +864,12 @@ impl App {
     }
 
     fn album_context_menu(&mut self, area: RECT, x: i32, y: i32) {
-        let index = if x < layout::RAIL {
-            if !matches!(
-                self.flow.screen,
-                Screen::Albums | Screen::Photos | Screen::Trash
-            ) {
-                return;
-            }
-            let list = self.flow.album_list;
-            let mut point = POINT { x, y };
-            unsafe {
-                MapWindowPoints(self.window, list, &mut point, 1);
-            }
-            if !layout::contains(layout::bounds(list), point.x, point.y) {
-                return;
-            }
-            let coords = (u32::from(point.x as u16) | u32::from(point.y as u16) << 16) as isize;
-            let item = unsafe { SendMessageW(list, LB_ITEMFROMPOINT, 0, coords) };
-            if item >> 16 != 0 {
-                return;
-            }
-            let row = (item as u16) as usize;
-            let mut rect = RECT::default();
-            if unsafe { SendMessageW(list, LB_GETITEMRECT, row, (&raw mut rect) as isize) }
-                == LB_ERR as isize
-                || !layout::contains(rect, point.x, point.y)
-            {
-                return;
-            }
-            row
-        } else {
-            let Some(slot) = (0..ALBUM_PAGE)
-                .find(|&slot| layout::contains(Gallery::tile(area, slot, Screen::Albums), x, y))
-            else {
-                return;
-            };
-            self.gallery.album_page * ALBUM_PAGE + slot
+        let Some(slot) = (0..ALBUM_PAGE)
+            .find(|&slot| layout::contains(Gallery::tile(area, slot, Screen::Albums), x, y))
+        else {
+            return;
         };
+        let index = self.gallery.album_page * ALBUM_PAGE + slot;
         let Some(index) = index.checked_sub(1) else {
             return;
         };
@@ -1234,9 +1161,20 @@ impl App {
             self.lock();
             return Ok(());
         }
-        if paths.is_empty() {
+        self.import_paths(paths)
+    }
+
+    pub(super) fn accepts_import(&self) -> bool {
+        matches!(self.flow.screen, Screen::Albums | Screen::Photos)
+            && !self.gallery.busy()
+            && !self.gallery.actions_open()
+    }
+
+    pub(super) fn import_paths(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        if paths.is_empty() || !self.accepts_import() {
             return Ok(());
         }
+        self.activity();
         if paths.len() > MAX_BATCH {
             text(self.status, "Select up to 128 photos per import.");
             return Ok(());
@@ -1395,7 +1333,7 @@ impl App {
     fn change_zoom(&mut self, factor: f64, anchor: Option<(i32, i32)>) {
         let area = viewer_area(self.window, self.gallery.fullscreen());
         if let Some(viewer) = &mut self.gallery.viewer {
-            let zoom = (viewer.zoom * factor).clamp(1.0, 4.0);
+            let zoom = (viewer.zoom * factor).clamp(1.0, MAX_ZOOM);
             viewer.zoom_at(area, zoom, anchor);
         }
         self.render();
@@ -1510,9 +1448,6 @@ impl App {
             self.ask_to_delete(ids);
             return Ok(true);
         }
-        if unsafe { GetFocus() } == self.flow.album_list && key != VK_ESCAPE {
-            return Ok(false);
-        }
         if self.gallery.busy()
             || !matches!(screen, Screen::Albums | Screen::Photos | Screen::Trash | Screen::MovePhotos)
         {
@@ -1621,14 +1556,12 @@ impl App {
             if let Some(viewer) = &gallery.viewer {
                 let area = viewer_area(self.window, gallery.fullscreen());
                 viewer.picture.paint(dc, area, viewer.zoom, viewer.pan);
-                let hints = if gallery.fullscreen() {
-                    format!(
-                        "{} / {}    Left / Right: browse    Wheel: zoom    Drag: pan    Esc: exit fullscreen",
-                        viewer.index + 1,
-                        gallery.ids.len()
-                    )
+                let (width, height) = viewer.picture.original;
+                let backup = self.backup.status(&gallery.ids[viewer.index]).label();
+                let position = if gallery.fullscreen() {
+                    format!("{} / {}   ·   ", viewer.index + 1, gallery.ids.len())
                 } else {
-                    "Left / Right: browse    Wheel: zoom    Drag: pan    F11: fullscreen    Esc: gallery".into()
+                    String::new()
                 };
                 theme::caption(
                     dc,
@@ -1637,7 +1570,9 @@ impl App {
                         bottom: area.bottom + 28,
                         ..area
                     },
-                    &hints,
+                    &format!(
+                        "{position}{width} × {height} px   ·   {backup}   ·   Wheel: zoom   ·   Drag: pan"
+                    ),
                 );
             }
             return;
@@ -1671,7 +1606,7 @@ impl App {
                         if gallery.in_trash {
                             "Deleted photos are kept here for 30 days."
                         } else {
-                            "Choose + Add photos to import pictures into this album."
+                            "Drop photos here or choose + Add photos."
                         },
                     );
                 }
@@ -1693,6 +1628,7 @@ impl App {
                             },
                         );
                     }
+                    theme::backup_badge(dc, tile, self.backup.status(&gallery.ids[index]));
                     let name = picture
                         .as_ref()
                         .map_or("Preview unavailable", |photo| photo.name.as_str());
@@ -1778,6 +1714,8 @@ impl App {
                 && matches!(self.flow.screen, Screen::Photos | Screen::Trash)
             {
                 "Arrow keys to browse  ·  Space to select  ·  Esc to cancel"
+            } else if self.accepts_import() {
+                "Drop photos to import  ·  Arrow keys to browse  ·  Enter to open"
             } else {
                 "Arrow keys to browse  ·  Enter to open"
             };
@@ -1828,6 +1766,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn viewer_keeps_original_dimensions_when_downsampling() {
+        let image = image::RgbaImage::from_pixel(400, 300, image::Rgba([40, 60, 80, 255]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let picture = Picture::decode_photo(
+            slate_core::Photo {
+                name: Zeroizing::new("sample.png".into()),
+                bytes: Zeroizing::new(bytes.into_inner()),
+            },
+            200,
+        )
+        .unwrap();
+        assert_eq!(picture.original, (400, 300));
+        assert_eq!((picture.width, picture.height), (200, 150));
+    }
+
+    #[test]
     fn trash_thumbnails_use_the_album_photo_grid() {
         let area = layout::rect(0, 0, 820, 580);
         assert_eq!(Gallery::page_size(Screen::Trash), PAGE);
@@ -1852,6 +1809,7 @@ mod tests {
                 pixels: Zeroizing::new(Vec::new()),
                 width: 500,
                 height: 500,
+                original: (500, 500),
             },
             zoom: 1.0,
             pan: (0, 0),

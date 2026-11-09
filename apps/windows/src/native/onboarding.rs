@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{
         EnableWindow, GetFocus, SetFocus, VK_BACK, VK_ESCAPE, VK_NUMPAD0, VK_NUMPAD9, VK_RETURN,
     },
-    Shell::ShellExecuteW,
+    Shell::{DragAcceptFiles, ShellExecuteW},
 };
 
 use super::*;
@@ -43,8 +43,7 @@ impl Screen {
     }
 }
 
-pub(super) const ALBUM_LIST_ID: usize = 103;
-const ALBUM_LIST_TOP: i32 = 172;
+const LIBRARY_NAV: &[usize] = &[17, 27, 46, 14, 39, 4];
 
 type Reply<T> = mpsc::Receiver<std::result::Result<T, &'static str>>;
 
@@ -66,12 +65,12 @@ pub(super) struct Flow {
     recovery: HWND,
     album_label: HWND,
     pub(super) album_name: HWND,
-    pub(super) album_list: HWND,
-    buttons: [HWND; 48],
+    buttons: [HWND; 49],
     attempts: u8,
     retry_after: Option<Instant>,
     connection: Connection,
     upload_requested: bool,
+    drive_saved: bool,
 }
 
 impl Flow {
@@ -197,14 +196,12 @@ impl Flow {
             "Upload encrypted",
             "Export",
             "Delete",
-            "",
+            "Trash",
             "Restore",
             "Delete Forever",
+            "Check backup status",
         ];
         let buttons = std::array::from_fn(|i| {
-            if i == 45 {
-                return std::ptr::null_mut();
-            }
             control(
                 "BUTTON",
                 labels[i],
@@ -216,19 +213,6 @@ impl Flow {
                 i + 1,
             )
         });
-        let album_list = control(
-            "LISTBOX",
-            "",
-            WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED) as u32,
-            10,
-            ALBUM_LIST_TOP,
-            layout::RAIL - 20,
-            200,
-            ALBUM_LIST_ID,
-        );
-        unsafe {
-            SendMessageW(album_list, LB_SETITEMHEIGHT, 0, 34);
-        }
         Self {
             screen: if kind.is_some() {
                 Screen::Unlock
@@ -244,12 +228,12 @@ impl Flow {
             recovery,
             album_label,
             album_name,
-            album_list,
             buttons,
             attempts: 0,
             retry_after: None,
             connection: Connection::Idle,
             upload_requested: false,
+            drive_saved: false,
         }
     }
 }
@@ -339,30 +323,37 @@ impl App {
                 Recover => &[3, 9],
                 SaveRecovery => &[10],
                 Drive => match self.flow.connection {
-                    Connection::Idle => &[11, 43, 12],
+                    Connection::Idle if self.flow.drive_saved => &[11, 43, 49, 12],
+                    Connection::Idle => &[11, 12],
                     Connection::SigningIn(..) => &[12],
                     Connection::Review(_) => &[13, 12],
                     Connection::Saving(_) => &[],
                 },
-                Albums => &[17, 27, 14, 39, 4, 15, 5, 20, 21],
-                NewAlbum => &[17, 27, 14, 4, 16],
-                Photos if self.gallery.has_selection() => {
-                    &[17, 27, 14, 39, 4, 18, 19, 44, 45, 20, 21]
-                }
-                Photos if self.gallery.has_photos() => &[17, 27, 14, 39, 4, 18, 5, 20, 21],
-                Photos => &[17, 27, 14, 39, 4, 5],
-                Trash if self.gallery.has_selection() => &[17, 27, 14, 39, 4, 18, 47, 48, 20, 21],
-                Trash if self.gallery.has_photos() => &[17, 27, 14, 39, 4, 18, 20, 21],
-                Trash => &[17, 27, 14, 39, 4],
-                MovePhotos => &[17, 27, 14, 4, 26, 20, 21],
+                Albums => &[15, 5, 20, 21],
+                NewAlbum => &[16],
+                Photos if self.gallery.has_selection() => &[18, 19, 44, 45, 20, 21],
+                Photos if self.gallery.has_photos() => &[18, 5, 20, 21],
+                Photos => &[5],
+                Trash if self.gallery.has_selection() => &[18, 47, 48, 20, 21],
+                Trash if self.gallery.has_photos() => &[18, 20, 21],
+                Trash => &[],
+                MovePhotos => &[26, 20, 21],
                 Viewer => &[26, 6, 7, 22, 24, 23, 25],
                 Settings => &[40, 41, 42, 4],
             }
         };
+        let navigation = if screen.sidebar() && !self.gallery.busy() {
+            LIBRARY_NAV
+        } else {
+            &[]
+        };
+        let controls = || navigation.iter().chain(buttons).copied();
         let area = layout::bounds(self.window);
         let (current_page, page_count) = self.gallery.pages(screen);
-        let visible =
-            |id: usize| buttons.contains(&id) && (!matches!(id, 20 | 21) || page_count > 1);
+        let visible = |id: usize| {
+            (buttons.contains(&id) || navigation.contains(&id))
+                && (!matches!(id, 20 | 21) || page_count > 1)
+        };
         let heading = match screen {
             Create => "Create a vault",
             Unlock => "Unlock Slate",
@@ -379,8 +370,37 @@ impl App {
         };
         text(self.title, heading);
         if screen == Settings {
-            text(self.flow.buttons[40], &format!("Automatic lock: {}", self.security.timeout_label()));
-            text(self.flow.buttons[41], if self.security.lock_on_minimize { "Lock when minimized: On" } else { "Lock when minimized: Off" });
+            text(self.flow.buttons[40], &self.security.timeout_label());
+            text(
+                self.flow.buttons[41],
+                if self.security.lock_on_minimize {
+                    "On"
+                } else {
+                    "Off"
+                },
+            );
+        }
+        if screen == Drive {
+            text(
+                self.flow.buttons[10],
+                if self.flow.drive_saved {
+                    "Review connection"
+                } else {
+                    "Connect Google Drive"
+                },
+            );
+            text(
+                self.flow.buttons[11],
+                if matches!(self.flow.connection, Connection::Idle) {
+                    if self.flow.drive_saved {
+                        "Back to albums"
+                    } else {
+                        "Continue locally"
+                    }
+                } else {
+                    "Cancel"
+                },
+            );
         }
         if screen == Viewer {
             text(self.flow.buttons[23], &self.gallery.zoom_label());
@@ -428,6 +448,7 @@ impl App {
             },
         );
         unsafe {
+            DragAcceptFiles(self.window, i32::from(self.accepts_import()));
             let focus = GetFocus();
             let show_header = if self.gallery.fullscreen() {
                 SW_HIDE
@@ -454,6 +475,23 @@ impl App {
                     RECT::default(),
                     layout::rect(area.right / 2 - 60, 18, 120, 24),
                 )
+            } else if screen == Drive {
+                let panel = preferences_panel(area, screen);
+                (
+                    layout::rect(32, 24, area.right - 248, 36),
+                    layout::rect(
+                        panel.left + 22,
+                        panel.top + 62,
+                        panel.right - panel.left - 44,
+                        54,
+                    ),
+                )
+            } else if screen == Settings {
+                let panel = preferences_panel(area, screen);
+                (
+                    layout::rect(32, 24, area.right - 248, 36),
+                    layout::rect(panel.left, panel.bottom + 16, panel.right - panel.left, 28),
+                )
             } else if screen.sidebar() {
                 (
                     layout::rect(
@@ -473,7 +511,10 @@ impl App {
             theme::center_static(self.title, keypad);
             theme::center_static(self.status, keypad || screen == Viewer);
             for label in [self.title, self.status, self.flow.album_label] {
-                SetWindowLongPtrW(label, GWLP_USERDATA, isize::from(screen.sidebar()));
+                let canvas = screen.sidebar()
+                    || screen == Settings
+                    || screen == Drive && label == self.title;
+                SetWindowLongPtrW(label, GWLP_USERDATA, isize::from(canvas));
             }
             layout::position(self.title, title_rect, std::ptr::null_mut(), SWP_NOZORDER);
             layout::position(self.status, status_rect, std::ptr::null_mut(), SWP_NOZORDER);
@@ -522,23 +563,6 @@ impl App {
             ] {
                 ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
             }
-            let show_albums = matches!(screen, Albums | Photos | Trash);
-            if show_albums {
-                let list = self.flow.album_list;
-                layout::position(
-                    list,
-                    album_list_rect(area),
-                    self.flow.buttons[13],
-                    SWP_SHOWWINDOW,
-                );
-                EnableWindow(list, i32::from(!self.gallery.busy()));
-                let active = self.gallery.active_album_row(screen);
-                if SendMessageW(list, LB_GETCURSEL, 0, 0) != active {
-                    SendMessageW(list, LB_SETCURSEL, active as usize, 0);
-                }
-            } else {
-                ShowWindow(self.flow.album_list, SW_HIDE);
-            }
             for (i, button) in self.flow.buttons.iter().enumerate() {
                 if !visible(i + 1) {
                     ShowWindow(*button, SW_HIDE);
@@ -546,14 +570,8 @@ impl App {
             }
             let mut previous = self.flow.album_name;
             let mut first_enabled = None;
-            let mut keep_focus = focus == self.window && self.gallery.tile_has_focus()
-                || show_albums && focus == self.flow.album_list;
-            for (position, id) in buttons
-                .iter()
-                .copied()
-                .filter(|id| visible(*id))
-                .enumerate()
-            {
+            let mut keep_focus = focus == self.window && self.gallery.tile_has_focus();
+            for (position, id) in controls().filter(|id| visible(*id)).enumerate() {
                 let button = self.flow.buttons[id - 1];
                 let enabled = match id {
                     20 => current_page > 0,
@@ -564,7 +582,10 @@ impl App {
                     8 if keypad => 2,
                     17 if screen == Albums => 1,
                     27 if self.gallery.all_photos_active(screen) => 1,
-                    4 | 14 | 17 | 27 | 39 => 0,
+                    46 if screen == Trash => 1,
+                    4 | 14 | 17 | 27 | 39 | 46 => 0,
+                    12 if screen == Drive => 3,
+                    40 if screen == Settings => 3,
                     _ if screen.sidebar() => 3,
                     _ => 0,
                 };
@@ -572,11 +593,7 @@ impl App {
                 layout::position(
                     button,
                     button_rect(area, screen, keypad, id, position),
-                    if id == 39 && show_albums {
-                        self.flow.album_list
-                    } else {
-                        previous
-                    },
+                    previous,
                     SWP_SHOWWINDOW,
                 );
                 InvalidateRect(button, std::ptr::null(), 0);
@@ -612,6 +629,9 @@ impl App {
             theme::card(dc, &card, false, false);
             let digits = unsafe { GetWindowTextLengthW(self.flow.pass) };
             theme::pin_dots(dc, card, digits);
+        } else if matches!(screen, Screen::Drive | Screen::Settings) {
+            theme::paint_background(dc, dirty, None);
+            self.paint_preferences(dc, area);
         } else if screen.sidebar() {
             theme::paint_background(dc, dirty, None);
             theme::rail(dc, area);
@@ -620,6 +640,57 @@ impl App {
             theme::viewer_bar(dc, area);
         } else {
             theme::paint_background(dc, dirty, Some(layout::rect(12, 12, area.right - 24, 312)));
+        }
+    }
+
+    fn paint_preferences(&self, dc: HDC, area: RECT) {
+        let screen = self.flow.screen;
+        let panel = preferences_panel(area, screen);
+        let line =
+            |top, height| layout::rect(panel.left + 8, top, panel.right - panel.left - 16, height);
+        let subtitle = if screen == Screen::Drive {
+            "Manage your encrypted photo backups."
+        } else {
+            "Choose when Slate locks your vault."
+        };
+        theme::preference_text(
+            dc,
+            layout::rect(32, 62, area.right - 64, 24),
+            subtitle,
+            true,
+        );
+        theme::card(dc, &panel, false, false);
+        if screen == Screen::Drive {
+            let heading = match self.flow.connection {
+                Connection::Idle if self.flow.drive_saved => "Saved backup destination",
+                Connection::Idle => "Connect a backup destination",
+                Connection::SigningIn(..) => "Connecting to Google Drive",
+                Connection::Review(_) => "Review backup destination",
+                Connection::Saving(_) if self.flow.upload_requested => "Uploading encrypted photos",
+                Connection::Saving(_) => "Saving your destination",
+            };
+            theme::preference_heading(dc, line(panel.top + 15, 30), heading);
+            if matches!(self.flow.connection, Connection::Idle) && self.flow.drive_saved {
+                theme::album_label(dc, line(panel.bottom - 48, 28), self.backup.summary(), true);
+            }
+        } else {
+            theme::preference_heading(dc, line(panel.top + 12, 28), "Vault lock");
+            theme::preference_divider(dc, line(panel.top + 53, 1));
+            theme::album_label(dc, line(panel.top + 64, 26), "Automatic lock", false);
+            theme::album_label(
+                dc,
+                line(panel.top + 89, 22),
+                "Lock the vault after a period of inactivity.",
+                true,
+            );
+            theme::preference_divider(dc, line(panel.top + 125, 1));
+            theme::album_label(dc, line(panel.top + 135, 26), "Lock when minimized", false);
+            theme::album_label(
+                dc,
+                line(panel.top + 160, 22),
+                "Lock the vault when Slate is minimized.",
+                true,
+            );
         }
     }
 
@@ -726,6 +797,9 @@ impl App {
                 self.clear_fields();
                 self.drive_page();
             }
+            (49, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
+                self.backup.start(&self.root);
+            }
             (43, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
                 self.flow.upload_requested = true;
                 if let Err(message) = self.begin_drive(window) { self.flow.upload_requested = false; text(self.status, message); }
@@ -751,9 +825,14 @@ impl App {
     }
 
     fn drive_page(&mut self) {
-        let message = match drive::saved_destination(&self.root) {
+        let saved = drive::saved_destination(&self.root);
+        self.flow.drive_saved = matches!(saved, Ok(Some(_)));
+        let message = match saved {
             Ok(Some(saved)) => saved,
-            Ok(None) => "Choose the Google account where you want to keep your Slate vault.\r\nYou can also continue locally.".into(),
+            Ok(None) => {
+                "Choose a Google account and a destination for encrypted copies of your photos."
+                    .into()
+            }
             Err(message) => message.into(),
         };
         self.page(Screen::Drive, &message);
@@ -838,9 +917,15 @@ impl App {
         let objects = if self.flow.upload_requested {
             match self.store.list().and_then(|ids| ids.into_iter().map(|id| self.store.encrypted_object(&id).map(|blob| (id, blob))).collect::<Result<Vec<_>>>()) {
                 Ok(objects) => objects,
-                Err(error) => { text(self.status, &format!("Could not prepare encrypted photos: {error}")); return; }
+                Err(error) => {
+                    self.drive_failed(&format!("Could not prepare encrypted photos: {error}"));
+                    return;
+                }
             }
-        } else { Vec::new() };
+        } else {
+            Vec::new()
+        };
+        self.backup = drive::BackupCheck::default();
         let (send, receive) = mpsc::channel();
         thread::spawn(move || {
             let _ = send.send(pending.confirm_upload(&root, &objects));
@@ -876,7 +961,8 @@ impl App {
     fn drive_failed(&mut self, message: &str) {
         self.flow.connection = Connection::Idle;
         self.flow.upload_requested = false;
-        self.page(Screen::Drive, message);
+        self.drive_page();
+        text(self.status, message);
     }
 }
 
@@ -890,12 +976,12 @@ fn poll<T>(reply: &Reply<T>) -> Option<std::result::Result<T, &'static str>> {
     }
 }
 
-fn album_list_rect(area: RECT) -> RECT {
+fn preferences_panel(area: RECT, screen: Screen) -> RECT {
     layout::rect(
-        10,
-        ALBUM_LIST_TOP,
-        layout::RAIL - 20,
-        area.bottom - 126 - ALBUM_LIST_TOP,
+        32,
+        104,
+        (area.right - 64).min(824),
+        if screen == Screen::Drive { 230 } else { 204 },
     )
 }
 
@@ -919,20 +1005,24 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
         );
     }
     if screen == Screen::Drive {
+        let panel = preferences_panel(area, screen);
+        let x = panel.left + 22;
+        let y = panel.top + 128;
         return match id {
-            11 => rect(30, 282, 200, 42),
-            43 => rect(244, 282, 240, 42),
-            12 => rect(498, 282, 200, 42),
-            13 => rect(30, 282, 200, 42),
+            11 | 13 => rect(x, y, 170, 38),
+            43 => rect(x + 182, y, 156, 38),
+            49 => rect(x + 350, y, 160, 38),
+            12 => rect(area.right - 186, 23, 154, 38),
             _ => RECT::default(),
         };
     }
     if screen == Screen::Settings {
+        let panel = preferences_panel(area, screen);
         return match id {
-            40 => rect(24, 122, 180, 40),
-            41 => rect(24, 194, 330, 44),
-            42 => rect(24, 252, 330, 44),
-            4 => rect(24, area.bottom - 64, 180, 40),
+            40 => rect(area.right - 186, 23, 154, 38),
+            41 => rect(panel.right - 176, panel.top + 68, 154, 38),
+            42 => rect(panel.right - 176, panel.top + 139, 154, 38),
+            4 => rect(panel.left, area.bottom - 62, 154, 42),
             _ => RECT::default(),
         };
     }
@@ -953,7 +1043,8 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
         return match id {
             17 => rect(10, 24, layout::RAIL - 20, 44),
             27 => rect(10, 73, layout::RAIL - 20, 44),
-            14 => rect(10, 122, layout::RAIL - 20, 44),
+            46 => rect(10, 122, layout::RAIL - 20, 44),
+            14 => rect(10, area.bottom - 169, layout::RAIL - 20, 44),
             4 => rect(10, area.bottom - 60, layout::RAIL - 20, 44),
             39 => rect(10, area.bottom - 120, layout::RAIL - 20, 44),
             44 => rect(area.right - 409, 22, 116, 38),
@@ -1084,7 +1175,21 @@ mod tests {
         assert!(button_rect(area, Screen::Viewer, false, 25, 0).bottom < image.top);
         let settings = button_rect(area, Screen::Trash, false, 39, 0);
         let lock = button_rect(area, Screen::Trash, false, 4, 0);
-        assert!(album_list_rect(area).bottom < settings.top);
+        let drive = button_rect(area, Screen::Trash, false, 14, 0);
+        let trash = button_rect(area, Screen::Trash, false, 46, 0);
+        assert!(trash.bottom < drive.top && drive.bottom < settings.top);
         assert!(settings.bottom < area.bottom - 72 && area.bottom - 72 < lock.top);
+
+        for (screen, ids) in [
+            (Screen::Drive, &[11, 43, 49][..]),
+            (Screen::Settings, &[41, 42][..]),
+        ] {
+            let panel = preferences_panel(area, screen);
+            for &id in ids {
+                let button = button_rect(area, screen, false, id, 0);
+                assert!(button.left > panel.left && button.right < panel.right);
+                assert!(button.top > panel.top && button.bottom < panel.bottom);
+            }
+        }
     }
 }

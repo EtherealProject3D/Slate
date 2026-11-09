@@ -1,9 +1,14 @@
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -11,7 +16,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use slate_core::{hex, random_secret, read_bounded};
+use slate_core::{MAX_ENVELOPE, hex, random_secret, read_bounded};
 use ureq::{Agent, Body, http::Response};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -514,8 +519,11 @@ impl Pending {
 #[serde(rename_all = "camelCase")]
 struct RemoteObject {
     id: String,
+    name: Option<String>,
     #[serde(default)]
     md5_checksum: Option<String>,
+    #[serde(default)]
+    app_properties: HashMap<String, String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -525,8 +533,14 @@ struct RemoteObjects {
     #[serde(default)]
     incomplete_search: bool,
 }
-fn upload_object(agent: &Agent, token: &Token, folder: &str, id: &str, blob: &[u8]) -> DriveResult<bool> {
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+fn upload_object(
+    agent: &Agent,
+    token: &Token,
+    folder: &str,
+    id: &str,
+    blob: &[u8],
+) -> DriveResult<bool> {
+    if !valid_object_id(id) {
         return Err("Invalid encrypted object identifier.");
     }
     let checksum = format!("{:x}", md5::compute(blob));
@@ -614,7 +628,7 @@ fn display_name(name: &str) -> String {
         .collect()
 }
 
-pub(super) fn saved_destination(root: &Path) -> DriveResult<Option<String>> {
+fn saved_destination_record(root: &Path) -> DriveResult<Option<Destination>> {
     let error = "Could not read the saved Google Drive destination on this PC.";
     let path = root.join(RECORD);
     if !path.try_exists().map_err(|_| error)? {
@@ -622,8 +636,207 @@ pub(super) fn saved_destination(root: &Path) -> DriveResult<Option<String>> {
     }
     let encrypted = read_bounded(&path, 4096).map_err(|_| error)?;
     let bytes = crate::dpapi::unprotect(&encrypted).map_err(|_| error)?;
-    let destination: Destination = serde_json::from_slice(&bytes).map_err(|_| error)?;
-    Ok(Some(destination.summary()))
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| error)
+}
+
+pub(super) fn saved_destination(root: &Path) -> DriveResult<Option<String>> {
+    Ok(saved_destination_record(root)?.map(|destination| {
+        format!(
+            "{}\r\nMy Drive / {}",
+            display_name(&destination.account.email_address),
+            display_name(&destination.folder.name)
+        )
+    }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackupStatus {
+    BackedUp,
+    Missing,
+    Unverified,
+}
+
+impl BackupStatus {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::BackedUp => "Backed up",
+            Self::Missing => "Not backed up",
+            Self::Unverified => "Unverified",
+        }
+    }
+}
+
+type BackupInventory = HashMap<String, BackupStatus>;
+
+struct BackupWorker {
+    cancel: Arc<AtomicBool>,
+    reply: mpsc::Receiver<DriveResult<Option<BackupInventory>>>,
+}
+
+impl Drop for BackupWorker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct BackupCheck {
+    inventory: Option<BackupInventory>,
+    worker: Option<BackupWorker>,
+    checked_at: Option<Instant>,
+}
+
+impl BackupCheck {
+    pub(super) fn status(&self, id: &str) -> BackupStatus {
+        self.inventory
+            .as_ref()
+            .map_or(BackupStatus::Unverified, |inventory| {
+                inventory.get(id).copied().unwrap_or(BackupStatus::Missing)
+            })
+    }
+
+    pub(super) fn summary(&self) -> &'static str {
+        if self.worker.is_some() {
+            "Checking backup status…"
+        } else if self.inventory.is_some() {
+            "Backup status checked"
+        } else {
+            "Backup status unverified"
+        }
+    }
+
+    pub(super) fn poll(&mut self, root: &Path, automatic: bool) -> bool {
+        if let Some(worker) = &self.worker {
+            self.inventory = match worker.reply.try_recv() {
+                Ok(result) => result.ok().flatten(),
+                Err(mpsc::TryRecvError::Disconnected) => None,
+                Err(mpsc::TryRecvError::Empty) => return false,
+            };
+            self.worker = None;
+            self.checked_at = Some(Instant::now());
+            return true;
+        }
+        if automatic
+            && self
+                .checked_at
+                .is_none_or(|time| time.elapsed() >= Duration::from_secs(300))
+        {
+            self.start(root);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn start(&mut self, root: &Path) {
+        if self.worker.is_some() {
+            return;
+        }
+        let (send, reply) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let canceled = Arc::clone(&cancel);
+        let root = root.to_owned();
+        thread::spawn(move || {
+            let _ = send.send(check_backups(&root, &canceled));
+        });
+        self.worker = Some(BackupWorker { cancel, reply });
+    }
+}
+
+fn check_backups(root: &Path, canceled: &AtomicBool) -> DriveResult<Option<BackupInventory>> {
+    let Some(destination) = saved_destination_record(root)? else {
+        return Ok(None);
+    };
+    let client = Client::load_saved(root)?.ok_or(REQUEST_FAILED)?;
+    let pending = refresh(root, client)?;
+    let folder = pending.folder.as_ref().ok_or(REQUEST_FAILED)?;
+    if pending.user.permission_id != destination.account.permission_id
+        || folder.id != destination.folder.id
+        || !folder
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        || folder.id.is_empty()
+    {
+        return Err(REQUEST_FAILED);
+    }
+    let query = format!("trashed = false and '{}' in parents", folder.id);
+    let started = Instant::now();
+    let mut inventory = HashMap::new();
+    let mut page_token = None::<String>;
+    for _ in 0..120 {
+        if canceled.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(120) {
+            return Err(REQUEST_FAILED);
+        }
+        let mut request = pending
+            .agent
+            .get(format!("{DRIVE}/files"))
+            .header(
+                "Authorization",
+                format!("Bearer {}", pending.token.access_token),
+            )
+            .query("q", &query)
+            .query("spaces", "drive")
+            .query("pageSize", "100")
+            .query(
+                "fields",
+                "nextPageToken,incompleteSearch,files(id,name,md5Checksum,appProperties)",
+            );
+        if let Some(token) = &page_token {
+            request = request.query("pageToken", token);
+        }
+        let page: RemoteObjects = decode(request.call())?;
+        if page.incomplete_search {
+            return Err(REQUEST_FAILED);
+        }
+        for remote in page.files {
+            if canceled.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(120) {
+                return Err(REQUEST_FAILED);
+            }
+            let Some(id) = remote
+                .app_properties
+                .get("slate-id")
+                .map(String::as_str)
+                .or_else(|| remote.name.as_deref()?.strip_suffix(".vobj"))
+                .filter(|id| valid_object_id(id))
+            else {
+                continue;
+            };
+            inventory
+                .entry(id.to_owned())
+                .and_modify(|status| *status = BackupStatus::Unverified)
+                .or_insert_with(|| backup_status(root, id, remote.md5_checksum.as_deref()));
+        }
+        let Some(next) = page.next_page_token else {
+            return Ok(Some(inventory));
+        };
+        if page_token.as_deref() == Some(&next) {
+            return Err(REQUEST_FAILED);
+        }
+        page_token = Some(next);
+    }
+    Err(REQUEST_FAILED)
+}
+
+fn valid_object_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn backup_status(root: &Path, id: &str, checksum: Option<&str>) -> BackupStatus {
+    let Some(checksum) = checksum else {
+        return BackupStatus::Unverified;
+    };
+    let filename = format!("{id}.vobj");
+    let local = read_bounded(&root.join(&filename), MAX_ENVELOPE)
+        .or_else(|_| read_bounded(&root.join("recently-deleted").join(filename), MAX_ENVELOPE));
+    match local {
+        Ok(blob) if format!("{:x}", md5::compute(blob.as_slice())) == checksum => {
+            BackupStatus::BackedUp
+        }
+        _ => BackupStatus::Unverified,
+    }
 }
 
 #[cfg(test)]
@@ -704,14 +917,42 @@ mod tests {
         );
         assert_eq!(
             saved_destination(&root).unwrap(),
-            Some(destination.summary())
+            Some("fixture@example.test\r\nMy Drive / Slate Vault".into())
         );
         destination.folder.name = "Different folder".into();
         destination.save(&root).unwrap();
         assert_eq!(
             saved_destination(&root).unwrap(),
-            Some(destination.summary())
+            Some("fixture@example.test\r\nMy Drive / Different folder".into())
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_requires_matching_ciphertext_and_a_complete_inventory() {
+        let root = std::env::temp_dir().join(format!(
+            "slate-backup-test-{}",
+            hex(&random_secret().unwrap()[..16])
+        ));
+        let trash = root.join("recently-deleted");
+        fs::create_dir_all(&trash).unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let blob = b"synthetic encrypted photo";
+        fs::write(trash.join(format!("{id}.vobj")), blob).unwrap();
+        let checksum = format!("{:x}", md5::compute(blob));
+        assert_eq!(
+            backup_status(&root, id, Some(&checksum)),
+            BackupStatus::BackedUp
+        );
+        assert_eq!(
+            backup_status(&root, id, Some("different")),
+            BackupStatus::Unverified
+        );
+        assert_eq!(backup_status(&root, id, None), BackupStatus::Unverified);
+        let mut check = BackupCheck::default();
+        assert_eq!(check.status(id), BackupStatus::Unverified);
+        check.inventory = Some(HashMap::new());
+        assert_eq!(check.status(id), BackupStatus::Missing);
         fs::remove_dir_all(root).unwrap();
     }
 }

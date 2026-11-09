@@ -14,7 +14,11 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::{LibraryLoader::GetModuleHandleW, RemoteDesktop::*, SystemServices::SS_NOPREFIX},
-    UI::{Controls::Dialogs::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::Dialogs::*,
+        Shell::{DragFinish, DragQueryFileW, HDROP},
+        WindowsAndMessaging::*,
+    },
 };
 use zeroize::Zeroizing;
 
@@ -37,6 +41,7 @@ struct App {
     window: HWND,
     flow: Flow,
     gallery: gallery::Gallery,
+    backup: drive::BackupCheck,
     was_unlocked: bool,
     security: security::Preferences,
     last_activity: Instant,
@@ -117,14 +122,16 @@ impl App {
     fn command(&mut self, id: usize, window: HWND) -> Result<()> {
         self.activity();
         match id {
-            39 if self.flow.screen.is_library() => self.page(Screen::Settings, "Security preferences"),
+            39 if self.flow.screen.is_library() => self.page(Screen::Settings, ""),
             40 if self.flow.screen == Screen::Settings => { self.open_library("Choose an album to see its photos.")?; },
             41 if self.flow.screen == Screen::Settings => { self.security.cycle_timeout(); self.save_security(); },
             42 if self.flow.screen == Screen::Settings => { self.security.lock_on_minimize = !self.security.lock_on_minimize; self.save_security(); },
             1..=3 => self.authenticate(id)?,
             28..=38 => self.keypad(id)?,
-            4 if self.flow.screen.is_library() || self.flow.screen == Screen::Settings => self.lock(),
-            8..=14 | 43 => self.onboarding_command(id, window),
+            4 if self.flow.screen.is_library() || self.flow.screen == Screen::Settings => {
+                self.lock()
+            }
+            8..=14 | 43 | 49 => self.onboarding_command(id, window),
             _ => self.gallery_command(id)?,
         }
         Ok(())
@@ -145,9 +152,7 @@ impl App {
         self.end_drag();
         self.gallery.leave_fullscreen(self.window);
         self.gallery = gallery::Gallery::default();
-        unsafe {
-            SendMessageW(self.flow.album_list, LB_RESETCONTENT, 0, 0);
-        }
+        self.backup = drive::BackupCheck::default();
         self.was_unlocked = false;
     }
 
@@ -213,7 +218,43 @@ fn dpapi_unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     super::dpapi::unprotect(blob)
 }
 
+struct DroppedFiles(HDROP);
+
+impl Drop for DroppedFiles {
+    fn drop(&mut self) {
+        unsafe {
+            DragFinish(self.0);
+        }
+    }
+}
+
+impl DroppedFiles {
+    fn paths(&self) -> Option<Vec<PathBuf>> {
+        let count = unsafe { DragQueryFileW(self.0, u32::MAX, std::ptr::null_mut(), 0) };
+        if count as usize > gallery::MAX_BATCH {
+            return None;
+        }
+        Some(
+            (0..count)
+                .filter_map(|index| {
+                    let length = unsafe { DragQueryFileW(self.0, index, std::ptr::null_mut(), 0) };
+                    if !(1..32768).contains(&length) {
+                        return None;
+                    }
+                    let mut buffer = Zeroizing::new(vec![0u16; length as usize + 1]);
+                    let copied =
+                        unsafe { DragQueryFileW(self.0, index, buffer.as_mut_ptr(), length + 1) };
+                    (copied == length).then(|| {
+                        PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]))
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
 unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let dropped = (message == WM_DROPFILES).then(|| DroppedFiles(w as HDROP));
     if let Some(result) = theme::window_message(message, w, l) {
         return result;
     }
@@ -260,18 +301,28 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     // EDIT notifications carry the field ID, not a button click.
                     let id = w & 0xffff;
                     let notification = w >> 16;
-                    let result = match (id, notification) {
-                        (onboarding::ALBUM_LIST_ID, code) if code == LBN_SELCHANGE as usize => {
-                            app.open_sidebar_album()
-                        }
-                        (_, 0) if !app.gallery.actions_open() => app.command(id, window),
-                        _ => Ok(()),
+                    let result = if notification == 0 && !app.gallery.actions_open() {
+                        app.command(id, window)
+                    } else {
+                        Ok(())
                     };
                     if let Err(error) = result {
                         app.report_error(error, matches!(id, 1..=3));
                     }
                     unsafe {
                         InvalidateRect(window, std::ptr::null(), 1);
+                    }
+                    return 0;
+                }
+                WM_DROPFILES => {
+                    if app.accepts_import() {
+                        if let Some(paths) = dropped.as_ref().and_then(DroppedFiles::paths) {
+                            if let Err(error) = app.import_paths(paths) {
+                                app.report_error(error, false);
+                            }
+                        } else {
+                            text(app.status, "Drop up to 128 photos per import.");
+                        }
                     }
                     return 0;
                 }
@@ -283,6 +334,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         }
                     }
                     app.poll_drive();
+                    let automatic = app.flow.screen.is_library() && app.was_unlocked;
+                    let App { backup, root, .. } = &mut *app;
+                    if backup.poll(root, automatic) {
+                        unsafe {
+                            InvalidateRect(window, std::ptr::null(), 0);
+                        }
+                    }
                     match app.tick_import() {
                         Ok(true) => unsafe {
                             InvalidateRect(window, std::ptr::null(), 1);
@@ -515,6 +573,7 @@ pub fn run() {
             window,
             flow,
             gallery: gallery::Gallery::default(),
+            backup: drive::BackupCheck::default(),
             was_unlocked: false,
             security,
             last_activity: Instant::now(),
@@ -533,18 +592,14 @@ pub fn run() {
             {
                 continue;
             }
-            let (actions_open, sidebar_click) = {
+            let actions_open = {
                 let app = (*pointer).borrow();
                 app.flow.normalize_keypad_click(&mut message);
-                (
-                    app.gallery.actions_open(),
-                    message.message == WM_RBUTTONUP && message.hwnd == app.flow.album_list,
-                )
+                app.gallery.actions_open()
             };
             // Painted menus and confirmations own clicks even over child controls.
-            if sidebar_click
-                || actions_open
-                    && matches!(
+            if actions_open
+                && matches!(
                         message.message,
                         WM_MOUSEMOVE
                             | WM_LBUTTONDOWN
@@ -583,6 +638,41 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_drop_preserves_multiple_unicode_paths() {
+        use windows_sys::Win32::{
+            System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            UI::Shell::DROPFILES,
+        };
+        let paths = [r"C:\Photos\one image.png", r"C:\Photos\雨.jpg"];
+        let names: Vec<u16> = paths
+            .iter()
+            .flat_map(|name| name.encode_utf16().chain(Some(0)))
+            .chain(Some(0))
+            .collect();
+        let header_size = size_of::<DROPFILES>();
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, header_size + size_of_val(names.as_slice()));
+            assert!(!handle.is_null());
+            let base = GlobalLock(handle).cast::<u8>();
+            assert!(!base.is_null());
+            base.cast::<DROPFILES>().write(DROPFILES {
+                pFiles: header_size as u32,
+                pt: POINT::default(),
+                fNC: 0,
+                fWide: 1,
+            });
+            std::ptr::copy_nonoverlapping(
+                names.as_ptr(),
+                base.add(header_size).cast(),
+                names.len(),
+            );
+            GlobalUnlock(handle);
+            let drop = DroppedFiles(handle);
+            assert_eq!(drop.paths().unwrap(), paths.map(PathBuf::from));
+        }
+    }
 
     #[test]
     fn file_picker_keeps_single_and_multiple_paths() {
