@@ -128,6 +128,32 @@ impl LocalVault {
     /// Authenticate before writing. Existing objects are never overwritten,
     /// and no plaintext is persisted. This does not restore vault keys or headers.
     pub fn restore_encrypted_object(&mut self, id: &str, blob: &[u8]) -> Result<bool> {
+        let _verified = self.inspect_encrypted_object(id, blob)?;
+        let _album_lock = self.lock_albums()?;
+        let filename = format!("{id}.vobj");
+        let path = self.root.join(&filename);
+        if path.try_exists()? {
+            let existing = read_bounded(&path, MAX_ENVELOPE)?;
+            return if existing == blob {
+                Ok(false)
+            } else {
+                Err(VaultError::Authentication)
+            };
+        }
+        if self
+            .root
+            .join("recently-deleted")
+            .join(filename)
+            .try_exists()?
+        {
+            return Ok(false);
+        }
+        write_new(&path, blob)?;
+        Ok(true)
+    }
+
+    /// Read the original filename from an authenticated backup without restoring it.
+    pub fn inspect_encrypted_object(&mut self, id: &str, blob: &[u8]) -> Result<Zeroizing<String>> {
         if !self.vault.is_unlocked() {
             return Err(VaultError::Locked);
         }
@@ -136,26 +162,19 @@ impl LocalVault {
         {
             return Err(VaultError::InvalidFormat);
         }
-        let path = self.root.join(format!("{id}.vobj"));
-        if path.try_exists()? {
-            let existing = read_bounded(&path, MAX_ENVELOPE)?;
-            if existing == blob {
-                let _verified = self.vault.decrypt(blob)?;
-                return Ok(false);
-            }
-            return Err(VaultError::Authentication);
-        }
-        // The authenticated envelope must belong to the currently unlocked vault.
-        let _verified = self.vault.decrypt(blob)?;
-        write_new(&path, blob)?;
-        Ok(true)
+        Ok(self.vault.decrypt(blob)?.name)
     }
 
     /// Move a photo to the encrypted Recently Deleted area without changing its
     /// encrypted bytes or its album membership. Does not delete cloud backups.
     pub fn trash_photo(&mut self, id: &str) -> Result<()> {
-        if !self.vault.is_unlocked() { return Err(VaultError::Locked); }
-        if !valid_id(id) { return Err(VaultError::InvalidFormat); }
+        if !self.vault.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        if !valid_id(id) {
+            return Err(VaultError::InvalidFormat);
+        }
+        let _album_lock = self.lock_albums()?;
         // Authenticate before moving, so corrupted objects are not silently archived.
         let _ = self.encrypted_object(id)?;
         let trash = self.root.join("recently-deleted");
@@ -360,8 +379,22 @@ mod cloud_export_tests {
         let blob = store.encrypted_object(&id).unwrap();
         assert!(!store.restore_encrypted_object(&id, &blob).unwrap());
         let original = root.join(format!("{id}.vobj"));
-        fs::remove_file(&original).unwrap();
+        store.add_album("Vacation").unwrap();
+        store
+            .move_to_album(std::slice::from_ref(&id), Some(0))
+            .unwrap();
+        store.trash_photo(&id).unwrap();
+        assert!(!store.restore_encrypted_object(&id, &blob).unwrap());
+        assert!(!original.exists());
+        assert_eq!(store.recently_deleted().unwrap(), vec![id.clone()]);
+        store.permanently_delete_trashed(&id).unwrap();
+        assert_eq!(
+            store.inspect_encrypted_object(&id, &blob).unwrap().as_str(),
+            "photo.png"
+        );
+        assert!(!original.exists());
         assert!(store.restore_encrypted_object(&id, &blob).unwrap());
+        assert_eq!(store.albums().unwrap().album_for(&id), Some(0));
         assert_eq!(fs::read(&original).unwrap(), blob);
         let mut damaged = blob.clone();
         *damaged.last_mut().unwrap() ^= 1;
@@ -423,6 +456,7 @@ mod cloud_export_tests {
         target.create(b"synthetic test passphrase", &[9u8; 32]).unwrap();
         let id = source.import("photo.png", b"synthetic photo").unwrap();
         let blob = source.encrypted_object(&id).unwrap();
+        assert!(target.inspect_encrypted_object(&id, &blob).is_err());
         assert!(target.restore_encrypted_object(&id, &blob).is_err());
         assert!(!root2.join(format!("{id}.vobj")).exists());
         fs::remove_dir_all(root1).unwrap();

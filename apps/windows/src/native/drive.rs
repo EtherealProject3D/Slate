@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -524,6 +524,25 @@ struct RemoteObject {
     md5_checksum: Option<String>,
     #[serde(default)]
     app_properties: HashMap<String, String>,
+    #[serde(default)]
+    capabilities: FileCapabilities,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileCapabilities {
+    #[serde(default)]
+    can_download: bool,
+}
+
+impl RemoteObject {
+    fn object_id(&self) -> Option<&str> {
+        self.app_properties
+            .get("slate-id")
+            .map(String::as_str)
+            .or_else(|| self.name.as_deref()?.strip_suffix(".vobj"))
+            .filter(|id| valid_object_id(id))
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -622,7 +641,7 @@ impl Destination {
     }
 }
 
-fn display_name(name: &str) -> String {
+pub(super) fn display_name(name: &str) -> String {
     name.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect()
@@ -743,78 +762,183 @@ impl BackupCheck {
 }
 
 fn check_backups(root: &Path, canceled: &AtomicBool) -> DriveResult<Option<BackupInventory>> {
-    let Some(destination) = saved_destination_record(root)? else {
+    let Some(drive) = SavedDrive::connect(root)? else {
         return Ok(None);
     };
-    let client = Client::load_saved(root)?.ok_or(REQUEST_FAILED)?;
-    let pending = refresh(root, client)?;
-    let folder = pending.folder.as_ref().ok_or(REQUEST_FAILED)?;
-    if pending.user.permission_id != destination.account.permission_id
-        || folder.id != destination.folder.id
-        || !folder
-            .id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        || folder.id.is_empty()
-    {
-        return Err(REQUEST_FAILED);
-    }
-    let query = format!("trashed = false and '{}' in parents", folder.id);
-    let started = Instant::now();
     let mut inventory = HashMap::new();
-    let mut page_token = None::<String>;
-    for _ in 0..120 {
-        if canceled.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(120) {
+    for remote in drive.list(canceled)? {
+        if canceled.load(Ordering::Relaxed) {
             return Err(REQUEST_FAILED);
         }
-        let mut request = pending
-            .agent
-            .get(format!("{DRIVE}/files"))
-            .header(
-                "Authorization",
-                format!("Bearer {}", pending.token.access_token),
-            )
-            .query("q", &query)
-            .query("spaces", "drive")
-            .query("pageSize", "100")
-            .query(
-                "fields",
-                "nextPageToken,incompleteSearch,files(id,name,md5Checksum,appProperties)",
-            );
-        if let Some(token) = &page_token {
-            request = request.query("pageToken", token);
-        }
-        let page: RemoteObjects = decode(request.call())?;
-        if page.incomplete_search {
-            return Err(REQUEST_FAILED);
-        }
-        for remote in page.files {
-            if canceled.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(120) {
-                return Err(REQUEST_FAILED);
-            }
-            let Some(id) = remote
-                .app_properties
-                .get("slate-id")
-                .map(String::as_str)
-                .or_else(|| remote.name.as_deref()?.strip_suffix(".vobj"))
-                .filter(|id| valid_object_id(id))
-            else {
-                continue;
-            };
+        if let Some(id) = remote.object_id() {
             inventory
                 .entry(id.to_owned())
                 .and_modify(|status| *status = BackupStatus::Unverified)
                 .or_insert_with(|| backup_status(root, id, remote.md5_checksum.as_deref()));
         }
-        let Some(next) = page.next_page_token else {
-            return Ok(Some(inventory));
-        };
-        if page_token.as_deref() == Some(&next) {
-            return Err(REQUEST_FAILED);
-        }
-        page_token = Some(next);
     }
-    Err(REQUEST_FAILED)
+    Ok(Some(inventory))
+}
+
+pub(super) struct SavedDrive {
+    session: Pending,
+    folder_id: String,
+}
+
+impl SavedDrive {
+    pub(super) fn connect(root: &Path) -> DriveResult<Option<Self>> {
+        let Some(destination) = saved_destination_record(root)? else {
+            return Ok(None);
+        };
+        let client =
+            Client::load_saved(root)?.ok_or("Reconnect Google Drive to access your backups.")?;
+        let session = refresh(root, client)?;
+        if session.user.permission_id != destination.account.permission_id
+            || session
+                .folder
+                .as_ref()
+                .is_none_or(|folder| folder.id != destination.folder.id)
+            || !valid_drive_id(&destination.folder.id)
+        {
+            return Err(
+                "The saved Drive destination changed. Review the connection and try again.",
+            );
+        }
+        Ok(Some(Self {
+            session,
+            folder_id: destination.folder.id,
+        }))
+    }
+
+    fn list(&self, canceled: &AtomicBool) -> DriveResult<Vec<RemoteObject>> {
+        let query = format!("trashed = false and '{}' in parents", self.folder_id);
+        let started = Instant::now();
+        let mut files = Vec::new();
+        let mut page_token = None::<String>;
+        for _ in 0..120 {
+            if canceled.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(120) {
+                return Err(REQUEST_FAILED);
+            }
+            let mut request = self.session.agent.get(format!("{DRIVE}/files"))
+                .header("Authorization", format!("Bearer {}", self.session.token.access_token))
+                .query("q", &query)
+                .query("spaces", "drive")
+                .query("pageSize", "100")
+                .query("fields", "nextPageToken,incompleteSearch,files(id,name,md5Checksum,appProperties,capabilities(canDownload))");
+            if let Some(token) = &page_token {
+                request = request.query("pageToken", token);
+            }
+            let page: RemoteObjects = decode(request.call())?;
+            if page.incomplete_search {
+                return Err("Google Drive returned an incomplete backup list. Try again.");
+            }
+            files.extend(page.files);
+            let Some(next) = page.next_page_token else {
+                return Ok(files);
+            };
+            if page_token.as_deref() == Some(&next) {
+                return Err(REQUEST_FAILED);
+            }
+            page_token = Some(next);
+        }
+        Err("The Drive backup list exceeded Slate's scan limit.")
+    }
+
+    pub(super) fn backups(
+        &self,
+        excluded: &HashSet<String>,
+        canceled: &AtomicBool,
+    ) -> DriveResult<BTreeMap<String, RemoteBackup>> {
+        Ok(restore_candidates(
+            self.list(canceled)?,
+            excluded,
+            &self.folder_id,
+        ))
+    }
+
+    pub(super) fn download(&self, backup: &RemoteBackup) -> DriveResult<Vec<u8>> {
+        let response = self
+            .session
+            .agent
+            .get(format!("{DRIVE}/files/{}", backup.file_id))
+            .query("alt", "media")
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.session.token.access_token),
+            )
+            .call();
+        read_backup(response, &backup.checksum)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct RemoteBackup {
+    file_id: String,
+    checksum: String,
+    folder_id: String,
+}
+
+fn restore_candidates(
+    files: Vec<RemoteObject>,
+    excluded: &HashSet<String>,
+    folder_id: &str,
+) -> BTreeMap<String, RemoteBackup> {
+    let mut candidates = BTreeMap::new();
+    for remote in files {
+        let Some(id) = remote
+            .object_id()
+            .filter(|&id| !excluded.contains(id))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let backup = remote
+            .md5_checksum
+            .filter(|hash| valid_object_id(hash))
+            .filter(|_| remote.capabilities.can_download && valid_drive_id(&remote.id))
+            .map(|checksum| RemoteBackup {
+                file_id: remote.id,
+                checksum,
+                folder_id: folder_id.into(),
+            });
+        // Treat duplicates as ambiguous, even if one is unavailable to download.
+        candidates
+            .entry(id)
+            .and_modify(|existing| *existing = None)
+            .or_insert(backup);
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(id, backup)| Some((id, backup?)))
+        .collect()
+}
+
+fn read_backup(
+    response: Result<Response<Body>, ureq::Error>,
+    checksum: &str,
+) -> DriveResult<Vec<u8>> {
+    let mut response = response.map_err(|_| "Could not download the encrypted backup.")?;
+    if !response.status().is_success() {
+        return Err("Could not download the encrypted backup.");
+    }
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_ENVELOPE as u64)
+        .read_to_vec()
+        .map_err(|_| "The encrypted download is incomplete or too large.")?;
+    if format!("{:x}", md5::compute(&bytes)) != checksum {
+        return Err("The downloaded backup failed its checksum.");
+    }
+    Ok(bytes)
+}
+
+fn valid_drive_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn valid_object_id(id: &str) -> bool {
@@ -875,8 +999,7 @@ mod tests {
         .unwrap();
         let (endpoint, query) = url.split_once('?').unwrap();
         assert_eq!(endpoint, AUTH);
-        let params: std::collections::HashMap<_, _> =
-            form_urlencoded::parse(query.as_bytes()).collect();
+        let params: HashMap<_, _> = form_urlencoded::parse(query.as_bytes()).collect();
         assert_eq!(params["scope"], SCOPE);
         assert_eq!(params["prompt"], "consent");
         assert_eq!(params["access_type"], "offline");
@@ -954,5 +1077,56 @@ mod tests {
         check.inventory = Some(HashMap::new());
         assert_eq!(check.status(id), BackupStatus::Missing);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_lists_only_unique_downloadable_backups_missing_locally() {
+        let missing = "00000000000000000000000000000001";
+        let local = "00000000000000000000000000000002";
+        let duplicate = "00000000000000000000000000000003";
+        let restricted = "00000000000000000000000000000004";
+        let make_file = |id: &str, file_id: &str, allowed| {
+            serde_json::from_value(serde_json::json!({
+                "id": file_id,
+                "name": format!("{id}.vobj"),
+                "md5Checksum": "0123456789abcdef0123456789abcdef",
+                "capabilities": { "canDownload": allowed }
+            }))
+            .unwrap()
+        };
+        let files = vec![
+            make_file(missing, "drive-file-1", true),
+            make_file(local, "drive-file-2", true),
+            make_file(duplicate, "drive-file-3", true),
+            make_file(duplicate, "drive-file-4", false),
+            make_file(restricted, "drive-file-5", false),
+        ];
+        let candidates = restore_candidates(files, &HashSet::from([local.into()]), "folder");
+        assert_eq!(
+            candidates.keys().map(String::as_str).collect::<Vec<_>>(),
+            [missing]
+        );
+        assert_eq!(candidates[missing].file_id, "drive-file-1");
+    }
+
+    #[test]
+    fn restore_download_rejects_bad_checksums_and_oversized_bodies() {
+        let response = |body: Body| Ok(Response::builder().status(200).body(body).unwrap());
+        let data = b"synthetic encrypted content";
+        let checksum = format!("{:x}", md5::compute(data));
+        let result = read_backup(response(Body::builder().data(data.to_vec())), &checksum);
+        assert_eq!(result.unwrap(), data);
+        assert!(
+            read_backup(
+                response(Body::builder().data(data[..8].to_vec())),
+                &checksum
+            )
+            .is_err()
+        );
+        let oversized = Body::builder().reader(std::io::repeat(0).take(MAX_ENVELOPE as u64 + 1));
+        assert_eq!(
+            read_backup(response(oversized), &checksum),
+            Err("The encrypted download is incomplete or too large.")
+        );
     }
 }

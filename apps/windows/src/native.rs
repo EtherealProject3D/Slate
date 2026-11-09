@@ -26,6 +26,7 @@ mod drive;
 mod gallery;
 mod layout;
 mod onboarding;
+mod restore;
 mod theme;
 mod security;
 
@@ -43,6 +44,7 @@ struct App {
     flow: Flow,
     gallery: gallery::Gallery,
     backup: drive::BackupCheck,
+    drive_restore: restore::Restore,
     was_unlocked: bool,
     security: security::Preferences,
     last_activity: Instant,
@@ -109,10 +111,15 @@ impl App {
         self.lock_pixels();
         self.clear_fields();
         match self.flow.screen {
-            screen if screen.is_library() || screen == Screen::Settings => self.page(
-                Screen::Unlock,
-                interrupted.as_deref().unwrap_or("Vault locked."),
-            ),
+            screen
+                if screen.is_library()
+                    || matches!(screen, Screen::Settings | Screen::DriveRestore) =>
+            {
+                self.page(
+                    Screen::Unlock,
+                    interrupted.as_deref().unwrap_or("Vault locked."),
+                )
+            }
             Screen::SaveRecovery => self.page(
                 Screen::Unlock,
                 "Slate locked and cleared the displayed recovery key.",
@@ -129,9 +136,16 @@ impl App {
             42 if self.flow.screen == Screen::Settings => { self.security.lock_on_minimize = !self.security.lock_on_minimize; self.save_security(); },
             1..=3 => self.authenticate(id)?,
             28..=38 => self.keypad(id)?,
-            4 if self.flow.screen.is_library() || self.flow.screen == Screen::Settings => {
+            4 if self.flow.screen.is_library()
+                || matches!(self.flow.screen, Screen::Settings | Screen::DriveRestore) =>
+            {
                 self.lock()
             }
+            50 if self.flow.screen == Screen::Drive && self.flow.drive_restore_available() => {
+                self.open_drive_restore()?
+            }
+            51 if self.flow.screen == Screen::DriveRestore => self.start_drive_restore()?,
+            52 if self.flow.screen == Screen::DriveRestore => self.leave_drive_restore(),
             8..=14 | 43 | 49 => self.onboarding_command(id, window),
             _ => self.gallery_command(id)?,
         }
@@ -154,6 +168,7 @@ impl App {
         self.gallery.leave_fullscreen(self.window);
         self.gallery = gallery::Gallery::default();
         self.backup = drive::BackupCheck::default();
+        self.clear_drive_restore();
         self.was_unlocked = false;
     }
 
@@ -302,7 +317,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     // EDIT notifications carry the field ID, not a button click.
                     let id = w & 0xffff;
                     let notification = w >> 16;
-                    let result = if notification == 0 && !app.gallery.actions_open() {
+                    let result = if id == restore::LIST_ID && notification == LBN_SELCHANGE as usize
+                    {
+                        app.drive_restore_selection_changed();
+                        Ok(())
+                    } else if notification == 0 && !app.gallery.actions_open() {
                         app.command(id, window)
                     } else {
                         Ok(())
@@ -328,13 +347,18 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     return 0;
                 }
                 WM_TIMER => {
-                    if app.was_unlocked && !app.store.vault.is_unlocked() {
+                    let restore_timed_out = app.flow.screen == Screen::DriveRestore
+                        && app.security.minutes != 0
+                        && app.last_activity.elapsed()
+                            >= std::time::Duration::from_secs(u64::from(app.security.minutes) * 60);
+                    if app.was_unlocked && (!app.store.vault.is_unlocked() || restore_timed_out) {
                         app.lock();
                         unsafe {
                             InvalidateRect(window, std::ptr::null(), 1);
                         }
                     }
                     app.poll_drive();
+                    app.poll_drive_restore();
                     let automatic = app.flow.screen.is_library() && app.was_unlocked;
                     let App { backup, root, .. } = &mut *app;
                     if backup.poll(root, automatic) {
@@ -603,6 +627,7 @@ pub fn run() {
             flow,
             gallery: gallery::Gallery::default(),
             backup: drive::BackupCheck::default(),
+            drive_restore: restore::Restore::default(),
             was_unlocked: false,
             security,
             last_activity: Instant::now(),

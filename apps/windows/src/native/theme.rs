@@ -299,9 +299,9 @@ pub(super) fn style_caption(window: HWND) {
 
 pub(super) fn window_message(message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     match message {
-        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
             let dc = w as HDC;
-            let background = if message == WM_CTLCOLOREDIT {
+            let background = if matches!(message, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
                 INPUT
             } else if unsafe { GetWindowLongPtrW(l as HWND, GWLP_USERDATA) } == 1 {
                 CANVAS
@@ -410,7 +410,7 @@ fn draw_button(item: &DRAWITEMSTRUCT) {
     let style = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) };
     let nav = matches!(item.CtlID, 4 | 14 | 17 | 27 | 39 | 46);
     let link = item.CtlID == 8 && style == 2;
-    let primary = matches!(item.CtlID, 1 | 2 | 3 | 5 | 10 | 11 | 13 | 16 | 19);
+    let primary = matches!(item.CtlID, 1 | 2 | 3 | 5 | 10 | 11 | 13 | 16 | 19 | 51);
     let disabled = item.itemState & ODS_DISABLED != 0;
     let (mut fill, mut border, text) = if nav {
         let color = if style == 1 { NAV_ACTIVE } else { RAIL };

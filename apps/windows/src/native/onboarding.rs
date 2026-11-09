@@ -21,6 +21,7 @@ pub(super) enum Screen {
     Recover,
     SaveRecovery,
     Drive,
+    DriveRestore,
     Albums,
     Photos,
     Trash,
@@ -65,7 +66,8 @@ pub(super) struct Flow {
     recovery: HWND,
     album_label: HWND,
     pub(super) album_name: HWND,
-    buttons: [HWND; 49],
+    pub(super) restore_list: HWND,
+    buttons: [HWND; 52],
     attempts: u8,
     retry_after: Option<Instant>,
     connection: Connection,
@@ -74,6 +76,10 @@ pub(super) struct Flow {
 }
 
 impl Flow {
+    pub(super) fn drive_restore_available(&self) -> bool {
+        self.drive_saved && matches!(self.connection, Connection::Idle)
+    }
+
     pub(super) fn set_text_fonts(&self, body: HFONT, buttons: HFONT) {
         unsafe {
             for control in [
@@ -85,6 +91,7 @@ impl Flow {
                 self.recovery,
                 self.album_label,
                 self.album_name,
+                self.restore_list,
             ] {
                 SendMessageW(control, WM_SETFONT, body as usize, 0);
             }
@@ -220,6 +227,9 @@ impl Flow {
             "Restore",
             "Delete Forever",
             "Check backup status",
+            "Restore from Drive",
+            "Restore selected",
+            "Back to Google Drive",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -233,6 +243,16 @@ impl Flow {
                 i + 1,
             )
         });
+        let restore_list = control(
+            "LISTBOX",
+            "",
+            WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_MULTIPLESEL | LBS_NOINTEGRALHEIGHT) as u32,
+            32,
+            142,
+            500,
+            250,
+            restore::LIST_ID,
+        );
         Self {
             screen: if kind.is_some() {
                 Screen::Unlock
@@ -248,6 +268,7 @@ impl Flow {
             recovery,
             album_label,
             album_name,
+            restore_list,
             buttons,
             attempts: 0,
             retry_after: None,
@@ -297,6 +318,7 @@ impl App {
             (Screen::NewAlbum, VK_RETURN) if focus == self.flow.album_name => Some(16),
             (Screen::Recover, VK_ESCAPE) => Some(9),
             (Screen::NewAlbum, VK_ESCAPE) => Some(17),
+            (Screen::DriveRestore, VK_ESCAPE) => Some(52),
             _ => None,
         }
     }
@@ -343,12 +365,14 @@ impl App {
                 Recover => &[3, 9],
                 SaveRecovery => &[10],
                 Drive => match self.flow.connection {
-                    Connection::Idle if self.flow.drive_saved => &[11, 43, 49, 12],
+                    Connection::Idle if self.flow.drive_saved => &[11, 43, 49, 50, 12],
                     Connection::Idle => &[11, 12],
                     Connection::SigningIn(..) => &[12],
                     Connection::Review(_) => &[13, 12],
                     Connection::Saving(_) => &[],
                 },
+                DriveRestore if self.drive_restore.busy() => &[52, 4],
+                DriveRestore => &[52, 51, 4],
                 Albums => &[15, 5, 20, 21],
                 NewAlbum => &[16],
                 Photos if self.gallery.has_selection() => &[18, 19, 44, 45, 20, 21],
@@ -381,6 +405,7 @@ impl App {
             Recover => "Recover your vault",
             SaveRecovery => "Save your recovery key",
             Drive => "Google Drive",
+            DriveRestore => "Restore from Google Drive",
             Albums => "Albums",
             Photos => self.gallery.album_name(),
             Trash => "Trash",
@@ -405,7 +430,7 @@ impl App {
             text(
                 self.flow.buttons[10],
                 if self.flow.drive_saved {
-                    "Review connection"
+                    "Reconnect Drive"
                 } else {
                     "Connect Google Drive"
                 },
@@ -425,6 +450,16 @@ impl App {
         }
         if screen == Viewer {
             text(self.flow.buttons[23], &self.gallery.zoom_label());
+        }
+        if screen == DriveRestore {
+            text(
+                self.flow.buttons[51],
+                if self.drive_restore.busy() {
+                    "Cancel"
+                } else {
+                    "Back to Google Drive"
+                },
+            );
         }
         text(
             self.flow.buttons[25],
@@ -507,6 +542,11 @@ impl App {
                         54,
                     ),
                 )
+            } else if screen == DriveRestore {
+                (
+                    layout::rect(32, 24, area.right - 284, 36),
+                    layout::rect(32, 81, area.right - 64, 54),
+                )
             } else if screen == Settings {
                 let panel = preferences_panel(area, screen);
                 (
@@ -537,7 +577,7 @@ impl App {
             theme::center_static(self.status, keypad || screen == Viewer);
             for label in [self.title, self.status, self.flow.album_label] {
                 let canvas = screen.sidebar()
-                    || screen == Settings
+                    || matches!(screen, Settings | DriveRestore)
                     || screen == Drive && label == self.title;
                 SetWindowLongPtrW(label, GWLP_USERDATA, isize::from(canvas));
             }
@@ -585,6 +625,7 @@ impl App {
                 (self.flow.recovery, recovery),
                 (self.flow.album_label, screen == NewAlbum),
                 (self.flow.album_name, screen == NewAlbum),
+                (self.flow.restore_list, screen == DriveRestore),
             ] {
                 ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
             }
@@ -593,14 +634,34 @@ impl App {
                     ShowWindow(*button, SW_HIDE);
                 }
             }
-            let mut previous = self.flow.album_name;
+            if screen == DriveRestore {
+                layout::position(
+                    self.flow.restore_list,
+                    restore_list_rect(area),
+                    self.flow.album_name,
+                    0,
+                );
+                EnableWindow(
+                    self.flow.restore_list,
+                    i32::from(!self.drive_restore.busy()),
+                );
+            }
+            let mut previous = if screen == DriveRestore {
+                self.flow.restore_list
+            } else {
+                self.flow.album_name
+            };
             let mut first_enabled = None;
-            let mut keep_focus = focus == self.window && self.gallery.tile_has_focus();
+            let mut keep_focus = focus == self.window && self.gallery.tile_has_focus()
+                || screen == DriveRestore
+                    && !self.drive_restore.busy()
+                    && focus == self.flow.restore_list;
             for (position, id) in controls().filter(|id| visible(*id)).enumerate() {
                 let button = self.flow.buttons[id - 1];
                 let enabled = match id {
                     20 => current_page > 0,
                     21 => current_page + 1 < page_count,
+                    51 => SendMessageW(self.flow.restore_list, LB_GETSELCOUNT, 0, 0) > 0,
                     _ => self.gallery.viewer_action_enabled(id, self.window),
                 };
                 let appearance = match id {
@@ -611,6 +672,7 @@ impl App {
                     4 | 14 | 17 | 27 | 39 | 46 => 0,
                     12 if screen == Drive => 3,
                     40 if screen == Settings => 3,
+                    51 | 52 if screen == DriveRestore => 3,
                     _ if screen.sidebar() => 3,
                     _ => 0,
                 };
@@ -654,6 +716,14 @@ impl App {
             theme::card(dc, &card, false, false);
             let digits = unsafe { GetWindowTextLengthW(self.flow.pass) };
             theme::pin_dots(dc, card, digits);
+        } else if screen == Screen::DriveRestore {
+            theme::paint_background(dc, dirty, None);
+            theme::preference_text(
+                dc,
+                layout::rect(32, 61, area.right - 64, 22),
+                "Select backups to recover into this vault.",
+                true,
+            );
         } else if matches!(screen, Screen::Drive | Screen::Settings) {
             theme::paint_background(dc, dirty, None);
             self.paint_preferences(dc, area);
@@ -849,7 +919,7 @@ impl App {
         }
     }
 
-    fn drive_page(&mut self) {
+    pub(super) fn drive_page(&mut self) {
         let saved = drive::saved_destination(&self.root);
         self.flow.drive_saved = matches!(saved, Ok(Some(_)));
         let message = match saved {
@@ -890,7 +960,7 @@ impl App {
                 client
             }
         };
-        if drive::has_saved_authorization(&self.root)? {
+        if self.flow.upload_requested && drive::has_saved_authorization(&self.root)? {
             let root = self.root.clone();
             let cancel = Arc::new(AtomicBool::new(false));
             let (send, receive) = mpsc::channel();
@@ -1006,8 +1076,12 @@ fn preferences_panel(area: RECT, screen: Screen) -> RECT {
         32,
         104,
         (area.right - 64).min(824),
-        if screen == Screen::Drive { 230 } else { 204 },
+        if screen == Screen::Drive { 280 } else { 204 },
     )
+}
+
+fn restore_list_rect(area: RECT) -> RECT {
+    layout::rect(32, 142, area.right - 64, area.bottom - 218)
 }
 
 fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: usize) -> RECT {
@@ -1037,7 +1111,16 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             11 | 13 => rect(x, y, 170, 38),
             43 => rect(x + 182, y, 156, 38),
             49 => rect(x + 350, y, 160, 38),
+            50 => rect(x, y + 50, 200, 38),
             12 => rect(area.right - 186, 23, 154, 38),
+            _ => RECT::default(),
+        };
+    }
+    if screen == Screen::DriveRestore {
+        return match id {
+            52 => rect(area.right - 246, 23, 214, 38),
+            51 => rect(area.right - 230, area.bottom - 62, 198, 42),
+            4 => rect(32, area.bottom - 62, 154, 42),
             _ => RECT::default(),
         };
     }
@@ -1207,7 +1290,7 @@ mod tests {
         assert!(settings.bottom < area.bottom - 72 && area.bottom - 72 < lock.top);
 
         for (screen, ids) in [
-            (Screen::Drive, &[11, 43, 49][..]),
+            (Screen::Drive, &[11, 43, 49, 50][..]),
             (Screen::Settings, &[41, 42][..]),
         ] {
             let panel = preferences_panel(area, screen);
@@ -1228,5 +1311,9 @@ mod tests {
                 edge = button.right;
             }
         }
+        let list = restore_list_rect(area);
+        let back = button_rect(area, Screen::DriveRestore, false, 52, 0);
+        let restore = button_rect(area, Screen::DriveRestore, false, 51, 0);
+        assert!(back.bottom < list.top && list.bottom < restore.top);
     }
 }
