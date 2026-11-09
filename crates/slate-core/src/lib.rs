@@ -333,18 +333,19 @@ impl Vault {
     }
     pub fn touch(&mut self) {
         self.expire();
-        if let Some(session) = &mut self.session { session.touched = Instant::now(); }
+        if let Some(session) = &mut self.session {
+            session.touched = Instant::now();
+        }
     }
     pub fn is_unlocked(&mut self) -> bool {
         self.expire();
         self.session.is_some()
     }
     fn expire(&mut self) {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.timeout.is_some_and(|timeout| s.touched.elapsed() >= timeout))
-        {
+        if self.session.as_ref().is_some_and(|s| {
+            s.timeout
+                .is_some_and(|timeout| s.touched.elapsed() >= timeout)
+        }) {
             self.lock();
         }
     }

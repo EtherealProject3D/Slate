@@ -600,7 +600,11 @@ mod tests {
             let buttons = ui_font(BUTTON_FONT_HEIGHT, FW_NORMAL);
             assert!(!buttons.is_null());
             SelectObject(dc, buttons);
-            for (label, width) in [("Delete Forever", 144), ("Cancel selection", 132), ("1000%", 64)] {
+            for (label, width) in [
+                ("Delete Forever", 144),
+                ("Cancel selection", 132),
+                ("1000%", 64),
+            ] {
                 assert!(measure(label) <= width - 4, "{label} exceeds its button");
             }
             SelectObject(dc, previous);

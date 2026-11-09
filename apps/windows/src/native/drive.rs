@@ -54,13 +54,18 @@ impl Drop for Client {
 impl Client {
     pub(super) fn load_saved(root: &Path) -> DriveResult<Option<Self>> {
         let path = root.join(CLIENT_RECORD);
-        if !path.try_exists().map_err(|_| "Could not access saved Google OAuth configuration.")? {
+        if !path
+            .try_exists()
+            .map_err(|_| "Could not access saved Google OAuth configuration.")?
+        {
             return Ok(None);
         }
         let encrypted = read_bounded(&path, 16384)
             .map_err(|_| "Could not read saved Google OAuth configuration.")?;
-        let plain = Zeroizing::new(crate::dpapi::unprotect(&encrypted)
-            .map_err(|_| "Could not unlock saved Google OAuth configuration on this PC.")?);
+        let plain = Zeroizing::new(
+            crate::dpapi::unprotect(&encrypted)
+                .map_err(|_| "Could not unlock saved Google OAuth configuration on this PC.")?,
+        );
         let client: Client = serde_json::from_slice(&plain)
             .map_err(|_| "Saved Google OAuth configuration is invalid.")?;
         client.validate()?;
@@ -76,9 +81,15 @@ impl Client {
         let temp = root.join(format!("{}.tmp", CLIENT_RECORD));
         let target = root.join(CLIENT_RECORD);
         {
-            let mut file = OpenOptions::new().write(true).create(true).truncate(true)
-                .open(&temp).map_err(|_| error)?;
-            file.write_all(&encrypted).and_then(|()| file.sync_all()).map_err(|_| error)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp)
+                .map_err(|_| error)?;
+            file.write_all(&encrypted)
+                .and_then(|()| file.sync_all())
+                .map_err(|_| error)?;
         }
         if fs::rename(&temp, &target).is_err() {
             let _ = fs::remove_file(&target);
@@ -297,7 +308,9 @@ struct Token {
 impl Drop for Token {
     fn drop(&mut self) {
         self.access_token.zeroize();
-        if let Some(token) = &mut self.refresh_token { token.zeroize(); }
+        if let Some(token) = &mut self.refresh_token {
+            token.zeroize();
+        }
     }
 }
 
@@ -366,28 +379,49 @@ struct SavedRefresh {
     token: String,
 }
 impl Drop for SavedRefresh {
-    fn drop(&mut self) { self.token.zeroize(); }
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 fn saved_refresh(root: &Path) -> DriveResult<Option<SavedRefresh>> {
     let path = root.join(TOKEN_RECORD);
-    if !path.try_exists().map_err(|_| "Could not access saved Google authorization.")? {
+    if !path
+        .try_exists()
+        .map_err(|_| "Could not access saved Google authorization.")?
+    {
         return Ok(None);
     }
-    let encrypted = read_bounded(&path, 16384).map_err(|_| "Could not read saved Google authorization.")?;
-    let plain = Zeroizing::new(crate::dpapi::unprotect(&encrypted)
-        .map_err(|_| "Could not unlock saved Google authorization on this PC.")?);
-    serde_json::from_slice(&plain).map(Some).map_err(|_| "Saved Google authorization is invalid.")
+    let encrypted =
+        read_bounded(&path, 16384).map_err(|_| "Could not read saved Google authorization.")?;
+    let plain = Zeroizing::new(
+        crate::dpapi::unprotect(&encrypted)
+            .map_err(|_| "Could not unlock saved Google authorization on this PC.")?,
+    );
+    serde_json::from_slice(&plain)
+        .map(Some)
+        .map_err(|_| "Saved Google authorization is invalid.")
 }
 fn save_refresh(root: &Path, client_id: &str, account_id: &str, token: &str) -> DriveResult<()> {
     let error = "Could not securely save Google authorization.";
-    let saved = SavedRefresh { client_id: client_id.into(), account_id: account_id.into(), token: token.into() };
+    let saved = SavedRefresh {
+        client_id: client_id.into(),
+        account_id: account_id.into(),
+        token: token.into(),
+    };
     let bytes = Zeroizing::new(serde_json::to_vec(&saved).map_err(|_| error)?);
     let encrypted = crate::dpapi::protect(&bytes).map_err(|_| error)?;
     fs::create_dir_all(root).map_err(|_| error)?;
     let temp = root.join("drive-refresh-token.tmp");
     {
-        let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&temp).map_err(|_| error)?;
-        file.write_all(&encrypted).and_then(|()| file.sync_all()).map_err(|_| error)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp)
+            .map_err(|_| error)?;
+        file.write_all(&encrypted)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| error)?;
     }
     let target = root.join(TOKEN_RECORD);
     if fs::rename(&temp, &target).is_err() {
@@ -409,27 +443,41 @@ pub(super) fn refresh(root: &Path, client: Client) -> DriveResult<Pending> {
     let agent: Agent = Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .max_redirects(0)
-        .build().into();
+        .build()
+        .into();
     let form = Zeroizing::new(encode(&[
         ("client_id", &client.client_id),
         ("client_secret", &client.client_secret),
         ("grant_type", "refresh_token"),
         ("refresh_token", &saved.token),
     ]));
-    let token: Token = decode(agent.post(TOKEN)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .send(form.as_str()))
-        .map_err(|_| "Google authorization expired or was revoked. Reconnect Google Drive.")?;
-    if token.access_token.is_empty() { return Err("Google returned an empty access token. Reconnect Google Drive."); }
-    let about: About = decode(agent.get(format!("{DRIVE}/about"))
-        .query("fields", "user(emailAddress,permissionId)")
-        .header("Authorization", format!("Bearer {}", token.access_token))
-        .call())?;
+    let token: Token = decode(
+        agent
+            .post(TOKEN)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send(form.as_str()),
+    )
+    .map_err(|_| "Google authorization expired or was revoked. Reconnect Google Drive.")?;
+    if token.access_token.is_empty() {
+        return Err("Google returned an empty access token. Reconnect Google Drive.");
+    }
+    let about: About = decode(
+        agent
+            .get(format!("{DRIVE}/about"))
+            .query("fields", "user(emailAddress,permissionId)")
+            .header("Authorization", format!("Bearer {}", token.access_token))
+            .call(),
+    )?;
     if about.user.permission_id != saved.account_id {
         return Err("Google account changed. Reconnect to review the destination.");
     }
     let folder = find_folder(&agent, &token)?;
-    Ok(Pending { agent, token, user: about.user, folder })
+    Ok(Pending {
+        agent,
+        token,
+        user: about.user,
+        folder,
+    })
 }
 
 pub(super) struct Pending {
@@ -454,11 +502,11 @@ impl Pending {
         )
     }
 
-    pub(super) fn confirm(self, root: &Path) -> DriveResult<String> {
-        self.confirm_upload(root, &[])
-    }
-
-    pub(super) fn confirm_upload(self, root: &Path, objects: &[(String, Vec<u8>)]) -> DriveResult<String> {
+    pub(super) fn confirm_upload(
+        self,
+        root: &Path,
+        objects: &[(String, Vec<u8>)],
+    ) -> DriveResult<String> {
         if find_folder(&self.agent, &self.token)? != self.folder {
             return Err("The Drive destination changed. Connect again to review it.");
         }
@@ -484,23 +532,33 @@ impl Pending {
             folder,
         };
         destination.save(root)?;
-        let client = Client::load_saved(root)?
-            .ok_or("Saved Google OAuth configuration is missing.")?;
+        let client =
+            Client::load_saved(root)?.ok_or("Saved Google OAuth configuration is missing.")?;
         if let Some(refresh_token) = &self.token.refresh_token {
             if refresh_token.is_empty() {
                 return Err("Google returned an empty refresh token. Reconnect Google Drive.");
             }
-            save_refresh(root, &client.client_id, &destination.account.permission_id, refresh_token)?;
+            save_refresh(
+                root,
+                &client.client_id,
+                &destination.account.permission_id,
+                refresh_token,
+            )?;
         } else {
-            let already_saved = saved_refresh(root)?.is_some_and(|saved|
+            let already_saved = saved_refresh(root)?.is_some_and(|saved| {
                 saved.client_id == client.client_id
                     && saved.account_id == destination.account.permission_id
-                    && !saved.token.is_empty());
+                    && !saved.token.is_empty()
+            });
             if !already_saved {
-                return Err("Google did not issue a refresh token. Slate cannot remember this sign-in. Check Google OAuth consent configuration and reconnect.");
+                return Err(
+                    "Google did not issue a refresh token. Slate cannot remember this sign-in. Check Google OAuth consent configuration and reconnect.",
+                );
             }
         }
-        if objects.is_empty() { return Ok(destination.summary()); }
+        if objects.is_empty() {
+            return Ok(destination.summary());
+        }
         let mut uploaded = 0;
         let mut skipped = 0;
         for (id, blob) in objects {
@@ -510,10 +568,11 @@ impl Pending {
                 skipped += 1;
             }
         }
-        Ok(format!("Encrypted upload complete: {uploaded} uploaded, {skipped} already present."))
+        Ok(format!(
+            "Encrypted upload complete: {uploaded} uploaded, {skipped} already present."
+        ))
     }
 }
-
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -563,13 +622,23 @@ fn upload_object(
         return Err("Invalid encrypted object identifier.");
     }
     let checksum = format!("{:x}", md5::compute(blob));
-    let query = format!("trashed = false and '{}' in parents and appProperties has {{ key='slate-id' and value='{}' }}", folder, id);
-    let existing: RemoteObjects = decode(agent.get(format!("{DRIVE}/files"))
-        .header("Authorization", format!("Bearer {}", token.access_token))
-        .query("q", &query)
-        .query("fields", "files(id,md5Checksum),nextPageToken,incompleteSearch")
-        .call())?;
-    if existing.incomplete_search || existing.next_page_token.is_some() || existing.files.len() > 1 {
+    let query = format!(
+        "trashed = false and '{}' in parents and appProperties has {{ key='slate-id' and value='{}' }}",
+        folder, id
+    );
+    let existing: RemoteObjects = decode(
+        agent
+            .get(format!("{DRIVE}/files"))
+            .header("Authorization", format!("Bearer {}", token.access_token))
+            .query("q", &query)
+            .query(
+                "fields",
+                "files(id,md5Checksum),nextPageToken,incompleteSearch",
+            )
+            .call(),
+    )?;
+    if existing.incomplete_search || existing.next_page_token.is_some() || existing.files.len() > 1
+    {
         return Err("Google Drive returned ambiguous encrypted object matches.");
     }
     if let Some(file) = existing.files.first() {
@@ -578,27 +647,41 @@ fn upload_object(
         }
         return Err("An encrypted object with this ID already exists but has different content.");
     }
-    let boundary = format!("slate{}", hex(&random_secret().map_err(|_| REQUEST_FAILED)?[..16]));
+    let boundary = format!(
+        "slate{}",
+        hex(&random_secret().map_err(|_| REQUEST_FAILED)?[..16])
+    );
     let metadata = serde_json::json!({
         "name": format!("{id}.vobj"),
         "parents": [folder],
         "mimeType": "application/octet-stream",
         "appProperties": { "slate-id": id, "slate-sha256": hex(Sha256::digest(blob).as_slice()) }
     });
-    let header = format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n", metadata);
+    let header = format!(
+        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n",
+        metadata
+    );
     let footer = format!("\r\n--{boundary}--\r\n");
     let mut body = Vec::with_capacity(header.len() + blob.len() + footer.len());
     body.extend_from_slice(header.as_bytes());
     body.extend_from_slice(blob);
     body.extend_from_slice(footer.as_bytes());
-    let created: RemoteObject = decode(agent.post("https://www.googleapis.com/upload/drive/v3/files")
-        .header("Authorization", format!("Bearer {}", token.access_token))
-        .header("Content-Type", format!("multipart/related; boundary={boundary}"))
-        .query("uploadType", "multipart")
-        .query("fields", "id,md5Checksum")
-        .send(body.as_slice()))?;
+    let created: RemoteObject = decode(
+        agent
+            .post("https://www.googleapis.com/upload/drive/v3/files")
+            .header("Authorization", format!("Bearer {}", token.access_token))
+            .header(
+                "Content-Type",
+                format!("multipart/related; boundary={boundary}"),
+            )
+            .query("uploadType", "multipart")
+            .query("fields", "id,md5Checksum")
+            .send(body.as_slice()),
+    )?;
     if created.id.is_empty() || created.md5_checksum.as_deref() != Some(&checksum) {
-        return Err("Google Drive upload verification failed; inspect the destination before retrying.");
+        return Err(
+            "Google Drive upload verification failed; inspect the destination before retrying.",
+        );
     }
     Ok(true)
 }

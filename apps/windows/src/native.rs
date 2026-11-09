@@ -27,8 +27,8 @@ mod gallery;
 mod layout;
 mod onboarding;
 mod restore;
-mod theme;
 mod security;
+mod theme;
 
 use onboarding::{Flow, Screen};
 
@@ -131,9 +131,17 @@ impl App {
         self.activity();
         match id {
             39 if self.flow.screen.is_library() => self.page(Screen::Settings, ""),
-            40 if self.flow.screen == Screen::Settings => { self.open_library("Choose an album to see its photos.")?; },
-            41 if self.flow.screen == Screen::Settings => { self.security.cycle_timeout(); self.save_security(); },
-            42 if self.flow.screen == Screen::Settings => { self.security.lock_on_minimize = !self.security.lock_on_minimize; self.save_security(); },
+            40 if self.flow.screen == Screen::Settings => {
+                self.open_library("Choose an album to see its photos.")?;
+            }
+            41 if self.flow.screen == Screen::Settings => {
+                self.security.cycle_timeout();
+                self.save_security();
+            }
+            42 if self.flow.screen == Screen::Settings => {
+                self.security.lock_on_minimize = !self.security.lock_on_minimize;
+                self.save_security();
+            }
             1..=3 => self.authenticate(id)?,
             28..=38 => self.keypad(id)?,
             4 if self.flow.screen.is_library()
@@ -611,7 +619,11 @@ pub fn run() {
         let flow = Flow::new(kind, control);
         flow.set_text_fonts(
             body_font,
-            if button_font.is_null() { body_font } else { button_font },
+            if button_font.is_null() {
+                body_font
+            } else {
+                button_font
+            },
         );
         if !key_font.is_null() {
             flow.set_key_font(key_font);
@@ -654,16 +666,16 @@ pub fn run() {
             // Painted menus and confirmations own clicks even over child controls.
             if actions_open
                 && matches!(
-                        message.message,
-                        WM_MOUSEMOVE
-                            | WM_LBUTTONDOWN
-                            | WM_LBUTTONUP
-                            | WM_LBUTTONDBLCLK
-                            | WM_RBUTTONDOWN
-                            | WM_RBUTTONUP
-                            | WM_RBUTTONDBLCLK
-                            | WM_MOUSEWHEEL
-                    )
+                    message.message,
+                    WM_MOUSEMOVE
+                        | WM_LBUTTONDOWN
+                        | WM_LBUTTONUP
+                        | WM_LBUTTONDBLCLK
+                        | WM_RBUTTONDOWN
+                        | WM_RBUTTONUP
+                        | WM_RBUTTONDBLCLK
+                        | WM_MOUSEWHEEL
+                )
             {
                 if matches!(message.message, WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP) {
                     let mut point = message.pt;

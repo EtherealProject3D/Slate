@@ -35,7 +35,12 @@ impl Screen {
     pub(super) fn is_library(self) -> bool {
         matches!(
             self,
-            Self::Albums | Self::Photos | Self::Trash | Self::NewAlbum | Self::MovePhotos | Self::Viewer
+            Self::Albums
+                | Self::Photos
+                | Self::Trash
+                | Self::NewAlbum
+                | Self::MovePhotos
+                | Self::Viewer
         )
     }
 
@@ -897,7 +902,10 @@ impl App {
             }
             (43, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
                 self.flow.upload_requested = true;
-                if let Err(message) = self.begin_drive(window) { self.flow.upload_requested = false; text(self.status, message); }
+                if let Err(message) = self.begin_drive(window) {
+                    self.flow.upload_requested = false;
+                    text(self.status, message);
+                }
             }
             (11, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
                 self.flow.upload_requested = false;
@@ -952,8 +960,9 @@ impl App {
                 let path = if configured.is_file() {
                     configured
                 } else {
-                    choose_file(window, "Google Desktop OAuth JSON (*.json)\0*.json\0\0")
-                        .ok_or("Choose a Google Desktop app OAuth JSON file, or continue locally.")?
+                    choose_file(window, "Google Desktop OAuth JSON (*.json)\0*.json\0\0").ok_or(
+                        "Choose a Google Desktop app OAuth JSON file, or continue locally.",
+                    )?
                 };
                 let client = drive::Client::load(&path)?;
                 client.save(&self.root)?;
@@ -1010,7 +1019,11 @@ impl App {
         };
         let root = self.root.clone();
         let objects = if self.flow.upload_requested {
-            match self.store.list().and_then(|ids| ids.into_iter().map(|id| self.store.encrypted_object(&id).map(|blob| (id, blob))).collect::<Result<Vec<_>>>()) {
+            match self.store.list().and_then(|ids| {
+                ids.into_iter()
+                    .map(|id| self.store.encrypted_object(&id).map(|blob| (id, blob)))
+                    .collect::<Result<Vec<_>>>()
+            }) {
                 Ok(objects) => objects,
                 Err(error) => {
                     self.drive_failed(&format!("Could not prepare encrypted photos: {error}"));
@@ -1026,7 +1039,14 @@ impl App {
             let _ = send.send(pending.confirm_upload(&root, &objects));
         });
         self.flow.connection = Connection::Saving(receive);
-        self.page(Screen::Drive, if self.flow.upload_requested { "Uploading encrypted photos to Google Drive..." } else { "Saving your Google Drive destination..." });
+        self.page(
+            Screen::Drive,
+            if self.flow.upload_requested {
+                "Uploading encrypted photos to Google Drive..."
+            } else {
+                "Saving your Google Drive destination..."
+            },
+        );
     }
 
     pub(super) fn poll_drive(&mut self) {

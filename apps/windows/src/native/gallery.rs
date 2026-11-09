@@ -1538,14 +1538,19 @@ impl App {
             return Ok(true);
         }
         if self.gallery.busy()
-            || !matches!(screen, Screen::Albums | Screen::Photos | Screen::Trash | Screen::MovePhotos)
+            || !matches!(
+                screen,
+                Screen::Albums | Screen::Photos | Screen::Trash | Screen::MovePhotos
+            )
         {
             return Ok(false);
         }
         if key == VK_ESCAPE {
             match screen {
                 Screen::MovePhotos => self.back_to_photos(),
-                Screen::Photos | Screen::Trash if self.gallery.selecting => self.gallery_command(18)?,
+                Screen::Photos | Screen::Trash if self.gallery.selecting => {
+                    self.gallery_command(18)?
+                }
                 Screen::Photos | Screen::Trash => self.gallery_command(17)?,
                 _ => return Ok(false),
             }
@@ -1553,7 +1558,11 @@ impl App {
         }
         let (page, total) = self.gallery.grid_size(screen);
         let page_size = Gallery::page_size(screen);
-        let columns = if matches!(screen, Screen::Photos | Screen::Trash) { 4 } else { 3 };
+        let columns = if matches!(screen, Screen::Photos | Screen::Trash) {
+            4
+        } else {
+            3
+        };
         let count = total.saturating_sub(page * page_size).min(page_size);
         if count == 0 {
             return Ok(false);
@@ -1851,7 +1860,9 @@ fn export_path(window: HWND, name: &str) -> Option<std::path::PathBuf> {
     let safe_name = std::path::Path::new(name).file_name()?.to_str()?;
     let mut path = Zeroizing::new(vec![0u16; 32768]);
     let encoded: Vec<u16> = safe_name.encode_utf16().collect();
-    if encoded.len() >= path.len() { return None; }
+    if encoded.len() >= path.len() {
+        return None;
+    }
     path[..encoded.len()].copy_from_slice(&encoded);
     let filter = wide("Original photo\0*.*\0\0");
     let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
