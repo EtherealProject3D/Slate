@@ -1,41 +1,104 @@
-# Valt
+# Slate
 
-Private Windows and Android photo/video vault. Repository: **EtherealProject3D/Vault**
-(the repository was created as Vault; the product name remains Valt).
+Private Windows and Android photo vault. Product name **Slate**, private repository
+**EtherealProject3D/Slate**. Development milestone: Stage 2 local encrypted photos.
 
-## Stage 1
+## Implemented
 
-- Shared Rust workspace: `valt-core` policy and ciphertext-only cloud contract.
-- `valt-bridge`: C ABI and Android JNI version handshake scaffold.
-- Windows: Rust native Win32 informational shell, not a vault browser yet.
-- Android: Kotlin/Jetpack Compose Material shell; Rust bridge declaration is not
-  loaded or packaged yet. Platform UI code is intentionally native, with vault
-  behavior owned by Rust.
-- Cloud-backed encrypted storage architecture; no provider deployed or configured.
-- CI: Rust formatting/lint/tests/build on Windows and Linux, Android shell build
-  and lint, Android Rust cross-check.
+- Shared Rust core: authenticated photo/filename encryption, independent per-photo
+  data keys, PIN and passphrase unlocking, recovery-key reset, explicit lock and 5-minute expiry.
+- Windows native Win32 UI with user-scoped DPAPI device-factor protection, JPEG/PNG
+  import, in-memory viewing, lock on app deactivation and workstation-session changes.
+- Android Compose UI with Keystore device-factor protection, JNI integration,
+  private storage, picker/import/view, background locking and screen-capture protection.
+- ARM64 + x86_64 Android native packaging; Windows/Linux Rust checks; Android
+  build/lint and emulator JNI/Keystore integration test in GitHub Actions.
 
-**This is a development scaffold, not a usable secure vault.** Imports fail closed;
-there is no encryption engine, unlock flow, media persistence, or network adapter.
-No media can be uploaded by this version. Sync is explicitly deferred.
+**Development software, not audited or ready for irreplaceable media.** Cloud
+uploads and sync are disabled. Windows can authorize a Google account and save a
+Drive destination.
+Video, export, persistent thumbnails, biometric unlock, recovery-kit export
+and multi-device use are not implemented. Keep original photos and independent backups.
 
-## Development
+## Try the milestone
 
-Install the Rust toolchain in `rust-toolchain.toml` and Windows MSVC build tools.
+Run `cargo run -p slate-windows` with Rust 1.99 and MSVC build tools on Windows.
+Android build/install instructions are in [apps/android/README.md](apps/android/README.md).
+
+1. On Windows, choose and confirm a four-digit Slate PIN. An existing Windows
+   passphrase vault opens with its original passphrase. On Android, create your
+   vault with a passphrase of at least 12 characters.
+2. Record the 64-character random recovery key separately. It disappears on lock.
+3. On Windows, choose **Connect Google Drive** or **Continue locally**.
+4. On Windows, open **All Photos**, **Main Album**, or create an album with
+   **New album**. Use **+ Add photos** to select up to 128 JPEG/PNG images
+   in a batch (20 MiB, 8192 pixels per side, and 32 million pixels per image).
+5. Click a thumbnail to open the viewer. Press **Left/Right** to browse,
+   scroll or press **+/−** to zoom, and drag a zoomed photo to pan.
+   **F11** toggles fullscreen. **Esc** exits fullscreen or returns to the gallery.
+
+To move photos together, open an album, choose **Select photos**, click the
+thumbnails you want, then choose **Move to album** and pick the destination.
+**All Photos** includes every photo. **Main Album** holds photos without a custom album.
+
+## Connect Google Drive on Windows
+
+1. In Google Cloud, create or select a project and enable the Google Drive API.
+2. Configure Google Auth Platform and add your Google account as a test user if
+   the app is external and in Testing. Create an OAuth client of type **Desktop
+   app** and download its JSON. Keep the JSON outside the checkout.
+3. In Slate, choose **Connect Google Drive**, then select the downloaded JSON.
+   Alternatively, save it as `google-oauth.json` in Slate's local data folder.
+4. Choose your Google account in the browser. Return to Slate to review the email
+   address and folder, then choose **Confirm destination**. Slate reuses an
+   existing app-created folder in My Drive when it finds exactly one. Otherwise
+   it creates **Slate Vault** after you confirm. Slate locks while you use the
+   browser, so enter your PIN again when you return to the library.
+
+Slate saves the account and folder ID locally. This connection sets a destination.
+Photo backup, sync, and restore require a later storage milestone.
+See [Google's desktop OAuth setup](https://developers.google.com/identity/protocols/oauth2/native-app).
+
+Android locks when the system picker backgrounds it. Unlock again to finish the
+selected import.
+Original files stay where they were. No automatic original deletion occurs.
+
+## Upgrading from Stage 2 Valt
+
+- **Windows.** Close Valt and run `Slate.exe` under the same Windows
+  account on the same machine. Slate opens the same vault at
+  `%LOCALAPPDATA%\EtherealProject3D\Valt`, outside the checkout and OneDrive by
+  default, and uses the existing DPAPI device factor.
+- **Android.** Install Slate as an update signed with the same key as the
+  installed Valt APK. Slate retains the installed app ID, private vault directory
+  and Keystore identity. See the [Android upgrade instructions](apps/android/README.md#upgrade-an-existing-installation)
+  if Android rejects the update.
+
+Both apps use the existing encrypted files in place. Your current passphrase
+and recovery key remain valid across the rename.
+
+## Recovery
+
+On Windows, choose **Forgot PIN?** or **Forgot passphrase?**, then enter the
+recovery key and choose a new PIN or passphrase. On Android, enter the recovery
+key and a new passphrase, then choose Recover.
+Record the newly issued recovery key; the old key no longer opens the current
+header. Recovery needs the encrypted vault files; the key alone cannot restore
+deleted files or an uninstalled Android app. See [security](SECURITY.md).
+
+## Checks
 
 ```text
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo run -p valt-windows
+cargo clippy -p slate-bridge --target aarch64-linux-android --locked -- -D warnings
 ```
 
-Android requires JDK 17, Android SDK 36, and Gradle 8.13. Open `apps/android` in
-Android Studio, or run `gradle :app:assembleDebug :app:lintDebug` there. No Gradle
-wrapper is checked in yet. CI provisions the pinned Gradle version.
+See [format and architecture](docs/architecture.md), [security boundaries](SECURITY.md),
+and [roadmap](docs/roadmap.md). GitHub Actions publishes a development Android APK;
+release signing and distribution are not configured.
 
-Read [architecture](docs/architecture.md), [security](SECURITY.md), and
-[development roadmap](docs/roadmap.md) before adding storage or media handling.
-
-Toolchain compatibility references: [Android build tooling](https://developer.android.com/build/releases/about-agp),
-[Kotlin Gradle support](https://kotlinlang.org/docs/gradle-configure-project.html).
+Debug-only `--smoke-test` uses a fresh temporary vault and permits screenshots of
+synthetic test data. Release builds always use the normal data location and screen
+capture protection; this test flag has no effect there.

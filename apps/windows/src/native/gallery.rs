@@ -1,0 +1,2046 @@
+use std::collections::{BTreeSet, VecDeque};
+
+use slate_core::AlbumCatalog;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_ADD, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_F11, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SPACE,
+    VK_SUBTRACT, VK_TAB, VK_UP,
+};
+
+use super::*;
+
+const PAGE: usize = 12;
+const ALBUM_PAGE: usize = 6;
+pub(super) const MAX_BATCH: usize = 128;
+const MAX_ZOOM: f64 = 10.0;
+const ZOOM_PRESETS: [f64; 4] = [1.0, 2.0, 3.0, 4.0];
+const MAX_IMAGE_EDGE: u32 = 8192;
+
+#[derive(Clone, Copy, Default)]
+enum Album {
+    #[default]
+    All,
+    Main,
+    Custom(usize),
+}
+
+impl Album {
+    fn slot(self) -> Option<usize> {
+        match self {
+            Self::Custom(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    fn contains(self, membership: Option<usize>) -> bool {
+        matches!(self, Self::All) || self.slot() == membership
+    }
+
+    fn name(self, catalog: &AlbumCatalog) -> &str {
+        match self {
+            Self::All => "All Photos",
+            Self::Main => "Main Album",
+            Self::Custom(index) => &catalog.names()[index],
+        }
+    }
+}
+
+struct Picture {
+    name: Zeroizing<String>,
+    pixels: Zeroizing<Vec<u8>>,
+    width: i32,
+    height: i32,
+    original: (u32, u32),
+}
+
+impl Picture {
+    fn load(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
+        Self::decode_photo(store.read(id)?, limit)
+    }
+
+    fn load_trashed(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
+        Self::decode_photo(store.read_trashed(id)?, limit)
+    }
+
+    fn decode_photo(photo: slate_core::Photo, limit: u32) -> Result<Self> {
+        let image = decode(&photo.bytes)?;
+        let original = (image.width(), image.height());
+        let scaled = if original.0.max(original.1) > limit {
+            image.thumbnail(limit, limit).into_rgba8()
+        } else {
+            image.to_rgba8()
+        };
+        let _decoded = Zeroizing::new(image.into_bytes());
+        let (width, height) = (scaled.width() as i32, scaled.height() as i32);
+        let mut pixels = Zeroizing::new(scaled.into_raw());
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        Ok(Self {
+            name: photo.name,
+            pixels,
+            width,
+            height,
+            original,
+        })
+    }
+
+    fn draw_size(&self, area: RECT, zoom: f64) -> (i32, i32) {
+        let width = area.right - area.left;
+        let height = area.bottom - area.top;
+        let fit = (f64::from(width) / f64::from(self.width))
+            .min(f64::from(height) / f64::from(self.height));
+        (
+            (f64::from(self.width) * fit * zoom).round().max(1.0) as i32,
+            (f64::from(self.height) * fit * zoom).round().max(1.0) as i32,
+        )
+    }
+
+    fn draw_rect(&self, area: RECT, zoom: f64, pan: (i32, i32)) -> RECT {
+        let (width, height) = self.draw_size(area, zoom);
+        layout::rect(
+            area.left + (area.right - area.left - width) / 2 + pan.0,
+            area.top + (area.bottom - area.top - height) / 2 + pan.1,
+            width,
+            height,
+        )
+    }
+
+    fn paint(&self, dc: HDC, area: RECT, zoom: f64, pan: (i32, i32)) {
+        let image = self.draw_rect(area, zoom, pan);
+        let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = self.width;
+        info.bmiHeader.biHeight = -self.height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        unsafe {
+            let saved = SaveDC(dc);
+            if saved == 0 {
+                return;
+            }
+            IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+            SetStretchBltMode(dc, HALFTONE);
+            StretchDIBits(
+                dc,
+                image.left,
+                image.top,
+                image.right - image.left,
+                image.bottom - image.top,
+                0,
+                0,
+                self.width,
+                self.height,
+                self.pixels.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            RestoreDC(dc, saved);
+        }
+    }
+
+    fn cover(&self, dc: HDC, area: RECT) {
+        let (width, height) = self.draw_size(area, 1.0);
+        let zoom = (f64::from(area.right - area.left) / f64::from(width))
+            .max(f64::from(area.bottom - area.top) / f64::from(height));
+        self.paint(dc, area, zoom, (0, 0));
+    }
+}
+
+fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| VaultError::InvalidFormat)?;
+    let Some(format @ (image::ImageFormat::Jpeg | image::ImageFormat::Png)) = reader.format()
+    else {
+        return Err(VaultError::InvalidFormat);
+    };
+    let (width, height) = image::ImageReader::with_format(Cursor::new(bytes), format)
+        .into_dimensions()
+        .map_err(|_| VaultError::InvalidFormat)?;
+    if width > MAX_IMAGE_EDGE
+        || height > MAX_IMAGE_EDGE
+        || u64::from(width) * u64::from(height) > 32_000_000
+    {
+        return Err(VaultError::TooLarge);
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_EDGE);
+    limits.max_image_height = Some(MAX_IMAGE_EDGE);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().map_err(|_| VaultError::InvalidFormat)
+}
+
+struct Import {
+    paths: VecDeque<PathBuf>,
+    target: Option<Zeroizing<String>>,
+    added: Vec<String>,
+    failed: usize,
+    total: usize,
+}
+
+struct Viewer {
+    index: usize,
+    picture: Picture,
+    zoom: Option<f64>,
+    pan: (i32, i32),
+    drag: Option<(i32, i32)>,
+    pressed_on_photo: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Viewport {
+    area: RECT,
+    pixel_ratio: f64,
+}
+
+impl Viewer {
+    fn fit_scale(&self, viewport: Viewport) -> f64 {
+        let area = viewport.area;
+        let (width, height) = self.picture.original;
+        (f64::from((area.right - area.left).max(1)) / f64::from(width))
+            .min(f64::from((area.bottom - area.top).max(1)) / f64::from(height))
+            * viewport.pixel_ratio
+    }
+
+    fn relative_zoom(&self, viewport: Viewport) -> f64 {
+        self.zoom
+            .map_or(1.0, |zoom| zoom / self.fit_scale(viewport))
+    }
+
+    fn hit_test(&self, viewport: Viewport, x: i32, y: i32) -> bool {
+        layout::contains(viewport.area, x, y)
+            && layout::contains(
+                self.picture
+                    .draw_rect(viewport.area, self.relative_zoom(viewport), self.pan),
+                x,
+                y,
+            )
+    }
+
+    fn next_preset(&self, viewport: Viewport) -> Option<f64> {
+        let start = usize::from(self.fit_scale(viewport) >= 1.0);
+        match self.zoom {
+            None => Some(ZOOM_PRESETS[start]),
+            Some(current) => ZOOM_PRESETS[start..]
+                .iter()
+                .copied()
+                .find(|&preset| preset - current > 1e-8),
+        }
+    }
+
+    fn zoom_label(&self, viewport: Viewport) -> String {
+        match self.zoom {
+            Some(zoom) => format!("{:.0}%", zoom * 100.0),
+            None => format!("Fit ({:.0}%)", self.fit_scale(viewport) * 100.0),
+        }
+    }
+
+    fn zoom_at(&mut self, viewport: Viewport, zoom: Option<f64>, anchor: Option<(i32, i32)>) {
+        let area = viewport.area;
+        let anchor = anchor
+            .filter(|&(x, y)| layout::contains(area, x, y))
+            .unwrap_or(((area.left + area.right) / 2, (area.top + area.bottom) / 2));
+        let old = self
+            .picture
+            .draw_rect(area, self.relative_zoom(viewport), self.pan);
+        self.zoom = zoom;
+        let new = self
+            .picture
+            .draw_rect(area, self.relative_zoom(viewport), (0, 0));
+        self.pan = (
+            anchored_pan(anchor.0, old.left, old.right, new.left, new.right),
+            anchored_pan(anchor.1, old.top, old.bottom, new.top, new.bottom),
+        );
+        self.clamp_pan(viewport);
+    }
+
+    fn clamp_pan(&mut self, viewport: Viewport) {
+        let area = viewport.area;
+        let (width, height) = self.picture.draw_size(area, self.relative_zoom(viewport));
+        let x = (width - (area.right - area.left)).max(0) / 2;
+        let y = (height - (area.bottom - area.top)).max(0) / 2;
+        self.pan.0 = self.pan.0.clamp(-x, x);
+        self.pan.1 = self.pan.1.clamp(-y, y);
+    }
+
+    fn can_pan(&self, viewport: Viewport) -> bool {
+        let area = viewport.area;
+        let (width, height) = self.picture.draw_size(area, self.relative_zoom(viewport));
+        width > area.right - area.left || height > area.bottom - area.top
+    }
+}
+
+fn anchored_pan(anchor: i32, old_start: i32, old_end: i32, new_start: i32, new_end: i32) -> i32 {
+    let fraction = f64::from(anchor - old_start) / f64::from(old_end - old_start);
+    anchor - new_start - (fraction * f64::from(new_end - new_start)).round() as i32
+}
+
+#[derive(Clone, Copy)]
+enum RemovePhoto {
+    Trash,
+    Restore,
+    Purge,
+}
+
+enum MenuTarget {
+    Photo { id: String, in_trash: bool },
+    Album(Zeroizing<String>),
+}
+
+enum DeleteTarget {
+    Photos { ids: Vec<String>, permanent: bool },
+    Album(Zeroizing<String>),
+}
+
+enum GalleryActions {
+    Menu {
+        target: MenuTarget,
+        bounds: RECT,
+        choice: Option<usize>,
+    },
+    Confirm {
+        target: DeleteTarget,
+        label: Zeroizing<String>,
+        choice: usize,
+    },
+}
+
+impl GalleryActions {
+    fn is_album_menu(&self) -> bool {
+        matches!(
+            self,
+            Self::Menu {
+                target: MenuTarget::Album(_),
+                ..
+            }
+        )
+    }
+
+    fn bounds(&self, area: RECT) -> RECT {
+        match self {
+            Self::Menu { bounds, .. } => *bounds,
+            Self::Confirm { .. } => {
+                layout::rect((area.right - 440) / 2, (area.bottom - 168) / 2, 440, 168)
+            }
+        }
+    }
+
+    fn choices(&self, area: RECT) -> [RECT; 2] {
+        let rect = self.bounds(area);
+        match self {
+            Self::Menu { .. } => [
+                layout::rect(rect.left + 5, rect.top + 5, 198, 36),
+                if self.is_album_menu() {
+                    RECT::default()
+                } else {
+                    layout::rect(rect.left + 5, rect.top + 41, 198, 36)
+                },
+            ],
+            Self::Confirm { .. } => [
+                layout::rect(rect.right - 307, rect.bottom - 50, 96, 34),
+                layout::rect(rect.right - 202, rect.bottom - 50, 185, 34),
+            ],
+        }
+    }
+}
+
+struct WindowState {
+    style: isize,
+    placement: WINDOWPLACEMENT,
+}
+
+#[derive(Default)]
+pub(super) struct Gallery {
+    catalog: AlbumCatalog,
+    all: Vec<String>,
+    ids: Vec<String>,
+    album: Album,
+    page: usize,
+    album_page: usize,
+    tiles: Vec<Option<Picture>>,
+    selection: BTreeSet<String>,
+    selecting: bool,
+    in_trash: bool,
+    actions: Option<GalleryActions>,
+    focused_tile: Option<usize>,
+    import: Option<Import>,
+    viewer: Option<Viewer>,
+    fullscreen: Option<WindowState>,
+}
+
+impl Gallery {
+    fn page_size(screen: Screen) -> usize {
+        if matches!(screen, Screen::Photos | Screen::Trash) {
+            PAGE
+        } else {
+            ALBUM_PAGE
+        }
+    }
+
+    fn tile(area: RECT, slot: usize, screen: Screen) -> RECT {
+        if matches!(screen, Screen::Photos | Screen::Trash) {
+            layout::tile(area, slot, 4, 3)
+        } else {
+            layout::tile(area, slot, 3, 2)
+        }
+    }
+
+    pub(super) fn all_photos_active(&self, screen: Screen) -> bool {
+        screen == Screen::Photos && matches!(self.album, Album::All)
+    }
+
+    pub(super) fn zoom_label(&self) -> String {
+        match &self.viewer {
+            Some(Viewer {
+                zoom: Some(zoom), ..
+            }) => format!("{:.0}%", zoom * 100.0),
+            _ => "Fit".into(),
+        }
+    }
+    pub(super) fn busy(&self) -> bool {
+        self.import.is_some()
+    }
+
+    pub(super) fn selecting(&self) -> bool {
+        self.selecting
+    }
+
+    pub(super) fn has_selection(&self) -> bool {
+        !self.selection.is_empty()
+    }
+
+    pub(super) fn has_photos(&self) -> bool {
+        !self.ids.is_empty()
+    }
+
+    pub(super) fn album_name(&self) -> &str {
+        self.album.name(&self.catalog)
+    }
+
+    pub(super) fn clear_tile_focus(&mut self) {
+        self.focused_tile = None;
+    }
+
+    pub(super) fn tile_has_focus(&self) -> bool {
+        self.focused_tile.is_some()
+    }
+
+    pub(super) fn photo_screen(&self) -> Screen {
+        if self.in_trash {
+            Screen::Trash
+        } else {
+            Screen::Photos
+        }
+    }
+
+    pub(super) fn actions_open(&self) -> bool {
+        self.actions.is_some()
+    }
+
+    fn grid_size(&self, screen: Screen) -> (usize, usize) {
+        match screen {
+            Screen::Albums | Screen::MovePhotos => (self.album_page, self.album_count()),
+            Screen::Photos | Screen::Trash => (self.page, self.ids.len()),
+            _ => (0, 0),
+        }
+    }
+
+    pub(super) fn pages(&self, screen: Screen) -> (usize, usize) {
+        let (page, count) = self.grid_size(screen);
+        (page, count.div_ceil(Self::page_size(screen)))
+    }
+
+    pub(super) fn viewer_action_enabled(&self, id: usize, window: HWND) -> bool {
+        self.viewer.as_ref().is_none_or(|viewer| match id {
+            6 => viewer.index > 0,
+            7 => viewer.index + 1 < self.ids.len(),
+            22 | 23 => {
+                let fit = viewer.fit_scale(viewer_viewport(window, self.fullscreen()));
+                let zoom = viewer.zoom.unwrap_or(fit);
+                if id == 22 {
+                    zoom > fit.min(2.0)
+                } else {
+                    zoom < fit.max(MAX_ZOOM)
+                }
+            }
+            24 => viewer.zoom.is_some(),
+            _ => true,
+        })
+    }
+
+    pub(super) fn fullscreen(&self) -> bool {
+        self.fullscreen.is_some()
+    }
+
+    fn album_count(&self) -> usize {
+        self.catalog.names().len() + 1
+    }
+
+    fn album_tile(index: usize) -> Album {
+        if index == 0 {
+            Album::Main
+        } else {
+            Album::Custom(index - 1)
+        }
+    }
+
+    pub(super) fn leave_fullscreen(&mut self, window: HWND) {
+        if let Some(state) = self.fullscreen.take() {
+            unsafe {
+                SetWindowLongPtrW(window, GWL_STYLE, state.style);
+                SetWindowPlacement(window, &state.placement);
+                SetWindowPos(
+                    window,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+}
+
+impl App {
+    pub(super) fn open_library(&mut self, message: &str) -> Result<()> {
+        self.reload_albums()?;
+        self.gallery.album_page = 0;
+        self.load_album_covers();
+        self.page(Screen::Albums, message);
+        Ok(())
+    }
+
+    fn reload_albums(&mut self) -> Result<()> {
+        let _expired = self.store.purge_expired_trash()?;
+        let catalog = self.store.albums()?;
+        self.set_album_catalog(catalog);
+        self.gallery.all = self.store.list()?;
+        self.gallery.all.sort_by_cached_key(|id| {
+            std::cmp::Reverse(
+                fs::metadata(self.root.join(format!("{id}.vobj")))
+                    .and_then(|entry| entry.created())
+                    .ok(),
+            )
+        });
+        Ok(())
+    }
+
+    fn set_album_catalog(&mut self, catalog: AlbumCatalog) {
+        if let Album::Custom(index) = self.gallery.album {
+            self.gallery.album = self
+                .gallery
+                .catalog
+                .names()
+                .get(index)
+                .and_then(|name| catalog.album_index(name))
+                .map_or(Album::Main, Album::Custom);
+        }
+        self.gallery.catalog = catalog;
+    }
+
+    fn open_album(&mut self, album: Album) {
+        self.gallery.album = album;
+        self.gallery.in_trash = false;
+        self.gallery.page = 0;
+        self.gallery.selecting = false;
+        self.gallery.selection.clear();
+        self.refresh_photos();
+        self.page(Screen::Photos, "");
+        self.photo_status();
+    }
+
+    fn refresh_photos(&mut self) {
+        self.update_photo_ids();
+        self.load_tiles();
+    }
+
+    fn update_photo_ids(&mut self) {
+        self.gallery.ids = self
+            .gallery
+            .all
+            .iter()
+            .filter(|id| {
+                self.gallery
+                    .album
+                    .contains(self.gallery.catalog.album_for(id))
+            })
+            .cloned()
+            .collect();
+        self.gallery.page = self
+            .gallery
+            .page
+            .min(self.gallery.ids.len().saturating_sub(1) / PAGE);
+    }
+
+    fn load_tiles(&mut self) {
+        self.gallery.tiles.clear();
+        for id in self
+            .gallery
+            .ids
+            .iter()
+            .skip(self.gallery.page * PAGE)
+            .take(PAGE)
+        {
+            let picture = if self.gallery.in_trash {
+                Picture::load_trashed(&mut self.store, id, 320)
+            } else {
+                Picture::load(&mut self.store, id, 320)
+            };
+            self.gallery.tiles.push(picture.ok());
+        }
+    }
+
+    fn load_album_covers(&mut self) {
+        self.gallery.tiles.clear();
+        for index in
+            (self.gallery.album_page * ALBUM_PAGE..self.gallery.album_count()).take(ALBUM_PAGE)
+        {
+            let album = Gallery::album_tile(index);
+            let cover = self
+                .gallery
+                .all
+                .iter()
+                .find(|id| album.contains(self.gallery.catalog.album_for(id)))
+                .and_then(|id| Picture::load(&mut self.store, id, 320).ok());
+            self.gallery.tiles.push(cover);
+        }
+    }
+
+    fn open_trash(&mut self) -> Result<()> {
+        self.store.purge_expired_trash()?;
+        self.gallery.ids = self.store.recently_deleted()?;
+        self.gallery.in_trash = true;
+        self.gallery.page = 0;
+        self.gallery.selecting = false;
+        self.gallery.selection.clear();
+        self.load_tiles();
+        self.page(Screen::Trash, "");
+        self.photo_status();
+        Ok(())
+    }
+
+    fn selected_ids(&self) -> Vec<String> {
+        self.gallery.selection.iter().cloned().collect()
+    }
+
+    fn ask_to_delete(&mut self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let target = if ids.len() == 1 {
+            self.photo_name(&ids[0]).map_or_else(
+                || Zeroizing::new("this photo".into()),
+                |name| Zeroizing::new(format!("“{name}”")),
+            )
+        } else {
+            Zeroizing::new(format!("{} photos", ids.len()))
+        };
+        self.gallery.actions = Some(GalleryActions::Confirm {
+            target: DeleteTarget::Photos {
+                ids,
+                permanent: self.gallery.in_trash,
+            },
+            label: target,
+            choice: 0,
+        });
+    }
+
+    fn photo_name(&self, id: &str) -> Option<&str> {
+        if let Some(viewer) = &self.gallery.viewer {
+            return Some(viewer.picture.name.as_str());
+        }
+        let start = self.gallery.page * PAGE;
+        let slot = self
+            .gallery
+            .ids
+            .get(start..)?
+            .iter()
+            .position(|entry| entry == id)?;
+        Some(self.gallery.tiles.get(slot)?.as_ref()?.name.as_str())
+    }
+
+    fn remove_photos(&mut self, ids: Vec<String>, action: RemovePhoto) -> Result<()> {
+        let mut completed = 0;
+        let result = ids.iter().try_for_each(|id| {
+            match action {
+                RemovePhoto::Trash => self.store.trash_photo(id)?,
+                RemovePhoto::Restore => self.store.restore_trashed_photo(id)?,
+                RemovePhoto::Purge => self.store.permanently_delete_trashed(id)?,
+            }
+            self.gallery.selection.remove(id);
+            completed += 1;
+            Ok(())
+        });
+        if completed > 0 {
+            if matches!(action, RemovePhoto::Restore) {
+                self.reload_albums()?;
+            }
+            self.refresh_after_removal()?;
+            let message = match action {
+                RemovePhoto::Trash => {
+                    format!("{completed} moved to Trash. Cloud backups unchanged.")
+                }
+                RemovePhoto::Restore => format!("{completed} restored to their original albums."),
+                RemovePhoto::Purge => format!("{completed} permanently deleted from this vault."),
+            };
+            text(self.status, &message);
+        }
+        result
+    }
+
+    fn refresh_after_removal(&mut self) -> Result<()> {
+        let viewer_index = self.gallery.viewer.as_ref().map(|viewer| viewer.index);
+        if self.gallery.in_trash {
+            self.gallery.ids = self.store.recently_deleted()?;
+        } else {
+            self.reload_albums()?;
+            self.update_photo_ids();
+        }
+        self.gallery.page = self
+            .gallery
+            .page
+            .min(self.gallery.ids.len().saturating_sub(1) / PAGE);
+        if let Some(index) = viewer_index {
+            if !self.gallery.ids.is_empty() {
+                return self.view_photo(index.min(self.gallery.ids.len() - 1));
+            }
+            self.back_to_photos();
+        } else {
+            self.gallery.clear_tile_focus();
+            self.load_tiles();
+            self.render();
+        }
+        Ok(())
+    }
+
+    fn export_photos(&mut self, ids: Vec<String>) -> Result<()> {
+        let mut exported = 0;
+        for id in ids {
+            let photo = self.store.read(&id)?;
+            let Some(destination) = export_path(self.window, &photo.name) else {
+                break;
+            };
+            if MUST_LOCK.swap(false, Ordering::SeqCst) {
+                self.lock();
+                return Ok(());
+            }
+            if destination.exists() {
+                text(self.status, "Export cancelled: destination already exists.");
+                return Ok(());
+            }
+            self.store.export_photo(&id, &destination)?;
+            exported += 1;
+        }
+        if exported > 0 {
+            text(
+                self.status,
+                &format!(
+                    "{exported} original photos exported unencrypted. Protect the exported files."
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    fn photo_status(&self) {
+        let gallery = &self.gallery;
+        let count = gallery.ids.len();
+        let message = if gallery.selecting {
+            format!("{} selected", gallery.selection.len())
+        } else if count == 0 {
+            String::new()
+        } else if count <= PAGE {
+            format!(
+                "{count} {}  ·  Open any thumbnail to view it.",
+                if count == 1 { "photo" } else { "photos" }
+            )
+        } else {
+            format!(
+                "{count} photos  ·  Page {} of {}",
+                gallery.page + 1,
+                count.div_ceil(PAGE)
+            )
+        };
+        text(self.status, &message);
+    }
+
+    pub(super) fn gallery_command(&mut self, id: usize) -> Result<()> {
+        use Screen::*;
+        if self.gallery.busy() {
+            return Ok(());
+        }
+        match (id, self.flow.screen) {
+            (5, Albums | Photos) => self.begin_import()?,
+            (6 | 7, Viewer) => self.step_photo(if id == 6 { -1 } else { 1 })?,
+            (15, Albums) => self.page(NewAlbum, "Give your new album a name."),
+            (16, NewAlbum) => {
+                let name = input(self.flow.album_name);
+                self.gallery.catalog = self.store.add_album(&name)?;
+                text(self.flow.album_name, "");
+                self.open_album(Album::Custom(self.gallery.catalog.names().len() - 1));
+            }
+            (46, Albums | Photos | NewAlbum | MovePhotos) => self.open_trash()?,
+            (17, NewAlbum | Photos | Trash | MovePhotos) => {
+                text(self.flow.album_name, "");
+                self.gallery.tiles.clear();
+                self.gallery.selection.clear();
+                self.open_library("Choose an album to see its photos.")?;
+            }
+            (27, Albums | Photos | Trash | NewAlbum | MovePhotos) => {
+                text(self.flow.album_name, "");
+                self.open_album(Album::All);
+            }
+            (18, Photos | Trash) => {
+                self.gallery.selecting = !self.gallery.selecting;
+                self.gallery.selection.clear();
+                self.render();
+                self.photo_status();
+            }
+            (19, Photos) if self.gallery.has_selection() => {
+                self.gallery.album_page = 0;
+                self.gallery.tiles.clear();
+                self.page(MovePhotos, "Choose the album for your selected photos.");
+            }
+            (20 | 21, Albums | Photos | Trash | MovePhotos) => self.step_page(id == 21),
+            (44, Photos) => self.export_photos(self.selected_ids())?,
+            (45, Photos) | (48, Trash) => self.ask_to_delete(self.selected_ids()),
+            (47, Trash) => self.remove_photos(self.selected_ids(), RemovePhoto::Restore)?,
+            (22..=24, Viewer) => self.zoom_photo(id),
+            (25, Viewer) => self.toggle_fullscreen(),
+            (26, Viewer | MovePhotos) => self.back_to_photos(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn step_page(&mut self, next: bool) {
+        let photo_grid = matches!(self.flow.screen, Screen::Photos | Screen::Trash);
+        let (page, count) = if photo_grid {
+            (&mut self.gallery.page, self.gallery.ids.len())
+        } else {
+            let count = self.gallery.album_count();
+            (&mut self.gallery.album_page, count)
+        };
+        let page_size = Gallery::page_size(self.flow.screen);
+        let updated = if next {
+            (*page + 1).min(count.saturating_sub(1) / page_size)
+        } else {
+            page.saturating_sub(1)
+        };
+        if *page != updated {
+            *page = updated;
+            self.gallery.clear_tile_focus();
+            if photo_grid {
+                self.load_tiles();
+                self.photo_status();
+            } else {
+                if self.flow.screen == Screen::Albums {
+                    self.load_album_covers();
+                }
+                text(
+                    self.status,
+                    &format!(
+                        "{}  |  Page {} of {}",
+                        if self.flow.screen == Screen::Albums {
+                            "Choose an album"
+                        } else {
+                            "Choose a destination album"
+                        },
+                        updated + 1,
+                        count.div_ceil(page_size)
+                    ),
+                );
+            }
+            self.render();
+        }
+    }
+
+    pub(super) fn click_tile(&mut self, x: i32, y: i32) -> Result<()> {
+        if self.gallery.busy()
+            || !matches!(
+                self.flow.screen,
+                Screen::Albums | Screen::Photos | Screen::Trash | Screen::MovePhotos
+            )
+        {
+            return Ok(());
+        }
+        let area = layout::bounds(self.window);
+        let Some(slot) = (0..Gallery::page_size(self.flow.screen)).find(|slot| {
+            let tile = Gallery::tile(area, *slot, self.flow.screen);
+            x >= tile.left && x < tile.right && y >= tile.top && y < tile.bottom
+        }) else {
+            return Ok(());
+        };
+        self.activate_tile(slot)
+    }
+
+    pub(super) fn gallery_context_menu(&mut self, x: i32, y: i32) {
+        if self.gallery.busy()
+            || matches!(self.gallery.actions, Some(GalleryActions::Confirm { .. }))
+        {
+            return;
+        }
+        self.dismiss_gallery_actions();
+        let area = layout::bounds(self.window);
+        if self.flow.screen == Screen::Albums {
+            self.album_context_menu(area, x, y);
+            return;
+        }
+        let (index, menu_area) = match self.flow.screen {
+            Screen::Viewer => {
+                let Some(viewer) = &self.gallery.viewer else {
+                    return;
+                };
+                let viewport = viewer_viewport(self.window, self.gallery.fullscreen());
+                if !viewer.hit_test(viewport, x, y) {
+                    return;
+                }
+                (viewer.index, viewport.area)
+            }
+            Screen::Photos | Screen::Trash => {
+                let Some(slot) = (0..PAGE).find(|&slot| {
+                    layout::contains(Gallery::tile(area, slot, self.flow.screen), x, y)
+                }) else {
+                    return;
+                };
+                let content = RECT {
+                    left: layout::CONTENT,
+                    top: layout::GRID_TOP,
+                    ..area
+                };
+                (self.gallery.page * PAGE + slot, content)
+            }
+            _ => return,
+        };
+        let Some(id) = self.gallery.ids.get(index).cloned() else {
+            return;
+        };
+        self.show_context_menu(
+            MenuTarget::Photo {
+                id,
+                in_trash: self.gallery.in_trash,
+            },
+            menu_area,
+            x,
+            y,
+        );
+    }
+
+    fn album_context_menu(&mut self, area: RECT, x: i32, y: i32) {
+        let Some(slot) = (0..ALBUM_PAGE)
+            .find(|&slot| layout::contains(Gallery::tile(area, slot, Screen::Albums), x, y))
+        else {
+            return;
+        };
+        let index = self.gallery.album_page * ALBUM_PAGE + slot;
+        let Some(index) = index.checked_sub(1) else {
+            return;
+        };
+        let Some(name) = self.gallery.catalog.names().get(index) else {
+            return;
+        };
+        if self
+            .gallery
+            .all
+            .iter()
+            .any(|id| self.gallery.catalog.album_for(id) == Some(index))
+        {
+            return;
+        }
+        let name = Zeroizing::new(name.clone());
+        let content = RECT {
+            left: layout::CONTENT,
+            top: layout::GRID_TOP,
+            ..area
+        };
+        self.show_context_menu(MenuTarget::Album(name), content, x, y);
+    }
+
+    fn show_context_menu(&mut self, target: MenuTarget, area: RECT, x: i32, y: i32) {
+        let height = if matches!(target, MenuTarget::Album(_)) {
+            46
+        } else {
+            82
+        };
+        let bounds = layout::rect(
+            x.clamp(area.left, (area.right - 208).max(area.left)),
+            y.clamp(area.top, (area.bottom - height).max(area.top)),
+            208,
+            height,
+        );
+        self.gallery.actions = Some(GalleryActions::Menu {
+            target,
+            bounds,
+            choice: None,
+        });
+    }
+
+    pub(super) fn dismiss_gallery_actions(&mut self) {
+        self.gallery.actions = None;
+    }
+
+    pub(super) fn dismiss_context_menu(&mut self) {
+        if matches!(self.gallery.actions, Some(GalleryActions::Menu { .. })) {
+            self.dismiss_gallery_actions();
+        }
+    }
+
+    pub(super) fn click_gallery_actions(&mut self, x: i32, y: i32) -> Result<()> {
+        let area = layout::bounds(self.window);
+        let choice = self.gallery.actions.as_ref().and_then(|actions| {
+            actions
+                .choices(area)
+                .iter()
+                .position(|&rect| layout::contains(rect, x, y))
+        });
+        if let Some(choice) = choice {
+            self.run_gallery_action(choice)
+        } else {
+            if matches!(self.gallery.actions, Some(GalleryActions::Menu { .. })) {
+                self.dismiss_gallery_actions();
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn hover_gallery_actions(&mut self, x: i32, y: i32) -> bool {
+        let area = layout::bounds(self.window);
+        let Some(actions @ GalleryActions::Menu { .. }) = &mut self.gallery.actions else {
+            return false;
+        };
+        let hover = actions
+            .choices(area)
+            .iter()
+            .position(|&rect| layout::contains(rect, x, y));
+        if let GalleryActions::Menu { choice, .. } = actions
+            && *choice != hover
+        {
+            *choice = hover;
+            return true;
+        }
+        false
+    }
+
+    fn gallery_action_key(&mut self, key: u16) -> Result<()> {
+        match key {
+            VK_ESCAPE => self.dismiss_gallery_actions(),
+            VK_RETURN | VK_SPACE => {
+                let choice = match self.gallery.actions.as_ref() {
+                    Some(GalleryActions::Menu { choice, .. }) => *choice,
+                    Some(GalleryActions::Confirm { choice, .. }) => Some(*choice),
+                    None => None,
+                };
+                if let Some(choice) = choice {
+                    self.run_gallery_action(choice)?;
+                }
+            }
+            VK_DOWN | VK_UP | VK_LEFT | VK_RIGHT | VK_TAB => match &mut self.gallery.actions {
+                Some(GalleryActions::Menu { choice, target, .. }) => {
+                    *choice = Some(if matches!(target, MenuTarget::Album(_)) {
+                        0
+                    } else {
+                        choice.map_or(usize::from(key == VK_UP), |choice| 1 - choice)
+                    });
+                }
+                Some(GalleryActions::Confirm { choice, .. }) => *choice = 1 - *choice,
+                None => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn run_gallery_action(&mut self, choice: usize) -> Result<()> {
+        match self.gallery.actions.take() {
+            Some(GalleryActions::Menu { target, .. }) => match target {
+                MenuTarget::Photo { id, in_trash } => match (in_trash, choice) {
+                    (true, 0) => self.remove_photos(vec![id], RemovePhoto::Restore)?,
+                    (false, 0) => self.export_photos(vec![id])?,
+                    (_, 1) => self.ask_to_delete(vec![id]),
+                    _ => {}
+                },
+                MenuTarget::Album(name) => {
+                    let label = Zeroizing::new(format!("“{}”", name.as_str()));
+                    self.gallery.actions = Some(GalleryActions::Confirm {
+                        target: DeleteTarget::Album(name),
+                        label,
+                        choice: 0,
+                    });
+                }
+            },
+            Some(GalleryActions::Confirm { target, .. }) if choice == 1 => match target {
+                DeleteTarget::Photos { ids, permanent } => {
+                    let action = if permanent {
+                        RemovePhoto::Purge
+                    } else {
+                        RemovePhoto::Trash
+                    };
+                    self.remove_photos(ids, action)?;
+                }
+                DeleteTarget::Album(name) => self.delete_empty_album(&name)?,
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn paint_gallery_actions(&self, dc: HDC) {
+        let Some(actions) = &self.gallery.actions else {
+            return;
+        };
+        let area = layout::bounds(self.window);
+        let rect = actions.bounds(area);
+        let [first, second] = actions.choices(area);
+        theme::card(dc, &rect, false, false);
+        match actions {
+            GalleryActions::Menu { target, choice, .. } => {
+                let (first_label, second_label) = match target {
+                    MenuTarget::Photo { in_trash: true, .. } => {
+                        ("Restore", Some("Delete permanently"))
+                    }
+                    MenuTarget::Photo { .. } => ("Export original…", Some("Delete")),
+                    MenuTarget::Album(_) => ("Delete album", None),
+                };
+                theme::action_row(dc, first, first_label, *choice == Some(0));
+                if let Some(label) = second_label {
+                    theme::action_row(dc, second, label, *choice == Some(1));
+                }
+            }
+            GalleryActions::Confirm {
+                target,
+                label,
+                choice,
+            } => {
+                let (title, explanation, button) = match target {
+                    DeleteTarget::Photos {
+                        permanent: true, ..
+                    } => (
+                        "Delete permanently?",
+                        "This cannot be undone. Cloud backups are unaffected.",
+                        "Delete permanently",
+                    ),
+                    DeleteTarget::Photos { ids, .. } => (
+                        if ids.len() == 1 {
+                            "Delete photo?"
+                        } else {
+                            "Delete photos?"
+                        },
+                        "Moved to Trash and recoverable for 30 days.",
+                        "Delete",
+                    ),
+                    DeleteTarget::Album(_) => (
+                        "Delete empty album?",
+                        "Photos restored from Trash will go to Main Album.",
+                        "Delete album",
+                    ),
+                };
+                let line = |top, height| layout::rect(rect.left + 8, rect.top + top, 424, height);
+                theme::album_label(dc, line(9, 28), title, false);
+                theme::album_label(dc, line(40, 24), label, false);
+                theme::album_label(dc, line(68, 25), explanation, true);
+                theme::action_button(dc, first, "Cancel", *choice == 0, false);
+                theme::action_button(dc, second, button, *choice == 1, true);
+            }
+        }
+    }
+
+    fn delete_empty_album(&mut self, name: &str) -> Result<()> {
+        let catalog = self.store.delete_empty_album(name)?;
+        self.set_album_catalog(catalog);
+        self.gallery.clear_tile_focus();
+        match self.flow.screen {
+            Screen::Albums => {
+                self.gallery.album_page = self
+                    .gallery
+                    .album_page
+                    .min(self.gallery.album_count().saturating_sub(1) / ALBUM_PAGE);
+                self.load_album_covers();
+            }
+            Screen::Photos => self.refresh_photos(),
+            _ => {}
+        }
+        self.render();
+        text(self.status, "Album deleted.");
+        Ok(())
+    }
+
+    fn activate_tile(&mut self, slot: usize) -> Result<()> {
+        if !matches!(self.flow.screen, Screen::Photos | Screen::Trash) {
+            let index = self.gallery.album_page * ALBUM_PAGE + slot;
+            if index >= self.gallery.album_count() {
+                return Ok(());
+            }
+            let album = Gallery::album_tile(index);
+            if self.flow.screen == Screen::MovePhotos {
+                let objects: Vec<_> = self.gallery.selection.iter().cloned().collect();
+                let destination = if let Album::Custom(index) = album {
+                    let name = &self.gallery.catalog.names()[index];
+                    let catalog = self.store.move_to_named_album(&objects, name)?;
+                    let index = catalog.album_index(name).ok_or(VaultError::AlbumNotFound)?;
+                    self.set_album_catalog(catalog);
+                    Album::Custom(index)
+                } else {
+                    let catalog = self.store.move_to_album(&objects, None)?;
+                    self.set_album_catalog(catalog);
+                    album
+                };
+                self.open_album(destination);
+                text(
+                    self.status,
+                    &format!(
+                        "{} photos moved to {}.",
+                        objects.len(),
+                        destination.name(&self.gallery.catalog)
+                    ),
+                );
+            } else {
+                self.open_album(album);
+            }
+        } else {
+            let index = self.gallery.page * PAGE + slot;
+            let Some(id) = self.gallery.ids.get(index) else {
+                return Ok(());
+            };
+            if self.gallery.selecting {
+                if !self.gallery.selection.remove(id) {
+                    self.gallery.selection.insert(id.clone());
+                }
+                self.render();
+                self.photo_status();
+            } else {
+                self.view_photo(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_import(&mut self) -> Result<()> {
+        let paths = pick_files(
+            self.window,
+            "Photos (*.jpg;*.jpeg;*.png)\0*.jpg;*.jpeg;*.png\0\0",
+            true,
+        )?;
+        if MUST_LOCK.swap(false, Ordering::SeqCst) {
+            self.lock();
+            return Ok(());
+        }
+        self.import_paths(paths)
+    }
+
+    pub(super) fn accepts_import(&self) -> bool {
+        matches!(self.flow.screen, Screen::Albums | Screen::Photos)
+            && !self.gallery.busy()
+            && !self.gallery.actions_open()
+    }
+
+    pub(super) fn import_paths(&mut self, paths: Vec<PathBuf>) -> Result<()> {
+        if paths.is_empty() || !self.accepts_import() {
+            return Ok(());
+        }
+        self.activity();
+        if paths.len() > MAX_BATCH {
+            text(self.status, "Select up to 128 photos per import.");
+            return Ok(());
+        }
+        if self.gallery.all.len() + paths.len() > 10_000 {
+            text(
+                self.status,
+                "This import would exceed the vault's 10,000-photo limit.",
+            );
+            return Ok(());
+        }
+        if self.flow.screen == Screen::Albums {
+            self.open_album(Album::Main);
+        }
+        let total = paths.len();
+        self.gallery.import = Some(Import {
+            paths: paths.into(),
+            target: self
+                .gallery
+                .album
+                .slot()
+                .map(|index| Zeroizing::new(self.gallery.catalog.names()[index].clone())),
+            added: Vec::new(),
+            failed: 0,
+            total,
+        });
+        self.render();
+        text(self.status, &format!("Importing {total} photos…"));
+        Ok(())
+    }
+
+    pub(super) fn tick_import(&mut self) -> Result<bool> {
+        let Some(import) = &mut self.gallery.import else {
+            return Ok(false);
+        };
+        if let Some(path) = import.paths.pop_front() {
+            let result = (|| {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or(VaultError::InvalidFormat)?;
+                let bytes = Zeroizing::new(read_bounded(&path, MAX_MEDIA)?);
+                let _decoded = Zeroizing::new(decode(&bytes)?.into_bytes());
+                self.store.import(name, &bytes)
+            })();
+            match result {
+                Ok(id) => import.added.push(id),
+                Err(VaultError::Locked) => return Err(VaultError::Locked),
+                Err(_) => import.failed += 1,
+            }
+            text(
+                self.status,
+                &format!(
+                    "Importing photos  |  {} of {}",
+                    import.total - import.paths.len(),
+                    import.total
+                ),
+            );
+            return Ok(true);
+        }
+        let import = self.gallery.import.take().unwrap();
+        let assigned = match import.target.as_ref() {
+            Some(target) if !import.added.is_empty() => self
+                .store
+                .move_to_named_album(&import.added, target)
+                .is_ok(),
+            _ => true,
+        };
+        self.reload_albums()?;
+        let album = if assigned {
+            self.gallery.album
+        } else {
+            Album::Main
+        };
+        self.open_album(album);
+        let note = if assigned {
+            ""
+        } else {
+            " Photos were saved in Main Album because the album update failed."
+        };
+        text(
+            self.status,
+            &format!(
+                "Imported {} photos. {} skipped (unsupported, unreadable, or too large).{note}",
+                import.added.len(),
+                import.failed
+            ),
+        );
+        Ok(true)
+    }
+
+    pub(super) fn cancel_import(&mut self) -> Option<String> {
+        self.gallery.import.take().map(|import| {
+            format!(
+                "Import stopped when Slate locked. {} saved photos are in Main Album.",
+                import.added.len()
+            )
+        })
+    }
+
+    fn view_photo(&mut self, index: usize) -> Result<()> {
+        let id = &self.gallery.ids[index];
+        let picture = if self.gallery.in_trash {
+            Picture::load_trashed(&mut self.store, id, MAX_IMAGE_EDGE)?
+        } else {
+            Picture::load(&mut self.store, id, MAX_IMAGE_EDGE)?
+        };
+        self.gallery.tiles.clear();
+        self.gallery.viewer = Some(Viewer {
+            index,
+            picture,
+            zoom: None,
+            pan: (0, 0),
+            drag: None,
+            pressed_on_photo: false,
+        });
+        self.page(Screen::Viewer, "");
+        self.viewer_status();
+        Ok(())
+    }
+
+    fn step_photo(&mut self, offset: isize) -> Result<()> {
+        if let Some(viewer) = &self.gallery.viewer {
+            let next = viewer
+                .index
+                .saturating_add_signed(offset)
+                .min(self.gallery.ids.len() - 1);
+            if viewer.index != next {
+                self.view_photo(next)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn back_to_photos(&mut self) {
+        self.gallery.leave_fullscreen(self.window);
+        if let Some(viewer) = self.gallery.viewer.take() {
+            self.gallery.page =
+                (viewer.index / PAGE).min(self.gallery.ids.len().saturating_sub(1) / PAGE);
+        }
+        self.load_tiles();
+        self.page(self.gallery.photo_screen(), "");
+        self.photo_status();
+    }
+
+    fn zoom_photo(&mut self, id: usize) {
+        self.change_zoom(
+            match id {
+                22 => 0.8,
+                23 => 1.25,
+                _ => 0.0,
+            },
+            None,
+        );
+    }
+
+    fn change_zoom(&mut self, factor: f64, anchor: Option<(i32, i32)>) {
+        let viewport = viewer_viewport(self.window, self.gallery.fullscreen());
+        if let Some(viewer) = &mut self.gallery.viewer {
+            let fit = viewer.fit_scale(viewport);
+            let zoom = (viewer.zoom.unwrap_or(fit) * factor).clamp(fit.min(2.0), fit.max(MAX_ZOOM));
+            let zoom = (factor != 0.0 && (zoom - fit).abs() > 1e-8).then_some(zoom);
+            viewer.zoom_at(viewport, zoom, anchor);
+        }
+        self.render();
+    }
+
+    pub(super) fn double_click_photo(&mut self, x: i32, y: i32) -> bool {
+        if self.gallery.actions_open() {
+            return false;
+        }
+        let Some(viewer) = &mut self.gallery.viewer else {
+            return false;
+        };
+        let viewport = viewer_viewport(self.window, self.gallery.fullscreen.is_some());
+        if !std::mem::take(&mut viewer.pressed_on_photo) || !viewer.hit_test(viewport, x, y) {
+            return false;
+        }
+        viewer.zoom_at(viewport, viewer.next_preset(viewport), Some((x, y)));
+        self.activity();
+        self.render();
+        true
+    }
+
+    fn viewer_status(&self) {
+        if let Some(viewer) = &self.gallery.viewer {
+            let message = format!("{} of {}", viewer.index + 1, self.gallery.ids.len());
+            text(self.status, &message);
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.end_drag();
+        let window = self.window;
+        if self.gallery.fullscreen() {
+            self.gallery.leave_fullscreen(window);
+        } else {
+            unsafe {
+                let mut placement = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..std::mem::zeroed()
+                };
+                let mut monitor = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..std::mem::zeroed()
+                };
+                if GetWindowPlacement(window, &mut placement) == 0
+                    || GetMonitorInfoW(
+                        MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                        &mut monitor,
+                    ) == 0
+                {
+                    return;
+                }
+                let style = GetWindowLongPtrW(window, GWL_STYLE);
+                self.gallery.fullscreen = Some(WindowState { style, placement });
+                SetWindowLongPtrW(
+                    window,
+                    GWL_STYLE,
+                    (style & !(WS_OVERLAPPEDWINDOW as isize)) | WS_POPUP as isize,
+                );
+                let r = monitor.rcMonitor;
+                SetWindowPos(
+                    window,
+                    std::ptr::null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+        let area = viewer_viewport(window, self.gallery.fullscreen());
+        if let Some(viewer) = &mut self.gallery.viewer {
+            viewer.clamp_pan(area);
+        }
+        self.render();
+    }
+
+    pub(super) fn resize_viewer(&mut self) {
+        let area = viewer_viewport(self.window, self.gallery.fullscreen());
+        if let Some(viewer) = &mut self.gallery.viewer {
+            viewer.clamp_pan(area);
+        }
+    }
+
+    pub(super) fn navigation_key(&mut self, key: u16) -> Result<bool> {
+        if self.gallery.actions_open() {
+            self.gallery_action_key(key)?;
+            return Ok(true);
+        }
+        if self.flow.screen != Screen::Viewer {
+            return self.grid_key(key);
+        }
+        match key {
+            VK_LEFT => self.step_photo(-1)?,
+            VK_RIGHT => self.step_photo(1)?,
+            VK_F11 => self.toggle_fullscreen(),
+            VK_ESCAPE if self.gallery.fullscreen() => self.toggle_fullscreen(),
+            VK_ESCAPE => self.back_to_photos(),
+            VK_ADD | VK_OEM_PLUS => self.zoom_photo(23),
+            VK_SUBTRACT | VK_OEM_MINUS => self.zoom_photo(22),
+            VK_DELETE => {
+                if let Some(viewer) = &self.gallery.viewer {
+                    self.ask_to_delete(vec![self.gallery.ids[viewer.index].clone()]);
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn grid_key(&mut self, key: u16) -> Result<bool> {
+        let screen = self.flow.screen;
+        if key == VK_DELETE
+            && matches!(screen, Screen::Photos | Screen::Trash)
+            && !self.gallery.busy()
+        {
+            let ids = if self.gallery.selecting {
+                self.selected_ids()
+            } else {
+                self.gallery
+                    .focused_tile
+                    .filter(|_| unsafe { GetFocus() } == self.window)
+                    .and_then(|slot| self.gallery.ids.get(self.gallery.page * PAGE + slot))
+                    .cloned()
+                    .into_iter()
+                    .collect()
+            };
+            self.ask_to_delete(ids);
+            return Ok(true);
+        }
+        if self.gallery.busy()
+            || !matches!(
+                screen,
+                Screen::Albums | Screen::Photos | Screen::Trash | Screen::MovePhotos
+            )
+        {
+            return Ok(false);
+        }
+        if key == VK_ESCAPE {
+            match screen {
+                Screen::MovePhotos => self.back_to_photos(),
+                Screen::Photos | Screen::Trash if self.gallery.selecting => {
+                    self.gallery_command(18)?
+                }
+                Screen::Photos | Screen::Trash => self.gallery_command(17)?,
+                _ => return Ok(false),
+            }
+            return Ok(true);
+        }
+        let (page, total) = self.gallery.grid_size(screen);
+        let page_size = Gallery::page_size(screen);
+        let columns = if matches!(screen, Screen::Photos | Screen::Trash) {
+            4
+        } else {
+            3
+        };
+        let count = total.saturating_sub(page * page_size).min(page_size);
+        if count == 0 {
+            return Ok(false);
+        }
+        let offset = match key {
+            VK_LEFT => -1,
+            VK_RIGHT => 1,
+            VK_UP => -columns,
+            VK_DOWN => columns,
+            VK_RETURN | VK_SPACE if unsafe { GetFocus() } == self.window => {
+                if let Some(slot) = self.gallery.focused_tile {
+                    self.activate_tile(slot)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        };
+        let current = self
+            .gallery
+            .focused_tile
+            .filter(|_| unsafe { GetFocus() } == self.window);
+        self.gallery.focused_tile =
+            Some(current.map_or(0, |slot| slot.saturating_add_signed(offset).min(count - 1)));
+        unsafe {
+            SetFocus(self.window);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn wheel(&mut self, delta: i16, screen_x: i32, screen_y: i32) -> bool {
+        if self.flow.screen == Screen::Viewer && !self.gallery.actions_open() && delta != 0 {
+            let mut cursor = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            unsafe {
+                ScreenToClient(self.window, &mut cursor);
+            }
+            let factor = 1.15_f64.powf(f64::from(delta) / f64::from(WHEEL_DELTA));
+            self.change_zoom(factor, Some((cursor.x, cursor.y)));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn begin_drag(&mut self, x: i32, y: i32) -> bool {
+        let Some(viewer) = &mut self.gallery.viewer else {
+            return false;
+        };
+        let viewport = viewer_viewport(self.window, self.gallery.fullscreen.is_some());
+        viewer.pressed_on_photo = viewer.hit_test(viewport, x, y);
+        if !viewer.can_pan(viewport) {
+            return false;
+        }
+        viewer.drag = Some((x, y));
+        unsafe {
+            SetCapture(self.window);
+        }
+        true
+    }
+
+    pub(super) fn drag_photo(&mut self, x: i32, y: i32) -> bool {
+        if let Some(viewer) = &mut self.gallery.viewer
+            && let Some(last) = viewer.drag.as_mut()
+        {
+            viewer.pan.0 += x - last.0;
+            viewer.pan.1 += y - last.1;
+            *last = (x, y);
+            viewer.clamp_pan(viewer_viewport(
+                self.window,
+                self.gallery.fullscreen.is_some(),
+            ));
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn end_drag(&mut self) {
+        if let Some(viewer) = &mut self.gallery.viewer {
+            viewer.drag = None;
+        }
+        unsafe {
+            if GetCapture() == self.window {
+                ReleaseCapture();
+            }
+        }
+    }
+
+    pub(super) fn paint_gallery(&self, dc: HDC) {
+        let area = layout::bounds(self.window);
+        let gallery = &self.gallery;
+        if self.flow.screen == Screen::Viewer {
+            if let Some(viewer) = &gallery.viewer {
+                let footer_width = area.right - 24;
+                let viewport = viewer_viewport(self.window, gallery.fullscreen());
+                let area = viewport.area;
+                viewer
+                    .picture
+                    .paint(dc, area, viewer.relative_zoom(viewport), viewer.pan);
+                let zoom = viewer.zoom_label(viewport);
+                let (width, height) = viewer.picture.original;
+                let backup = self.backup.status(&gallery.ids[viewer.index]).label();
+                let position = if gallery.fullscreen() {
+                    format!("{} / {}   ·   ", viewer.index + 1, gallery.ids.len())
+                } else {
+                    String::new()
+                };
+                let escape = if gallery.fullscreen() {
+                    "Esc: exit fullscreen"
+                } else {
+                    "Esc: gallery"
+                };
+                theme::caption(
+                    dc,
+                    layout::rect(12, area.bottom + 1, footer_width, 24),
+                    &format!("{position}{width} × {height} px   ·   {zoom}   ·   {backup}"),
+                );
+                theme::caption(
+                    dc,
+                    layout::rect(12, area.bottom + 25, footer_width, 24),
+                    &format!(
+                        "Double-click or wheel: zoom   ·   Drag: pan   ·   ← / →: browse   ·   {escape}"
+                    ),
+                );
+            }
+            return;
+        }
+        match self.flow.screen {
+            Screen::Photos | Screen::Trash => {
+                if gallery.ids.is_empty() && !gallery.busy() {
+                    let middle = (area.bottom + layout::GRID_TOP) / 2;
+                    theme::caption(
+                        dc,
+                        RECT {
+                            left: layout::CONTENT,
+                            top: middle - 28,
+                            bottom: middle,
+                            ..area
+                        },
+                        if gallery.in_trash {
+                            "Trash is empty"
+                        } else {
+                            "No photos here yet"
+                        },
+                    );
+                    theme::caption(
+                        dc,
+                        RECT {
+                            left: layout::CONTENT,
+                            top: middle,
+                            bottom: middle + 28,
+                            ..area
+                        },
+                        if gallery.in_trash {
+                            "Deleted photos are kept here for 30 days."
+                        } else {
+                            "Drop photos here or choose + Add photos."
+                        },
+                    );
+                }
+                for (slot, picture) in gallery.tiles.iter().enumerate() {
+                    let index = gallery.page * PAGE + slot;
+                    let tile = Gallery::tile(area, slot, self.flow.screen);
+                    let selected = gallery.selection.contains(&gallery.ids[index]);
+                    let focused =
+                        gallery.focused_tile == Some(slot) && unsafe { GetFocus() } == self.window;
+                    theme::card(dc, &tile, selected, focused);
+                    if let Some(picture) = picture {
+                        picture.cover(
+                            dc,
+                            RECT {
+                                left: tile.left + 5,
+                                top: tile.top + 5,
+                                right: tile.right - 5,
+                                bottom: tile.bottom - 30,
+                            },
+                        );
+                    }
+                    theme::backup_badge(dc, tile, self.backup.status(&gallery.ids[index]));
+                    let name = picture
+                        .as_ref()
+                        .map_or("Preview unavailable", |photo| photo.name.as_str());
+                    let label = Zeroizing::new(if gallery.selecting {
+                        format!("{} {name}", if selected { "✓" } else { "□" })
+                    } else {
+                        name.to_owned()
+                    });
+                    theme::caption(
+                        dc,
+                        RECT {
+                            top: tile.bottom - 28,
+                            ..tile
+                        },
+                        &label,
+                    );
+                }
+            }
+            Screen::Albums | Screen::MovePhotos => {
+                let count = gallery.album_count();
+                for index in (gallery.album_page * ALBUM_PAGE..count).take(ALBUM_PAGE) {
+                    let album = Gallery::album_tile(index);
+                    let slot = index % ALBUM_PAGE;
+                    let tile = Gallery::tile(area, slot, self.flow.screen);
+                    let count = gallery
+                        .all
+                        .iter()
+                        .filter(|id| album.contains(gallery.catalog.album_for(id)))
+                        .count();
+                    let focused =
+                        gallery.focused_tile == Some(slot) && unsafe { GetFocus() } == self.window;
+                    theme::card(dc, &tile, false, focused);
+                    let cover = if self.flow.screen == Screen::Albums {
+                        gallery.tiles.get(slot).and_then(Option::as_ref)
+                    } else {
+                        None
+                    };
+                    let label_top = if let Some(picture) = cover {
+                        theme::clip_card(dc, &tile, || {
+                            picture.cover(
+                                dc,
+                                RECT {
+                                    left: tile.left + 1,
+                                    top: tile.top + 1,
+                                    right: tile.right - 1,
+                                    bottom: tile.bottom - 58,
+                                },
+                            );
+                        });
+                        tile.bottom - 53
+                    } else {
+                        theme::folder(dc, &tile);
+                        (tile.top + tile.bottom) / 2
+                    };
+                    theme::album_label(
+                        dc,
+                        RECT {
+                            top: label_top,
+                            bottom: label_top + 26,
+                            ..tile
+                        },
+                        album.name(&gallery.catalog),
+                        false,
+                    );
+                    theme::album_label(
+                        dc,
+                        RECT {
+                            top: label_top + 26,
+                            bottom: label_top + 47,
+                            ..tile
+                        },
+                        &format!("{count} photos"),
+                        true,
+                    );
+                }
+            }
+            _ => {}
+        }
+        if matches!(self.flow.screen, Screen::Albums | Screen::MovePhotos)
+            || matches!(self.flow.screen, Screen::Photos | Screen::Trash) && gallery.has_photos()
+        {
+            let hint = if gallery.selecting
+                && matches!(self.flow.screen, Screen::Photos | Screen::Trash)
+            {
+                "Space: select  ·  Esc: cancel"
+            } else if self.accepts_import() {
+                "Drop photos to import  ·  Enter to open"
+            } else {
+                "Arrow keys to browse  ·  Enter to open"
+            };
+            theme::caption(
+                dc,
+                RECT {
+                    left: layout::CONTENT,
+                    right: area.right - 210,
+                    top: area.bottom - 38,
+                    ..area
+                },
+                hint,
+            );
+        }
+    }
+}
+
+fn viewer_viewport(window: HWND, fullscreen: bool) -> Viewport {
+    Viewport {
+        area: layout::viewer(layout::bounds(window), fullscreen),
+        pixel_ratio: layout::physical_pixel_ratio(window),
+    }
+}
+
+fn export_path(window: HWND, name: &str) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let safe_name = std::path::Path::new(name).file_name()?.to_str()?;
+    let mut path = Zeroizing::new(vec![0u16; 32768]);
+    let encoded: Vec<u16> = safe_name.encode_utf16().collect();
+    if encoded.len() >= path.len() {
+        return None;
+    }
+    path[..encoded.len()].copy_from_slice(&encoded);
+    let filter = wide("Original photo\0*.*\0\0");
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = window;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = path.as_mut_ptr();
+    dialog.nMaxFile = path.len() as u32;
+    dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
+        return None;
+    }
+    let end = path.iter().position(|&unit| unit == 0)?;
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+        &path[..end],
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_viewer() -> Viewer {
+        Viewer {
+            index: 0,
+            picture: Picture {
+                name: Zeroizing::new(String::new()),
+                pixels: Zeroizing::new(Vec::new()),
+                width: 500,
+                height: 500,
+                original: (500, 500),
+            },
+            zoom: None,
+            pan: (0, 0),
+            drag: None,
+            pressed_on_photo: false,
+        }
+    }
+
+    #[test]
+    fn double_click_presets_start_from_the_physical_fit_scale() {
+        for (area, pixel_ratio, fit_label, presets) in [
+            (
+                layout::rect(0, 0, 800, 300),
+                1.25,
+                "Fit (75%)",
+                &ZOOM_PRESETS[..],
+            ),
+            (
+                layout::rect(0, 0, 800, 400),
+                1.25,
+                "Fit (100%)",
+                &ZOOM_PRESETS[1..],
+            ),
+            (
+                layout::rect(0, 0, 1200, 1000),
+                1.25,
+                "Fit (250%)",
+                &ZOOM_PRESETS[1..],
+            ),
+        ] {
+            let mut viewer = test_viewer();
+            let viewport = Viewport { area, pixel_ratio };
+            assert_eq!(viewer.zoom_label(viewport), fit_label);
+            for &preset in presets {
+                assert_eq!(viewer.next_preset(viewport), Some(preset));
+                viewer.zoom_at(viewport, Some(preset), None);
+                let (width, _) = viewer
+                    .picture
+                    .draw_size(area, viewer.relative_zoom(viewport));
+                assert_eq!((f64::from(width) * pixel_ratio).round(), 500.0 * preset);
+            }
+            assert_eq!(viewer.next_preset(viewport), None);
+            viewer.zoom_at(viewport, Some(2.5), None);
+            assert_eq!(viewer.next_preset(viewport), Some(3.0));
+            viewer.zoom_at(viewport, Some(5.0), None);
+            assert_eq!(viewer.next_preset(viewport), None);
+        }
+    }
+
+    #[test]
+    fn large_image_paints_at_the_maximum_zoom() {
+        let picture = Picture {
+            name: Zeroizing::new(String::new()),
+            pixels: Zeroizing::new([0, 0, 255, 255].repeat(MAX_IMAGE_EDGE as usize * 16)),
+            width: MAX_IMAGE_EDGE as i32,
+            height: 16,
+            original: (MAX_IMAGE_EDGE, 16),
+        };
+        let viewer = Viewer {
+            picture,
+            zoom: Some(MAX_ZOOM),
+            ..test_viewer()
+        };
+        let area = layout::rect(0, 0, 200, 140);
+        let viewport = Viewport {
+            area,
+            pixel_ratio: 1.0,
+        };
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            assert!(!screen.is_null());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, area.right, area.bottom);
+            assert!(!dc.is_null() && !bitmap.is_null());
+            let previous = SelectObject(dc, bitmap);
+            viewer
+                .picture
+                .paint(dc, area, viewer.relative_zoom(viewport), (0, 0));
+            let pixel = GetPixel(dc, 100, 70);
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            assert_eq!(pixel, 0x0000ff);
+        }
+    }
+
+    #[test]
+    fn viewer_keeps_original_dimensions_when_downsampling() {
+        let image = image::RgbaImage::from_pixel(400, 300, image::Rgba([40, 60, 80, 255]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let picture = Picture::decode_photo(
+            slate_core::Photo {
+                name: Zeroizing::new("sample.png".into()),
+                bytes: Zeroizing::new(bytes.into_inner()),
+            },
+            200,
+        )
+        .unwrap();
+        assert_eq!(picture.original, (400, 300));
+        assert_eq!((picture.width, picture.height), (200, 150));
+    }
+
+    #[test]
+    fn trash_thumbnails_use_the_album_photo_grid() {
+        let area = layout::rect(0, 0, 820, 580);
+        assert_eq!(Gallery::page_size(Screen::Trash), PAGE);
+        for slot in 0..PAGE {
+            let photo = Gallery::tile(area, slot, Screen::Photos);
+            let trash = Gallery::tile(area, slot, Screen::Trash);
+            assert_eq!(
+                (trash.left, trash.top, trash.right, trash.bottom),
+                (photo.left, photo.top, photo.right, photo.bottom),
+            );
+            assert!(trash.right <= area.right && trash.bottom <= area.bottom);
+        }
+    }
+
+    #[test]
+    fn zoom_preserves_the_cursor_anchor_and_fit_recenters_the_photo() {
+        let area = layout::rect(0, 0, 800, 500);
+        let mut viewer = test_viewer();
+        let anchor = (450, 300);
+        let viewport = Viewport {
+            area,
+            pixel_ratio: 1.0,
+        };
+        let before = viewer
+            .picture
+            .draw_rect(area, viewer.relative_zoom(viewport), viewer.pan);
+        viewer.zoom_at(viewport, Some(1.8), Some(anchor));
+        let after = viewer
+            .picture
+            .draw_rect(area, viewer.relative_zoom(viewport), viewer.pan);
+        for (point, start, end, new_start, new_end) in [
+            (anchor.0, before.left, before.right, after.left, after.right),
+            (anchor.1, before.top, before.bottom, after.top, after.bottom),
+        ] {
+            assert_eq!(
+                (point - start) * (new_end - new_start),
+                (point - new_start) * (end - start)
+            );
+        }
+        viewer.zoom_at(viewport, None, Some(anchor));
+        assert_eq!(viewer.pan, (0, 0));
+    }
+}

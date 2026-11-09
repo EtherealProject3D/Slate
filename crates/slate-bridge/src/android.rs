@@ -1,0 +1,135 @@
+use jni::{
+    JNIEnv,
+    objects::{JByteArray, JObject, JString},
+    sys::{jbyteArray, jint},
+};
+use slate_core::{LocalVault, VaultError};
+use std::{
+    path::PathBuf,
+    sync::{Mutex, OnceLock},
+};
+use zeroize::Zeroizing;
+static STORE: OnceLock<Mutex<Option<(PathBuf, LocalVault)>>> = OnceLock::new();
+
+fn close_session() {
+    if let Some(lock) = STORE.get() {
+        // A panic may poison the mutex. Recover its guard to clear keys anyway;
+        // subsequent commands still fail closed on the poisoned store.
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        *state = None;
+    }
+}
+
+fn bytes(env: &JNIEnv, array: &JByteArray, limit: usize) -> slate_core::Result<Zeroizing<Vec<u8>>> {
+    let length = env
+        .get_array_length(array)
+        .map_err(|_| VaultError::InvalidFormat)?;
+    if length < 0 || length as usize > limit {
+        return Err(VaultError::TooLarge);
+    }
+    env.convert_byte_array(array)
+        .map(Zeroizing::new)
+        .map_err(|_| VaultError::InvalidFormat)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
+    mut env: JNIEnv,
+    _object: JObject,
+    op: jint,
+    root: JString,
+    pass: JByteArray,
+    device: JByteArray,
+    data: JByteArray,
+    name: JString,
+) -> jbyteArray {
+    // Never unwind across JNI. Generic errors contain no paths, passwords or media.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> slate_core::Result<Zeroizing<Vec<u8>>> {
+            let root: String = env
+                .get_string(&root)
+                .map_err(|_| VaultError::InvalidFormat)?
+                .into();
+            if root.len() > 4096 {
+                return Err(VaultError::InvalidFormat);
+            }
+            let path = PathBuf::from(root);
+            let mut guard = STORE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .map_err(|_| VaultError::Locked)?;
+            if guard.as_ref().is_none_or(|(p, _)| *p != path) {
+                *guard = Some((path.clone(), LocalVault::new(path)));
+            }
+            let local = &mut guard.as_mut().ok_or(VaultError::Locked)?.1;
+            let output = match op {
+                0..=2 => {
+                    local.vault.lock();
+                    let pass = bytes(&env, &pass, 1024)?;
+                    let device = bytes(&env, &device, 32)?;
+                    let device: &[u8; 32] = device
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| VaultError::InvalidFormat)?;
+                    match op {
+                        0 => local.create(&pass, device)?.as_bytes().to_vec(),
+                        1 => {
+                            local.unlock(&pass, device)?;
+                            Vec::new()
+                        }
+                        _ => {
+                            let recovery = bytes(&env, &data, 64)?;
+                            local.recover(&recovery, &pass, device)?.as_bytes().to_vec()
+                        }
+                    }
+                }
+                3 => {
+                    let data = bytes(&env, &data, slate_core::MAX_MEDIA)?;
+                    let name: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    local.import(&name, &data)?.into_bytes()
+                }
+                4 => local.list()?.join("\n").into_bytes(),
+                5 => {
+                    let id: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    local.read(&id)?.bytes.to_vec()
+                }
+                6 => {
+                    local.vault.lock();
+                    Vec::new()
+                }
+                7 => vec![u8::from(local.vault.is_unlocked())],
+                _ => return Err(VaultError::InvalidFormat),
+            };
+            Ok(Zeroizing::new(output))
+        },
+    ));
+    match result {
+        Ok(Ok(output)) => match env.byte_array_from_slice(&output) {
+            Ok(array) => array.into_raw(),
+            Err(_) => {
+                close_session();
+                let _ = env.throw_new(
+                    "java/lang/IllegalStateException",
+                    "Unable to return vault data.",
+                );
+                std::ptr::null_mut()
+            }
+        },
+        error => {
+            // Any operation failure closes the active session.
+            close_session();
+            let message = match error {
+                Ok(Err(e)) => e.to_string(),
+                _ => "Vault operation failed.".to_owned(),
+            };
+            let _ = env.throw_new("java/lang/IllegalStateException", message);
+            std::ptr::null_mut()
+        }
+    }
+}

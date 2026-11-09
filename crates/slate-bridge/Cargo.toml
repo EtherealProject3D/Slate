@@ -1,5 +1,5 @@
 [package]
-name = "valt-bridge"
+name = "slate-bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,4 +9,8 @@ publish.workspace = true
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-valt-core.workspace = true
+slate-core.workspace = true
+zeroize = "1.8"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"

@@ -12,3 +12,14 @@
 *.pem
 *.key
 *.vault
+*.vobj
+vault.header
+*.dpapi
+device.keystore
+*.partial
+*.device.tmp
+google-oauth.json
+client_secret*.json
+*.drive.tmp
+albums.vcat
+albums.lock
