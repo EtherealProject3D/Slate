@@ -25,9 +25,10 @@ const FOCUS: COLORREF = rgb(116, 183, 255);
 const WHITE: COLORREF = rgb(255, 255, 255);
 const RAIL: COLORREF = rgb(24, 31, 41);
 const NAV_ACTIVE: COLORREF = rgb(32, 57, 85);
-const BADGE_WIDTH: i32 = 128;
+const BADGE_WIDTH: i32 = 156;
 const BADGE_MARGIN: i32 = 4;
 const BADGE_TEXT_INSET: i32 = 23;
+const BADGE_ICON_MIN_WIDTH: i32 = 145;
 
 fn brush(dc: HDC, color: COLORREF) -> HBRUSH {
     unsafe {
@@ -210,7 +211,8 @@ pub(super) fn folder(dc: HDC, rect: &RECT) {
     }
 }
 
-pub(super) const BODY_FONT_HEIGHT: i32 = -15;
+pub(super) const BODY_FONT_HEIGHT: i32 = -18;
+pub(super) const BUTTON_FONT_HEIGHT: i32 = -17;
 
 pub(super) fn ui_font(height: i32, weight: u32) -> HFONT {
     let mut font = LOGFONTW {
@@ -333,7 +335,7 @@ pub(super) fn preference_text(dc: HDC, rect: RECT, text: &str, secondary: bool) 
 
 pub(super) fn preference_heading(dc: HDC, mut rect: RECT, text: &str) {
     rect.left += 14;
-    let font = ui_font(-17, FW_SEMIBOLD);
+    let font = ui_font(-20, FW_SEMIBOLD);
     if font.is_null() {
         preference_text(dc, rect, text, false);
         return;
@@ -356,24 +358,28 @@ pub(super) fn backup_badge(dc: HDC, tile: RECT, status: super::drive::BackupStat
     if width < 48 {
         return;
     }
-    let rect = layout::rect(tile.right - width - BADGE_MARGIN, tile.top + 8, width, 25);
+    let rect = layout::rect(tile.right - width - BADGE_MARGIN, tile.top + 8, width, 29);
     let (background, foreground) = match status {
         BackupStatus::BackedUp => (rgb(25, 54, 47), rgb(172, 232, 199)),
         BackupStatus::Missing => (rgb(56, 45, 27), rgb(240, 205, 139)),
         BackupStatus::Unverified => (PANEL, MUTED),
     };
     rounded(dc, &rect, background, background);
-    unsafe {
-        let saved = SaveDC(dc);
-        if saved != 0 {
-            nav_icon(dc, 14, rect.left + 2, rect.top + 4);
-            RestoreDC(dc, saved);
+    let icon = width >= BADGE_ICON_MIN_WIDTH;
+    if icon {
+        unsafe {
+            let saved = SaveDC(dc);
+            if saved != 0 {
+                nav_icon(dc, 14, rect.left + 2, rect.top + 6);
+                RestoreDC(dc, saved);
+            }
         }
     }
     draw_label(
         dc,
         RECT {
-            left: rect.left + BADGE_TEXT_INSET,
+            left: rect.left + if icon { BADGE_TEXT_INSET } else { 2 },
+            right: rect.right - 2,
             ..rect
         },
         status.label(),
@@ -465,7 +471,11 @@ fn draw_button(item: &DRAWITEMSTRUCT) {
             label.as_ptr(),
             len,
             &mut rect,
-            DT_SINGLELINE | (if nav { DT_LEFT } else { DT_CENTER }) | DT_VCENTER | DT_NOPREFIX,
+            DT_SINGLELINE
+                | (if nav { DT_LEFT } else { DT_CENTER })
+                | DT_VCENTER
+                | DT_NOPREFIX
+                | DT_END_ELLIPSIS,
         );
         RestoreDC(dc, saved);
     }
@@ -575,19 +585,26 @@ mod tests {
             };
             let area = layout::rect(0, 0, 800, 535);
             let tile = layout::tile(area, 0, 4, 3);
-            let badge_width =
-                BADGE_WIDTH.min(tile.right - tile.left - BADGE_MARGIN * 2) - BADGE_TEXT_INSET;
+            let badge_width = BADGE_WIDTH.min(tile.right - tile.left - BADGE_MARGIN * 2) - 4;
             let label_width = measure("Not backed up");
             assert!(
                 label_width <= badge_width,
                 "{label_width}px label in {badge_width}px"
             );
+            assert!(measure("Delete permanently") <= 185 - 8);
             assert!(
                 measure(
                     "Double-click or wheel: zoom   ·   Drag: pan   ·   ← / →: browse   ·   Esc: exit fullscreen"
                 ) <= area.right - 32
             );
+            let buttons = ui_font(BUTTON_FONT_HEIGHT, FW_NORMAL);
+            assert!(!buttons.is_null());
+            SelectObject(dc, buttons);
+            for (label, width) in [("Delete Forever", 144), ("Cancel selection", 132), ("1000%", 64)] {
+                assert!(measure(label) <= width - 4, "{label} exceeds its button");
+            }
             SelectObject(dc, previous);
+            DeleteObject(buttons);
             DeleteObject(font);
             DeleteDC(dc);
         }

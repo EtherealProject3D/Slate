@@ -341,8 +341,8 @@ impl GalleryActions {
                 },
             ],
             Self::Confirm { .. } => [
-                layout::rect(rect.right - 250, rect.bottom - 50, 96, 34),
-                layout::rect(rect.right - 145, rect.bottom - 50, 128, 34),
+                layout::rect(rect.right - 307, rect.bottom - 50, 96, 34),
+                layout::rect(rect.right - 202, rect.bottom - 50, 185, 34),
             ],
         }
     }
@@ -1819,9 +1819,9 @@ impl App {
             let hint = if gallery.selecting
                 && matches!(self.flow.screen, Screen::Photos | Screen::Trash)
             {
-                "Arrow keys to browse  ·  Space to select  ·  Esc to cancel"
+                "Space: select  ·  Esc: cancel"
             } else if self.accepts_import() {
-                "Drop photos to import  ·  Arrow keys to browse  ·  Enter to open"
+                "Drop photos to import  ·  Enter to open"
             } else {
                 "Arrow keys to browse  ·  Enter to open"
             };

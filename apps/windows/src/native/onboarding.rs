@@ -74,6 +74,26 @@ pub(super) struct Flow {
 }
 
 impl Flow {
+    pub(super) fn set_text_fonts(&self, body: HFONT, buttons: HFONT) {
+        unsafe {
+            for control in [
+                self.prompt,
+                self.pass,
+                self.confirmation_label,
+                self.confirmation,
+                self.recovery_label,
+                self.recovery,
+                self.album_label,
+                self.album_name,
+            ] {
+                SendMessageW(control, WM_SETFONT, body as usize, 0);
+            }
+            for &button in &self.buttons {
+                SendMessageW(button, WM_SETFONT, buttons as usize, 0);
+            }
+        }
+    }
+
     pub(super) fn set_key_font(&self, font: HFONT) {
         for button in self.buttons[27..38].iter().chain(&self.buttons[5..7]) {
             unsafe {
@@ -349,6 +369,7 @@ impl App {
         };
         let controls = || navigation.iter().chain(buttons).copied();
         let area = layout::bounds(self.window);
+        let bulk = matches!(screen, Photos | Trash) && self.gallery.has_selection();
         let (current_page, page_count) = self.gallery.pages(screen);
         let visible = |id: usize| {
             (buttons.contains(&id) || navigation.contains(&id))
@@ -497,10 +518,14 @@ impl App {
                     layout::rect(
                         layout::CONTENT,
                         20,
-                        (area.right - layout::CONTENT - 290).max(180),
+                        area.right - layout::CONTENT - if bulk { 190 } else { 312 },
                         36,
                     ),
-                    layout::rect(layout::CONTENT, 62, area.right - layout::CONTENT - 26, 33),
+                    if bulk {
+                        layout::rect(area.right - 180, 26, 154, 30)
+                    } else {
+                        layout::rect(layout::CONTENT, 62, area.right - layout::CONTENT - 26, 33)
+                    },
                 )
             } else {
                 (
@@ -590,12 +615,12 @@ impl App {
                     _ => 0,
                 };
                 SetWindowLongPtrW(button, GWLP_USERDATA, appearance);
-                layout::position(
-                    button,
-                    button_rect(area, screen, keypad, id, position),
-                    previous,
-                    SWP_SHOWWINDOW,
-                );
+                let mut rect = button_rect(area, screen, keypad, id, position);
+                if bulk && matches!(id, 18 | 19 | 44 | 45 | 47 | 48) {
+                    rect.top += 36;
+                    rect.bottom += 36;
+                }
+                layout::position(button, rect, previous, SWP_SHOWWINDOW);
                 InvalidateRect(button, std::ptr::null(), 0);
                 EnableWindow(button, i32::from(enabled));
                 previous = button;
@@ -1033,8 +1058,8 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             26 => rect(18, 11, 126, 36),
             6 => rect(17, middle, 40, 42),
             7 => rect(area.right - 57, middle, 40, 42),
-            22 => rect(area.right - 272, 11, 40, 36),
-            24 => rect(area.right - 231, 11, 52, 36),
+            22 => rect(area.right - 284, 11, 40, 36),
+            24 => rect(area.right - 243, 11, 64, 36),
             23 => rect(area.right - 178, 11, 40, 36),
             _ => rect(area.right - 122, 11, 104, 36),
         };
@@ -1047,12 +1072,13 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             14 => rect(10, area.bottom - 169, layout::RAIL - 20, 44),
             4 => rect(10, area.bottom - 60, layout::RAIL - 20, 44),
             39 => rect(10, area.bottom - 120, layout::RAIL - 20, 44),
-            44 => rect(area.right - 409, 22, 116, 38),
-            45 => rect(area.right - 535, 22, 116, 38),
-            47 => rect(area.right - 283, 22, 116, 38),
-            48 => rect(area.right - 409, 22, 116, 38),
+            44 => rect(area.right - 398, 22, 86, 38),
+            45 => rect(area.right - 494, 22, 86, 38),
+            47 => rect(area.right - 312, 22, 144, 38),
+            48 => rect(area.right - 466, 22, 144, 38),
             5 => rect(area.right - 158, 22, 132, 38),
-            15 | 18 => rect(area.right - 283, 22, 116, 38),
+            18 if screen == Screen::Trash => rect(area.right - 158, 22, 132, 38),
+            15 | 18 => rect(area.right - 302, 22, 134, 38),
             19 => rect(area.right - 158, 22, 132, 38),
             16 => rect(layout::CONTENT, 193, 135, 38),
             20 => rect(area.right - 217, area.bottom - 43, 92, 32),
@@ -1189,6 +1215,17 @@ mod tests {
                 let button = button_rect(area, screen, false, id, 0);
                 assert!(button.left > panel.left && button.right < panel.right);
                 assert!(button.top > panel.top && button.bottom < panel.bottom);
+            }
+        }
+        for (screen, ids) in [
+            (Screen::Photos, &[45, 44, 18, 19][..]),
+            (Screen::Trash, &[48, 47, 18][..]),
+        ] {
+            let mut edge = layout::CONTENT;
+            for &id in ids {
+                let button = button_rect(area, screen, false, id, 0);
+                assert!(button.left > edge && button.bottom + 36 < layout::GRID_TOP);
+                edge = button.right;
             }
         }
     }

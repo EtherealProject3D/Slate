@@ -579,11 +579,16 @@ pub fn run() {
             custom_body_font
         };
         SendMessageW(status, WM_SETFONT, body_font as usize, 0);
+        let button_font = theme::ui_font(theme::BUTTON_FONT_HEIGHT, FW_NORMAL);
         let key_font = theme::ui_font(-22, FW_NORMAL);
         if !heading_font.is_null() {
             SendMessageW(title, WM_SETFONT, heading_font as usize, 0);
         }
         let flow = Flow::new(kind, control);
+        flow.set_text_fonts(
+            body_font,
+            if button_font.is_null() { body_font } else { button_font },
+        );
         if !key_font.is_null() {
             flow.set_key_font(key_font);
         }
@@ -655,6 +660,9 @@ pub fn run() {
         }
         if !custom_body_font.is_null() {
             DeleteObject(custom_body_font);
+        }
+        if !button_font.is_null() {
+            DeleteObject(button_font);
         }
         if !key_font.is_null() {
             DeleteObject(key_font);
