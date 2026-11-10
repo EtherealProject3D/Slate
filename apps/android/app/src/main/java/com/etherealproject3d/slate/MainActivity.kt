@@ -1,6 +1,9 @@
 package com.etherealproject3d.slate
 
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -9,6 +12,11 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.WindowManager
+import android.view.MotionEvent
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -16,11 +24,14 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -29,6 +40,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -65,7 +77,17 @@ internal class PhotoImports : ViewModel() {
     var imported = 0
     var skipped = 0
     var lastError: String? = null
+    var album: String? = null
 }
+
+private data class LibraryData(
+    val photos: List<String> = emptyList(),
+    val trash: List<String> = emptyList(),
+    val albums: List<String> = emptyList(),
+    val membership: Map<String, Int> = emptyMap(),
+)
+
+private enum class LibraryAction { NewAlbum, DeleteAlbum, Move, Delete, Restore, DeleteForever, Export, PhotoMenu }
 
 class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
@@ -84,6 +106,24 @@ class MainActivity : ComponentActivity() {
     private var recoveryOutput by mutableStateOf("")
     private var status by mutableStateOf("Checking this device for a vault…")
     private var ids by mutableStateOf(emptyList<String>())
+    private var library by mutableStateOf(LibraryData())
+    private var page by mutableStateOf(LibraryPage.Albums)
+    private var albumIndex by mutableStateOf<Int?>(null)
+    private var selecting by mutableStateOf(false)
+    private var selected by mutableStateOf(emptySet<String>())
+    private var action by mutableStateOf<LibraryAction?>(null)
+    private var actionIds by mutableStateOf(emptyList<String>())
+    private var timeout by mutableIntStateOf(5)
+    private var lastTouch = 0L
+    private var externalFlow = false
+    private var closing = false
+    private var exportId: String? = null
+    private var exportUri: Uri? = null
+    private val screenOff = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) closeSlate()
+        }
+    }
     private var openedPhoto by mutableStateOf<DecodedPhoto?>(null)
     private var openedId by mutableStateOf<String?>(null)
     private val unreadablePhotos = mutableSetOf<String>()
@@ -95,6 +135,7 @@ class MainActivity : ComponentActivity() {
                        data: ByteArray = byteArrayOf(), name: String = ""): ByteArray =
         CoreBridge.call(op, root.absolutePath, pass, device, data, name)
     private val picker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_IMPORT_BATCH)) { uris ->
+        externalFlow = false
         if (uris.isNotEmpty() && imports.pending.isEmpty()) {
             val selected = uris.distinct()
             imports.imported = 0
@@ -106,6 +147,134 @@ class MainActivity : ComponentActivity() {
             }
             status = pendingImportMessage()
             importPendingPhoto()
+        }
+    }
+    private val exportJpeg = registerForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg"), ::queueExport)
+    private val exportPng = registerForActivityResult(ActivityResultContracts.CreateDocument("image/png"), ::queueExport)
+
+    private fun readLibrary(purgeTrash: Boolean = false): LibraryData {
+        if (purgeTrash) native(21)
+        val photos = native(4).toString(Charsets.UTF_8).lineSequence().filter(String::isNotEmpty).toList()
+        val trash = native(15).toString(Charsets.UTF_8).lineSequence().filter(String::isNotEmpty).toList()
+        val albums = mutableListOf<String>()
+        val membership = mutableMapOf<String, Int>()
+        val raw = native(11)
+        try {
+            for (line in raw.toString(Charsets.UTF_8).lineSequence()) {
+                val fields = line.split('\t', limit = 3)
+                if (fields.size == 2 && fields[0] == "A") albums.add(fields[1])
+                if (fields.size == 3 && fields[0] == "P") membership[fields[1]] = fields[2].toInt()
+            }
+        } finally { raw.fill(0) }
+        return LibraryData(photos, trash, albums, membership)
+    }
+
+    private fun applyLibrary(data: LibraryData) {
+        library = data
+        ids = when (page) {
+            LibraryPage.Trash -> data.trash
+            LibraryPage.Albums -> data.photos.filter { data.membership[it] == albumIndex?.takeIf { index -> index >= 0 } }
+            else -> data.photos
+        }
+    }
+
+    private fun navigate(target: LibraryPage) {
+        if (busy) return
+        page = target
+        albumIndex = null
+        clearPhoto()
+        selecting = false
+        selected = emptySet()
+        action = null
+        applyLibrary(library)
+    }
+
+    private fun libraryOperation(message: String, operation: () -> Unit) {
+        if (busy) return
+        busy = true
+        val token = epoch.get()
+        worker.execute {
+            if (token != epoch.get()) return@execute
+            val result = runCatching { operation(); readLibrary() }
+            val active = result.isSuccess || runCatching { native(7).firstOrNull() == 1.toByte() }.getOrDefault(false)
+            runOnUiThread {
+                if (token != epoch.get()) return@runOnUiThread
+                busy = false
+                if (!active) lock()
+                result.onSuccess { data ->
+                    applyLibrary(data)
+                    val currentPhoto = openedId
+                    if (currentPhoto != null && currentPhoto !in ids) clearPhoto()
+                    selected = emptySet()
+                    selecting = false
+                    status = message
+                }.onFailure { status = it.message ?: "The vault operation could not finish." }
+            }
+        }
+    }
+
+    private fun startExport(id: String) {
+        if (busy) return
+        busy = true
+        val token = epoch.get()
+        worker.execute {
+            if (token != epoch.get()) return@execute
+            val result = runCatching {
+                val bytes = native(5, name = id)
+                try { bytes.firstOrNull() == 0x89.toByte() } finally { bytes.fill(0) }
+            }
+            runOnUiThread {
+                if (token != epoch.get()) return@runOnUiThread
+                busy = false
+                result.onSuccess { png ->
+                    exportId = id
+                    externalFlow = true
+                    if (png) exportPng.launch("Slate photo.png") else exportJpeg.launch("Slate photo.jpg")
+                }.onFailure { lock(); status = "Slate couldn’t read the original photo." }
+            }
+        }
+    }
+
+    private fun queueExport(uri: Uri?) {
+        externalFlow = false
+        if (uri == null || exportId == null) {
+            exportId = null
+            return
+        }
+        exportUri = uri
+        status = "Unlock Slate to export the original."
+        finishExport()
+    }
+
+    private fun finishExport() {
+        if (!resumed || !unlocked || busy) return
+        val id = exportId ?: return
+        val uri = exportUri ?: return
+        exportId = null
+        exportUri = null
+        busy = true
+        val token = epoch.get()
+        worker.execute {
+            if (token != epoch.get()) return@execute
+            val result = runCatching {
+                val bytes = native(5, name = id)
+                try {
+                    val stream = contentResolver.openOutputStream(uri, "wt") ?: error("Could not open the export destination.")
+                    stream.use { output ->
+                        for (start in bytes.indices step 65_536) {
+                            check(token == epoch.get()) { "Slate closed during export." }
+                            output.write(bytes, start, minOf(65_536, bytes.size - start))
+                        }
+                    }
+                } finally { bytes.fill(0) }
+            }
+            if (result.isFailure) runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, uri) }
+            runOnUiThread {
+                if (token == epoch.get()) {
+                    busy = false
+                    status = if (result.isSuccess) "Original photo exported." else "Slate couldn’t finish exporting the photo."
+                }
+            }
         }
     }
 
@@ -133,7 +302,8 @@ class MainActivity : ComponentActivity() {
     private fun lock() {
         epoch.incrementAndGet(); unlocked = false
         pass = ""; confirmation = ""; recovering = false; recoveryInput = ""; recoveryOutput = ""
-        ids = emptyList(); clearPhoto(); busy = false
+        ids = emptyList(); library = LibraryData(); selected = emptySet(); selecting = false; action = null; actionIds = emptyList()
+        clearPhoto(); busy = false
         status = if (imports.pending.isEmpty()) "Vault locked." else pendingImportMessage()
         worker.execute { runCatching { native(6) } }
     }
@@ -163,57 +333,35 @@ class MainActivity : ComponentActivity() {
                 .forEach { releasePhoto(it.uri) }
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        timeout = getPreferences(MODE_PRIVATE).getInt("autoLockMinutes", 5)
+        val savedRetry = getPreferences(MODE_PRIVATE).getLong("pinRetryAt", 0)
+        val now = SystemClock.elapsedRealtime()
+        retryAt = savedRetry.coerceAtMost(now + 30_000)
+        failedPins = getPreferences(MODE_PRIVATE).getInt("failedPins", 0)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_EXPORTED)
+        enterFullscreen()
         handler.post(timer)
         setContent {
             MaterialTheme(colorScheme = SlateColors) {
                 Surface(Modifier.fillMaxSize()) {
-                    val content = Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(24.dp)
-                    Column(if (unlocked) content.fillMaxSize() else content.verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("Slate", style = MaterialTheme.typography.headlineLarge)
-                        Text(status)
-                        if (!unlocked) {
-                            if (kind in listOf(VaultKind.New, VaultKind.Pin, VaultKind.Passphrase)) {
-                                UnlockForm()
-                            } else if (kind == VaultKind.Unavailable) {
-                                Button(onClick = { readVaultKind() }) { Text("Check vault again") }
-                            }
-                        } else {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = {
-                                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                                }, enabled = !busy && imports.pending.isEmpty()) { Text("Import photos") }
-                                OutlinedButton(onClick = { lock() }) { Text("Lock") }
-                            }
-                            if (recoveryOutput.isNotEmpty()) {
-                                Text("Save this recovery key somewhere safe and separate. It disappears when locked.")
-                                SelectionContainer { Text(recoveryOutput) }
-                            }
-                            val photo = openedPhoto
-                            val photoId = openedId
-                            if (photo != null && photoId != null) {
-                                BackHandler { if (!busy) clearPhoto() }
-                                key(photoId) {
-                                    PhotoViewer(photo, ids.indexOf(photoId), ids.size, busy, Modifier.weight(1f),
-                                        onBack = { clearPhoto() }, onBrowse = { step ->
-                                            val index = ids.indexOf(photoId)
-                                            if (index >= 0) ids.getOrNull(index + step)?.let(::view)
-                                        })
+                    if (unlocked) {
+                        LibraryLayout(page, ::navigate, ::lock) { Library() }
+                    } else {
+                        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(20.dp),
+                            contentAlignment = Alignment.Center) {
+                            Column(Modifier.widthIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                if (kind != VaultKind.Pin || recovering) Text(status)
+                                if (kind in listOf(VaultKind.New, VaultKind.Pin, VaultKind.Passphrase)) {
+                                    UnlockForm()
+                                } else if (kind == VaultKind.Unavailable) {
+                                    Button(onClick = { readVaultKind() }) { Text("Check vault again") }
                                 }
-                            } else if (ids.isEmpty()) {
-                                Text("No photos yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            } else {
-                                LazyVerticalGrid(
-                                    columns = GridCells.Adaptive(minSize = 112.dp),
-                                    modifier = Modifier.weight(1f),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    itemsIndexed(ids, key = { _, id -> id }) { index, id -> PhotoTile(id, index + 1) }
-                                }
+                                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                             }
                         }
-                        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
                 }
             }
@@ -221,10 +369,222 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun PhotoTile(id: String, number: Int) {
+    private fun ColumnScope.Library() {
+        val album = albumIndex
+        val inTrash = page == LibraryPage.Trash
+        val inAlbums = page == LibraryPage.Albums && album == null
+        val photo = openedPhoto
+        val photoId = openedId
+        val title = if (page == LibraryPage.Albums && album != null) library.albums.getOrNull(album) ?: "Main Album" else page.label
+        BackHandler(enabled = photo == null && (selecting || !inAlbums)) {
+            if (!busy) {
+                if (selecting) { selecting = false; selected = emptySet() }
+                else navigate(LibraryPage.Albums)
+            }
+        }
+        Text(title, style = MaterialTheme.typography.headlineMedium)
+        Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (recoveryOutput.isNotEmpty()) {
+            Text("Save your recovery key somewhere safe and separate.")
+            SelectionContainer { Text(recoveryOutput) }
+            TextButton(onClick = { recoveryOutput = "" }) { Text("Hide recovery key") }
+        }
+        if (photo != null && photoId != null) {
+            BackHandler { if (!busy) clearPhoto() }
+            val index = ids.indexOf(photoId)
+            key(photoId) {
+                val previous = ViewerNeighbor(ids.getOrNull(index - 1))
+                val next = ViewerNeighbor(ids.getOrNull(index + 1))
+                PhotoViewer(photo, index, ids.size, busy, Modifier.weight(1f),
+                    previous = previous, next = next,
+                    onBack = ::clearPhoto,
+                    onBrowse = { step -> ids.getOrNull(index + step)?.let(::view) },
+                    onActions = { openAction(LibraryAction.PhotoMenu, listOf(photoId)) })
+            }
+        } else if (page == LibraryPage.Settings) {
+            OutlinedCard(Modifier.widthIn(max = 520.dp).fillMaxWidth()) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Security", style = MaterialTheme.typography.titleLarge)
+                    Text("Automatic lock")
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (minutes in listOf(1, 5, 15, 0)) {
+                            FilterChip(selected = timeout == minutes, enabled = !busy,
+                                onClick = {
+                                    timeout = minutes
+                                    getPreferences(MODE_PRIVATE).edit().putInt("autoLockMinutes", minutes).apply()
+                                    libraryOperation("Security settings saved.") { native(20, name = minutes.toString()) }
+                                }, label = { Text(if (minutes == 0) "Off" else "$minutes min") })
+                        }
+                    }
+                    HorizontalDivider()
+                    Text("Lock and close when you leave Slate or lock the screen.")
+                }
+            }
+        } else {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!inTrash) {
+                    Button(enabled = !busy && imports.pending.isEmpty(), onClick = {
+                        imports.album = if (page == LibraryPage.Albums && album != null) library.albums.getOrNull(album) else null
+                        externalFlow = true
+                        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }) { Text("+ Add photos") }
+                }
+                if (inAlbums) {
+                    OutlinedButton(onClick = { openAction(LibraryAction.NewAlbum) }, enabled = !busy) { Text("New album") }
+                } else {
+                    if (album != null) OutlinedButton(onClick = { navigate(LibraryPage.Albums) }, enabled = !busy) { Text("Back to albums") }
+                    if (album != null && album >= 0 && ids.isEmpty()) {
+                        OutlinedButton(onClick = { openAction(LibraryAction.DeleteAlbum) }, enabled = !busy) { Text("Delete album") }
+                    }
+                    if (ids.isNotEmpty()) OutlinedButton(enabled = !busy, onClick = {
+                        selecting = !selecting
+                        selected = emptySet()
+                    }) { Text(if (selecting) "Cancel selection" else "Select photos") }
+                    if (selected.isNotEmpty()) {
+                        OutlinedButton(onClick = { openAction(if (inTrash) LibraryAction.Restore else LibraryAction.Move, selected.toList()) }, enabled = !busy) {
+                            Text(if (inTrash) "Restore" else "Move to album")
+                        }
+                        OutlinedButton(onClick = { openAction(if (inTrash) LibraryAction.DeleteForever else LibraryAction.Delete, selected.toList()) }, enabled = !busy) {
+                            Text(if (inTrash) "Delete forever" else "Delete")
+                        }
+                    }
+                }
+            }
+            if (inAlbums || ids.isNotEmpty()) {
+                LazyVerticalGrid(columns = GridCells.Adaptive(if (inAlbums) 150.dp else 112.dp), modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (inAlbums) {
+                        items(library.albums.size + 1) { position ->
+                            val index = position - 1
+                            val name = library.albums.getOrNull(index) ?: "Main Album"
+                            val photos = library.photos.filter { library.membership[it] == index.takeIf { it >= 0 } }
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (photos.isNotEmpty()) PhotoTile(photos.first(), name, { openAlbum(index) })
+                                else OutlinedCard(onClick = { openAlbum(index) }, enabled = !busy, modifier = Modifier.aspectRatio(1f)) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Empty album") }
+                                }
+                                Text(name, style = MaterialTheme.typography.titleMedium)
+                                Text(if (photos.size == 1) "1 photo" else "${photos.size} photos", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    } else itemsIndexed(ids, key = { _, id -> id }) { index, id ->
+                        PhotoTile(id, "Photo ${index + 1}", onClick = {
+                            if (selecting) selected = if (id in selected) selected - id else selected + id
+                            else view(id)
+                        }, onLongClick = { openAction(LibraryAction.PhotoMenu, listOf(id)) })
+                    }
+                }
+            } else {
+                Text(if (inTrash) "Trash is empty." else "No photos yet.")
+            }
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        action?.let { LibraryDialog(it, inTrash) }
+    }
+
+    @Composable
+    private fun ViewerNeighbor(id: String?): DecodedPhoto? {
+        var preview by remember(id) { mutableStateOf<DecodedPhoto?>(null) }
+        DisposableEffect(id) {
+            val disposed = AtomicBoolean(false)
+            if (id != null && id !in unreadablePhotos) loadPhoto(id, 1280, disposed) { preview = it }
+            onDispose { disposed.set(true); preview?.wipe() }
+        }
+        return preview
+    }
+
+    private fun openAlbum(index: Int) {
+        if (busy) return
+        albumIndex = index
+        applyLibrary(library)
+    }
+
+    private fun openAction(next: LibraryAction, photos: List<String> = emptyList()) {
+        actionIds = photos
+        action = next
+    }
+
+    @Composable
+    private fun LibraryDialog(current: LibraryAction, inTrash: Boolean) {
+        val photos = actionIds
+        var name by remember(current) { mutableStateOf("") }
+        val title = when (current) {
+            LibraryAction.NewAlbum -> "New album"
+            LibraryAction.DeleteAlbum -> "Delete empty album?"
+            LibraryAction.Move -> "Move to album"
+            LibraryAction.Delete -> "Delete ${if (photos.size == 1) "photo" else "photos"}?"
+            LibraryAction.Restore -> "Restore ${if (photos.size == 1) "photo" else "photos"}?"
+            LibraryAction.DeleteForever -> "Delete forever?"
+            LibraryAction.Export -> "Export original?"
+            LibraryAction.PhotoMenu -> "Photo actions"
+        }
+        fun move(destination: String) {
+            action = null
+            libraryOperation("Photos moved.") { native(14, name = destination, data = photos.joinToString("\n").toByteArray()) }
+        }
+        AlertDialog(onDismissRequest = { action = null }, title = { Text(title) }, text = {
+            when (current) {
+                LibraryAction.NewAlbum -> OutlinedTextField(name, { name = it }, label = { Text("Album name") }, singleLine = true)
+                LibraryAction.Move -> Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
+                    TextButton(onClick = { move("") }) { Text("Main Album") }
+                    library.albums.forEach { destination -> TextButton(onClick = { move(destination) }) { Text(destination) } }
+                }
+                LibraryAction.PhotoMenu -> Column {
+                    if (!inTrash) {
+                        TextButton(onClick = { action = LibraryAction.Export }) { Text("Export original…") }
+                        TextButton(onClick = { action = LibraryAction.Move }) { Text("Move to album") }
+                    } else TextButton(onClick = { action = LibraryAction.Restore }) { Text("Restore") }
+                    TextButton(onClick = { action = if (inTrash) LibraryAction.DeleteForever else LibraryAction.Delete }) {
+                        Text(if (inTrash) "Delete forever" else "Delete")
+                    }
+                }
+                LibraryAction.DeleteAlbum -> Text("Remove this empty album from Slate.")
+                LibraryAction.Delete -> Text("The selected photos will move to Trash for up to 30 days.")
+                LibraryAction.Restore -> Text("Return the selected photos to the library.")
+                LibraryAction.DeleteForever -> Text("Permanently remove the selected photos from this vault.")
+                LibraryAction.Export -> Text("The exported copy will be outside Slate and unencrypted.")
+            }
+        }, confirmButton = {
+            if (current != LibraryAction.PhotoMenu && current != LibraryAction.Move) {
+                TextButton(enabled = current != LibraryAction.NewAlbum || name.isNotBlank(), onClick = {
+                    action = null
+                    when (current) {
+                        LibraryAction.NewAlbum -> { val albumName = name; libraryOperation("Album created.") { native(12, name = albumName) } }
+                        LibraryAction.DeleteAlbum -> library.albums.getOrNull(albumIndex ?: -1)?.let { albumName ->
+                            albumIndex = null
+                            libraryOperation("Album deleted.") { native(13, name = albumName) }
+                        }
+                        LibraryAction.Delete -> changePhotos(photos, 17, "Moved to Trash.")
+                        LibraryAction.Restore -> changePhotos(photos, 18, "Photos restored.")
+                        LibraryAction.DeleteForever -> changePhotos(photos, 19, "Photos permanently deleted.")
+                        LibraryAction.Export -> photos.firstOrNull()?.let(::startExport)
+                        else -> Unit
+                    }
+                }) { Text(when (current) {
+                    LibraryAction.NewAlbum -> "Create"
+                    LibraryAction.Restore -> "Restore"
+                    LibraryAction.Export -> "Export"
+                    else -> "Delete"
+                }) }
+            }
+        }, dismissButton = { TextButton(onClick = { action = null }) { Text("Cancel") } })
+    }
+
+    private fun changePhotos(photos: List<String>, op: Int, message: String) {
+        val token = epoch.get()
+        libraryOperation(message) {
+            for (id in photos) {
+                if (token != epoch.get()) break
+                native(op, name = id)
+            }
+        }
+    }
+
+    @Composable
+    private fun PhotoTile(id: String, label: String, onClick: () -> Unit, onLongClick: (() -> Unit)? = null) {
         var thumbnail by remember(id) { mutableStateOf<Bitmap?>(null) }
         var unavailable by remember(id) { mutableStateOf(false) }
-        DisposableEffect(id) {
+        DisposableEffect(id, page) {
             val disposed = AtomicBoolean(false)
             if (id in unreadablePhotos) {
                 unavailable = true
@@ -240,14 +600,25 @@ class MainActivity : ComponentActivity() {
                 thumbnail?.recycle()
             }
         }
-        ElevatedCard(onClick = { view(id) }, enabled = !busy && !unavailable, modifier = Modifier.aspectRatio(1f)) {
-            val photo = thumbnail
-            if (photo != null) {
-                Image(photo.asImageBitmap(), "Photo $number", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            } else {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(if (unavailable) "Preview unavailable" else "Loading photo $number…",
-                        modifier = Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
+        Surface(
+            Modifier.aspectRatio(1f).clip(RoundedCornerShape(12.dp))
+                .combinedClickable(enabled = !busy, onClick = onClick, onLongClick = onLongClick),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                val photo = thumbnail
+                if (photo != null) {
+                    Image(photo.asImageBitmap(), label, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                } else {
+                    Text(if (unavailable) "Preview unavailable" else "Loading preview",
+                        modifier = Modifier.align(Alignment.Center).padding(8.dp),
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                if (id in selected) {
+                    Surface(Modifier.align(Alignment.TopEnd).padding(8.dp), shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer) {
+                        Text("\u2713", Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                    }
                 }
             }
         }
@@ -255,6 +626,19 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun UnlockForm() {
+        if (kind == VaultKind.Pin && !recovering) {
+            PinPad(pass.length, !busy && retrySeconds == 0,
+                if (retrySeconds > 0) "Try again in ${retrySeconds}s" else status,
+                onDigit = { digit ->
+                    if (!busy && retrySeconds == 0 && pass.length < 4) {
+                        pass += digit
+                        if (pass.length == 4) authenticate(CoreBridge.UNLOCK)
+                    }
+                },
+                onBackspace = { pass = pass.dropLast(1) },
+                onRecover = { pass = ""; recovering = true })
+            return
+        }
         val creating = kind == VaultKind.New
         val settingPin = creating || recovering
         val pin = settingPin || kind == VaultKind.Pin
@@ -359,6 +743,7 @@ class MainActivity : ComponentActivity() {
         val pinAttempt = op == CoreBridge.UNLOCK && kind == VaultKind.Pin
         val password = pass.toByteArray(Charsets.UTF_8)
         val recovery = recoveryInput.toByteArray(Charsets.UTF_8)
+        val lockMinutes = timeout
         pass = ""; confirmation = ""; recoveryInput = ""; busy = true
         worker.execute {
             var key: ByteArray? = null
@@ -369,14 +754,17 @@ class MainActivity : ComponentActivity() {
                 key = DeviceSecret(root).readOrCreate(op != CoreBridge.UNLOCK, op == CoreBridge.RECOVER_TO_PIN)
                 result = native(op, password, key, recovery)
                 if (token != epoch.get()) { native(6); return@execute }
-                val listed = native(4).toString(Charsets.UTF_8).lines().filter { it.isNotEmpty() }
+                native(20, name = lockMinutes.toString())
+                val data = readLibrary(purgeTrash = true)
                 val output = result.toString(Charsets.UTF_8)
                 runOnUiThread {
                     if (token == epoch.get()) {
                         if (op != CoreBridge.UNLOCK) kind = VaultKind.Pin
                         failedPins = 0; retryAt = 0; retrySeconds = 0; recovering = false
-                        unlocked = true; ids = listed; recoveryOutput = output; busy = false
+                        savePinThrottle()
+                        unlocked = true; applyLibrary(data); recoveryOutput = output; busy = false
                         status = "Vault unlocked. Photos stay encrypted on this device."
+                        finishExport()
                         importPendingPhoto()
                     }
                 }
@@ -390,6 +778,7 @@ class MainActivity : ComponentActivity() {
                             retrySeconds = 30
                             failedPins = 0
                         }
+                        if (pinAttempt) savePinThrottle()
                         status = e.message ?: "Vault operation failed."
                         readVaultKind(updateStatus = false)
                     }
@@ -398,10 +787,15 @@ class MainActivity : ComponentActivity() {
             finally { password.fill(0); recovery.fill(0); key?.fill(0); result?.fill(0) }
         }
     }
+
+    private fun savePinThrottle() {
+        getPreferences(MODE_PRIVATE).edit().putInt("failedPins", failedPins).putLong("pinRetryAt", retryAt).apply()
+    }
     private fun importPhoto(uri: Uri) {
         val token = epoch.get(); busy = true
         val processed = imports.imported + imports.skipped
         status = "Importing photo ${processed + 1} of ${processed + imports.pending.size}…"
+        val destination = imports.album
         worker.execute {
             var bytes: ByteArray? = null
             var id: String? = null
@@ -416,6 +810,7 @@ class MainActivity : ComponentActivity() {
                     try {
                         var remaining = 20 * 1024 * 1024 + 1
                         while (remaining > 0) {
+                            if (token != epoch.get()) return@execute
                             val read = stream.read(chunk, 0, minOf(chunk.size, remaining))
                             if (read < 0) break
                             if (read == 0) continue
@@ -434,7 +829,9 @@ class MainActivity : ComponentActivity() {
                 }
                 if (token != epoch.get()) return@execute
                 vaultOperation = true
-                id = native(3, data = bytes, name = "Photo").toString(Charsets.UTF_8)
+                val importedId = native(3, data = bytes, name = "Photo").toString(Charsets.UTF_8)
+                id = importedId
+                if (destination != null && token == epoch.get()) native(14, name = destination, data = importedId.toByteArray())
                 vaultOperation = false
             } catch (e: Exception) {
                 if (token == epoch.get()) error = e.message ?: "Could not import the selected photo."
@@ -464,18 +861,19 @@ class MainActivity : ComponentActivity() {
             status = error ?: "Vault locked. Unlock Slate to continue importing."
             return
         }
-        if (id != null) ids = (ids + id).sorted()
         if (imports.pending.isNotEmpty()) {
             importPendingPhoto()
         } else {
-            status = "${imports.imported} imported · ${imports.skipped} skipped" +
+            val message = "${imports.imported} imported · ${imports.skipped} skipped" +
                 (imports.lastError?.let { ". $it" } ?: ".")
             if (imports.imported > 0) clearPhoto()
+            libraryOperation(message) { }
         }
     }
 
     private fun view(id: String) {
         if (busy) return
+        if (id in unreadablePhotos) { status = "Slate couldn’t display this photo."; return }
         busy = true
         loadPhoto(id, 2560) { photo ->
             busy = false
@@ -492,10 +890,11 @@ class MainActivity : ComponentActivity() {
 
     private fun loadPhoto(id: String, maxSide: Int, disposed: AtomicBoolean? = null, loaded: (DecodedPhoto?) -> Unit) {
         val token = epoch.get()
+        val readOp = if (page == LibraryPage.Trash) 16 else 5
         worker.execute {
             if (token != epoch.get() || token == failedReadEpoch || disposed?.get() == true) return@execute
             val bytes = try {
-                native(5, name = id)
+                native(readOp, name = id)
             } catch (e: Exception) {
                 // The native vault has already locked. Skip queued reads for this session.
                 failedReadEpoch = token
@@ -528,7 +927,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        enterFullscreen()
         importPendingPhoto()
+        finishExport()
     }
     override fun onPause() {
         resumed = false
@@ -542,8 +943,40 @@ class MainActivity : ComponentActivity() {
             imports.pending.filterNot { it == imports.active }.map(Uri::toString)
         ))
     }
-    override fun onStop() { lock(); super.onStop() }
+    private fun enterFullscreen() {
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private fun closeSlate() {
+        if (closing) return
+        closing = true
+        lock()
+        finishAndRemoveTask()
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (unlocked && event.actionMasked in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE)) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastTouch >= 500) {
+                lastTouch = now
+                val token = epoch.get()
+                worker.execute { if (token == epoch.get()) runCatching { native(22) } }
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun onStop() {
+        if (!closing) {
+            if (externalFlow) lock() else closeSlate()
+        }
+        super.onStop()
+    }
     override fun onDestroy() {
+        unregisterReceiver(screenOff)
         handler.removeCallbacks(timer)
         if (isFinishing) imports.pending.forEach(::releasePhoto)
         worker.shutdown()

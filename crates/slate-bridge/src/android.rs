@@ -5,6 +5,7 @@ use jni::{
 };
 use slate_core::{LocalVault, UnlockKind, VaultError};
 use std::{
+    fmt::Write,
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
@@ -122,6 +123,64 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                     Some(UnlockKind::Passphrase) => 1,
                     Some(UnlockKind::Pin) => 2,
                 }],
+                11 => {
+                    let catalog = local.albums()?;
+                    let mut output = String::new();
+                    for album in catalog.names() {
+                        let _ = writeln!(output, "A\t{album}");
+                    }
+                    for id in local.list()? {
+                        if let Some(index) = catalog.album_for(&id) {
+                            let _ = writeln!(output, "P\t{id}\t{index}");
+                        }
+                    }
+                    output.into_bytes()
+                }
+                12..=14 | 16..=20 => {
+                    let name: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    match op {
+                        12 => {
+                            local.add_album(&name)?;
+                        }
+                        13 => {
+                            local.delete_empty_album(&name)?;
+                        }
+                        14 => {
+                            let data = bytes(&env, &data, 330_000)?;
+                            let ids: Vec<String> = std::str::from_utf8(&data)
+                                .map_err(|_| VaultError::InvalidFormat)?
+                                .lines()
+                                .map(str::to_owned)
+                                .collect();
+                            if name.is_empty() {
+                                local.move_to_album(&ids, None)?;
+                            } else {
+                                local.move_to_named_album(&ids, &name)?;
+                            }
+                        }
+                        16 => return Ok(Zeroizing::new(local.read_trashed(&name)?.bytes.to_vec())),
+                        17 => local.trash_photo(&name)?,
+                        18 => local.restore_trashed_photo(&name)?,
+                        19 => local.permanently_delete_trashed(&name)?,
+                        20 => local
+                            .vault
+                            .set_timeout(name.parse().map_err(|_| VaultError::InvalidFormat)?),
+                        _ => unreachable!(),
+                    }
+                    Vec::new()
+                }
+                15 => local.recently_deleted()?.join("\n").into_bytes(),
+                21 => {
+                    local.purge_expired_trash()?;
+                    Vec::new()
+                }
+                22 => {
+                    local.vault.touch();
+                    Vec::new()
+                }
                 _ => return Err(VaultError::InvalidFormat),
             };
             Ok(Zeroizing::new(output))
@@ -140,8 +199,17 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
             }
         },
         error => {
-            // Any operation failure closes the active session.
-            close_session();
+            // Expected album validation failures can be corrected in the UI.
+            if !matches!(
+                &error,
+                Ok(Err(VaultError::InvalidAlbumName
+                    | VaultError::DuplicateAlbum
+                    | VaultError::AlbumLimit
+                    | VaultError::AlbumNotFound
+                    | VaultError::AlbumNotEmpty))
+            ) {
+                close_session();
+            }
             let message = match error {
                 Ok(Err(e)) => e.to_string(),
                 _ => "Vault operation failed.".to_owned(),

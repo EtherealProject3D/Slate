@@ -67,6 +67,23 @@ class VaultIntegrationTest {
             }
             assertNull(decodePhoto(byteArrayOf(1, 2, 3), 320))
             assertArrayEquals(byteArrayOf(1), call(fresh, 7))
+            call(fresh, 12, name = "Test album")
+            call(fresh, 14, data = photoId.toByteArray(), name = "Test album")
+            assertEquals("A\tTest album\nP\t$photoId\t0\n", call(fresh, 11).toString(Charsets.UTF_8))
+            try { call(fresh, 13, name = "Test album"); fail("Deleted a nonempty album") }
+            catch (_: IllegalStateException) { }
+            assertArrayEquals(byteArrayOf(1), call(fresh, 7))
+            call(fresh, 17, name = photoId)
+            assertEquals(photoId, call(fresh, 15).toString(Charsets.UTF_8))
+            assertArrayEquals(decrypted, call(fresh, 16, name = photoId))
+            call(fresh, 18, name = photoId)
+            assertArrayEquals(decrypted, call(fresh, 5, name = photoId))
+            assertEquals("A\tTest album\nP\t$photoId\t0\n", call(fresh, 11).toString(Charsets.UTF_8))
+            call(fresh, 17, name = photoId)
+            call(fresh, 19, name = photoId)
+            call(fresh, 13, name = "Test album")
+            assertEquals(0, call(fresh, 11).size)
+            assertEquals(0, call(fresh, 15).size)
             call(fresh, 6)
 
             legacyDevice = DeviceSecret(legacy).readOrCreate(true)
