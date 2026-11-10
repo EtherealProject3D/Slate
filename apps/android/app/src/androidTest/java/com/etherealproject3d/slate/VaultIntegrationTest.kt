@@ -58,10 +58,12 @@ class VaultIntegrationTest {
             for ((maxSide, expectedWidth) in listOf(320 to 256, 1600 to 1024)) {
                 val photo = requireNotNull(decodePhoto(decrypted, maxSide))
                 try {
-                    assertEquals(expectedWidth, photo.width)
-                    assertEquals(expectedWidth / 2, photo.height)
-                    assertEquals(0xff315c87.toInt(), photo.getPixel(0, 0))
-                } finally { photo.recycle() }
+                    assertEquals(2048, photo.width)
+                    assertEquals(1024, photo.height)
+                    assertEquals(expectedWidth, photo.bitmap.width)
+                    assertEquals(expectedWidth / 2, photo.bitmap.height)
+                    assertEquals(0xff315c87.toInt(), photo.bitmap.getPixel(0, 0))
+                } finally { photo.wipe() }
             }
             assertNull(decodePhoto(byteArrayOf(1, 2, 3), 320))
             assertArrayEquals(byteArrayOf(1), call(fresh, 7))

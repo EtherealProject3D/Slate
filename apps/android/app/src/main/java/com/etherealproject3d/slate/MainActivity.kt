@@ -84,7 +84,8 @@ class MainActivity : ComponentActivity() {
     private var recoveryOutput by mutableStateOf("")
     private var status by mutableStateOf("Checking this device for a vault…")
     private var ids by mutableStateOf(emptyList<String>())
-    private var bitmap by mutableStateOf<Bitmap?>(null)
+    private var openedPhoto by mutableStateOf<DecodedPhoto?>(null)
+    private var openedId by mutableStateOf<String?>(null)
     private val unreadablePhotos = mutableSetOf<String>()
     private var failedReadEpoch = -1L // Accessed only on the worker.
     private val imports by viewModels<PhotoImports>()
@@ -124,7 +125,11 @@ class MainActivity : ComponentActivity() {
         imports.active = uri
         importPhoto(uri)
     }
-    private fun clearPhoto() { bitmap?.eraseColor(0); bitmap?.recycle(); bitmap = null }
+    private fun clearPhoto() {
+        openedPhoto?.wipe()
+        openedPhoto = null
+        openedId = null
+    }
     private fun lock() {
         epoch.incrementAndGet(); unlocked = false
         pass = ""; confirmation = ""; recovering = false; recoveryInput = ""; recoveryOutput = ""
@@ -184,11 +189,17 @@ class MainActivity : ComponentActivity() {
                                 Text("Save this recovery key somewhere safe and separate. It disappears when locked.")
                                 SelectionContainer { Text(recoveryOutput) }
                             }
-                            val photo = bitmap
-                            if (photo != null) {
-                                BackHandler { clearPhoto() }
-                                OutlinedButton(onClick = { clearPhoto() }) { Text("Back to photos") }
-                                Image(photo.asImageBitmap(), "Unlocked photo", Modifier.fillMaxWidth().weight(1f))
+                            val photo = openedPhoto
+                            val photoId = openedId
+                            if (photo != null && photoId != null) {
+                                BackHandler { if (!busy) clearPhoto() }
+                                key(photoId) {
+                                    PhotoViewer(photo, ids.indexOf(photoId), ids.size, busy, Modifier.weight(1f),
+                                        onBack = { clearPhoto() }, onBrowse = { step ->
+                                            val index = ids.indexOf(photoId)
+                                            if (index >= 0) ids.getOrNull(index + step)?.let(::view)
+                                        })
+                                }
                             } else if (ids.isEmpty()) {
                                 Text("No photos yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             } else {
@@ -219,7 +230,7 @@ class MainActivity : ComponentActivity() {
                 unavailable = true
             } else {
                 loadPhoto(id, 320, disposed) { photo ->
-                    thumbnail = photo
+                    thumbnail = photo?.bitmap
                     unavailable = photo == null
                 }
             }
@@ -464,20 +475,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun view(id: String) {
+        if (busy) return
         busy = true
-        loadPhoto(id, 1600) { photo ->
+        loadPhoto(id, 2560) { photo ->
             busy = false
             if (photo == null) {
                 status = "Slate couldn’t display this photo. You can still open other photos."
             } else {
                 clearPhoto()
-                bitmap = photo
+                openedPhoto = photo
+                openedId = id
                 status = "Vault unlocked. Photos stay encrypted on this device."
             }
         }
     }
 
-    private fun loadPhoto(id: String, maxSide: Int, disposed: AtomicBoolean? = null, loaded: (Bitmap?) -> Unit) {
+    private fun loadPhoto(id: String, maxSide: Int, disposed: AtomicBoolean? = null, loaded: (DecodedPhoto?) -> Unit) {
         val token = epoch.get()
         worker.execute {
             if (token != epoch.get() || token == failedReadEpoch || disposed?.get() == true) return@execute
@@ -504,7 +517,7 @@ class MainActivity : ComponentActivity() {
             }
             runOnUiThread {
                 if (token == epoch.get() && disposed?.get() != true) loaded(photo)
-                else { photo?.eraseColor(0); photo?.recycle() }
+                else photo?.wipe()
             }
         }
     }
@@ -538,7 +551,14 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-internal fun decodePhoto(bytes: ByteArray, maxSide: Int): Bitmap? {
+internal class DecodedPhoto(val bitmap: Bitmap, val width: Int, val height: Int) {
+    fun wipe() {
+        bitmap.eraseColor(0)
+        bitmap.recycle()
+    }
+}
+
+internal fun decodePhoto(bytes: ByteArray, maxSide: Int): DecodedPhoto? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth !in 1..8192 || bounds.outHeight !in 1..8192 ||
@@ -549,7 +569,8 @@ internal fun decodePhoto(bytes: ByteArray, maxSide: Int): Bitmap? {
         inSampleSize = 1
         while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize > maxSide) inSampleSize *= 2
     }
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+    return DecodedPhoto(bitmap, bounds.outWidth, bounds.outHeight)
 }
 
 private class WipingOutput : java.io.ByteArrayOutputStream() {
