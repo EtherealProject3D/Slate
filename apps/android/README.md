@@ -27,7 +27,21 @@ Use **Import photos** to select up to 50 images in Android’s photo picker. If 
 locks while the picker is open, enter your PIN and tap the keypad’s check button
 to unlock and finish the import.
 Only JPEG/PNG up to 20 MiB and 32 million pixels are accepted. Originals are kept.
-No network/media permission or cloud adapter exists.
+
+### Google Drive on Slate Tablet
+
+Enable the Google Drive API in the Google Cloud project used by Slate. Under
+Google Auth Platform, create an **Android** OAuth client for the package
+`com.etherealproject3d.valt.tablet`. For the signed Slate Tablet test APK, use
+SHA-1 `C4:81:C5:B6:7A:5D:B8:15:58:C0:FF:4B:35:A8:82:C6:2F:64:B4:94`.
+If the OAuth consent screen is in Testing, add the Google account as a test user.
+Use the fingerprint of the installed build if signing it with a different key.
+
+In Slate, open **Google Drive**, connect the account, and choose an accessible
+**Slate Vault** folder or create one. Unlock again if Android’s consent screen
+backgrounds Slate. Drive receives only encrypted photo objects. Backup and restore
+work with the original vault keys. A separate Windows or Android vault cannot
+decrypt those copies just by connecting the same Google account.
 
 The CI `slate-android-preview` artifact builds **Slate Tablet** with its own
 application ID and vault. For tablet builds that can update each other, sign the

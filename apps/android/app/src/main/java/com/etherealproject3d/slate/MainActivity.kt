@@ -21,6 +21,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
@@ -49,8 +50,15 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
+import java.util.concurrent.PriorityBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -90,7 +98,8 @@ private data class LibraryData(
 private enum class LibraryAction { NewAlbum, DeleteAlbum, Move, Delete, Restore, DeleteForever, Export, PhotoMenu }
 
 class MainActivity : ComponentActivity() {
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = VaultWorker()
+    private val driveWorker = Executors.newSingleThreadExecutor()
     private val epoch = AtomicLong(0)
     private val handler = Handler(Looper.getMainLooper())
     private var unlocked by mutableStateOf(false)
@@ -126,6 +135,17 @@ class MainActivity : ComponentActivity() {
     }
     private var openedPhoto by mutableStateOf<DecodedPhoto?>(null)
     private var openedId by mutableStateOf<String?>(null)
+    private var viewerFullscreen by mutableStateOf(false)
+    private var driveClient: SlateDrive? = null
+    private var driveAccount by mutableStateOf<DriveAccount?>(null)
+    private var driveDestination by mutableStateOf<DriveDestination?>(null)
+    private var driveFolders by mutableStateOf(emptyList<DriveFolder>())
+    private var driveBackups by mutableStateOf(emptyList<DriveBackup>())
+    private var driveReady by mutableStateOf(false)
+    private var driveRefreshPending = false
+    private val neighborPreviews = mutableStateMapOf<String, DecodedPhoto>()
+    private val neighborRequests = mutableMapOf<String, AtomicBoolean>()
+    private var detailRequest: AtomicBoolean? = null
     private val unreadablePhotos = mutableSetOf<String>()
     private var failedReadEpoch = -1L // Accessed only on the worker.
     private val imports by viewModels<PhotoImports>()
@@ -151,6 +171,145 @@ class MainActivity : ComponentActivity() {
     }
     private val exportJpeg = registerForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg"), ::queueExport)
     private val exportPng = registerForActivityResult(ActivityResultContracts.CreateDocument("image/png"), ::queueExport)
+    private val googleConsent = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        externalFlow = false
+        if (closing) return@registerForActivityResult
+        busy = false
+        if (result.resultCode == RESULT_OK) {
+            runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(result.data).accessToken }
+                .onSuccess(::acceptDriveToken).onFailure { status = "Google authorization failed. Check Slate Tablet’s Google Cloud registration." }
+        } else status = "Google Drive connection canceled."
+    }
+
+    private fun connectDrive() {
+        if (busy) return
+        busy = true
+        val token = epoch.get()
+        val request = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/drive.file"))).build()
+        Identity.getAuthorizationClient(this).authorize(request).addOnSuccessListener { result ->
+            if (token != epoch.get() || closing) return@addOnSuccessListener
+            busy = false
+            val resolution = result.pendingIntent
+            if (result.hasResolution() && resolution != null) {
+                externalFlow = true
+                googleConsent.launch(IntentSenderRequest.Builder(resolution.intentSender).build())
+            } else acceptDriveToken(result.accessToken)
+        }.addOnFailureListener {
+            if (token == epoch.get() && !closing) {
+                busy = false
+                status = "Google couldn’t authorize Slate Tablet. Check Google Play services and the Android OAuth registration."
+            }
+        }
+    }
+
+    private fun acceptDriveToken(token: String?) {
+        if (token.isNullOrBlank()) { status = "Google returned no Drive access. Try connecting again."; return }
+        driveClient?.cancel()
+        driveClient = SlateDrive(token)
+        driveReady = false
+        driveBackups = emptyList()
+        driveRefreshPending = true
+        status = if (unlocked) "Connecting to Google Drive…" else "Unlock Slate to finish connecting to Google Drive."
+        finishDriveConnection()
+    }
+
+    private fun finishDriveConnection() {
+        if (!unlocked || !resumed || busy || !driveRefreshPending) return
+        driveRefreshPending = false
+        refreshDrive()
+    }
+
+    private fun refreshDrive() {
+        val saved = driveDestination
+        driveOperation({ client, _ ->
+            val account = client.account()
+            val folders = client.folders()
+            val folder = saved?.takeIf { it.account.id == account.id }?.folder
+                ?.let { savedFolder -> folders.firstOrNull { it.id == savedFolder.id } }
+            Triple(account, folders, folder?.let { client.backups(it) })
+        }) { (account, folders, backups) ->
+            driveAccount = account
+            driveFolders = folders
+            driveReady = backups != null
+            driveBackups = backups.orEmpty()
+            status = if (driveReady) "Google Drive backups refreshed." else "Choose a backup folder for ${account.label}."
+        }
+    }
+
+    private fun chooseDriveFolder(folder: DriveFolder?) {
+        val account = driveAccount ?: return
+        driveOperation({ client, _ ->
+            val destination = folder ?: client.createFolder()
+            destination to client.backups(destination)
+        }) { (destination, backups) ->
+            driveDestination = DriveDestination(account, destination)
+            getPreferences(MODE_PRIVATE).edit().putString("driveAccountId", account.id).putString("driveAccountLabel", account.label)
+                .putString("driveFolderId", destination.id).putString("driveFolderName", destination.name).apply()
+            driveFolders = (driveFolders + destination).distinctBy { it.id }
+            driveReady = true
+            driveBackups = backups
+            status = "Backup folder selected."
+        }
+    }
+
+    private fun backupPhotos(photoIds: List<String>) {
+        val folder = driveDestination?.folder ?: return
+        if (!driveReady || photoIds.isEmpty()) return
+        driveOperation({ client, token ->
+            val backups = client.backups(folder).groupBy { it.photoId }.toMutableMap()
+            var completed = 0
+            for (id in photoIds) {
+                val ciphertext = driveVaultCall(token) { native(23, name = id) }
+                val copy = client.upload(folder, id, ciphertext, backups[id].orEmpty())
+                backups[id] = listOf(copy)
+                completed++
+            }
+            completed to backups.values.flatten()
+        }) { (count, backups) ->
+            driveBackups = backups
+            status = "$count encrypted ${if (count == 1) "backup verified" else "backups verified"}."
+        }
+    }
+
+    private fun restoreDriveBackup(backup: DriveBackup) {
+        driveOperation({ client, token ->
+            val ciphertext = client.download(backup)
+            driveVaultCall(token) { native(24, data = ciphertext, name = backup.photoId).first().toInt() to readLibrary() }
+        }) { (result, data) ->
+            applyLibrary(data)
+            status = when (result) {
+                1 -> "Photo restored to this vault."
+                2 -> "This backup belongs to a different vault. Open it from the original vault."
+                3 -> "Slate couldn’t authenticate this backup."
+                else -> "This photo is already in the library or Trash."
+            }
+        }
+    }
+
+    private fun <T> driveVaultCall(token: Long, action: () -> T): T {
+        val task = FutureTask<T> {
+            check(token == epoch.get()) { "Slate locked during the Drive operation." }
+            action()
+        }
+        worker.execute { task.run() }
+        return task.get()
+    }
+
+    private fun <T> driveOperation(operation: (SlateDrive, Long) -> T, completed: (T) -> Unit) {
+        val client = driveClient ?: return
+        if (busy || !unlocked) return
+        busy = true
+        val token = epoch.get()
+        driveWorker.execute {
+            if (token != epoch.get()) return@execute
+            val result = runCatching { operation(client, token) }
+            runOnUiThread {
+                if (token != epoch.get()) return@runOnUiThread
+                busy = false
+                result.onSuccess(completed).onFailure { status = it.cause?.message ?: it.message ?: "The Drive operation could not finish." }
+            }
+        }
+    }
 
     private fun readLibrary(purgeTrash: Boolean = false): LibraryData {
         if (purgeTrash) native(21)
@@ -295,15 +454,29 @@ class MainActivity : ComponentActivity() {
         importPhoto(uri)
     }
     private fun clearPhoto() {
+        detailRequest?.set(true)
+        detailRequest = null
+        neighborRequests.values.forEach { it.set(true) }
+        neighborRequests.clear()
+        neighborPreviews.values.forEach { it.wipe() }
+        neighborPreviews.clear()
         openedPhoto?.wipe()
         openedPhoto = null
         openedId = null
+        viewerFullscreen = false
     }
     private fun lock() {
         epoch.incrementAndGet(); unlocked = false
         pass = ""; confirmation = ""; recovering = false; recoveryInput = ""; recoveryOutput = ""
         ids = emptyList(); library = LibraryData(); selected = emptySet(); selecting = false; action = null; actionIds = emptyList()
         clearPhoto(); busy = false
+        runCatching { driveClient?.cancel() }
+        driveClient = null
+        driveAccount = null
+        driveFolders = emptyList()
+        driveBackups = emptyList()
+        driveReady = false
+        driveRefreshPending = false
         status = if (imports.pending.isEmpty()) "Vault locked." else pendingImportMessage()
         worker.execute { runCatching { native(6) } }
     }
@@ -311,6 +484,7 @@ class MainActivity : ComponentActivity() {
         override fun run() {
             retrySeconds = ((retryAt - SystemClock.elapsedRealtime() + 999) / 1000).toInt().coerceAtLeast(0)
             importPendingPhoto()
+            finishDriveConnection()
             if (unlocked && !busy) {
                 val token = epoch.get()
                 worker.execute {
@@ -334,6 +508,13 @@ class MainActivity : ComponentActivity() {
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         timeout = getPreferences(MODE_PRIVATE).getInt("autoLockMinutes", 5)
+        val preferences = getPreferences(MODE_PRIVATE)
+        val accountId = preferences.getString("driveAccountId", null)
+        val folderId = preferences.getString("driveFolderId", null)
+        if (accountId != null && folderId != null) {
+            driveDestination = DriveDestination(DriveAccount(accountId, preferences.getString("driveAccountLabel", null) ?: "Google account"),
+                DriveFolder(folderId, preferences.getString("driveFolderName", null) ?: "Slate Vault"))
+        }
         val savedRetry = getPreferences(MODE_PRIVATE).getLong("pinRetryAt", 0)
         val now = SystemClock.elapsedRealtime()
         retryAt = savedRetry.coerceAtMost(now + 30_000)
@@ -346,7 +527,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = SlateColors) {
                 Surface(Modifier.fillMaxSize()) {
                     if (unlocked) {
-                        LibraryLayout(page, ::navigate, ::lock) { Library() }
+                        LibraryLayout(page, ::navigate, ::lock, viewerFullscreen) { Library() }
                     } else {
                         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(20.dp),
                             contentAlignment = Alignment.Center) {
@@ -382,25 +563,29 @@ class MainActivity : ComponentActivity() {
                 else navigate(LibraryPage.Albums)
             }
         }
-        Text(title, style = MaterialTheme.typography.headlineMedium)
-        Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (recoveryOutput.isNotEmpty()) {
+        if (!viewerFullscreen) Text(title, style = MaterialTheme.typography.headlineMedium)
+        if (!viewerFullscreen) Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (!viewerFullscreen && recoveryOutput.isNotEmpty()) {
             Text("Save your recovery key somewhere safe and separate.")
             SelectionContainer { Text(recoveryOutput) }
             TextButton(onClick = { recoveryOutput = "" }) { Text("Hide recovery key") }
         }
         if (photo != null && photoId != null) {
-            BackHandler { if (!busy) clearPhoto() }
+            BackHandler { if (viewerFullscreen) viewerFullscreen = false else if (!busy) clearPhoto() }
             val index = ids.indexOf(photoId)
             key(photoId) {
-                val previous = ViewerNeighbor(ids.getOrNull(index - 1))
-                val next = ViewerNeighbor(ids.getOrNull(index + 1))
+                val previous = ids.getOrNull(index - 1)
+                val next = ids.getOrNull(index + 1)
+                LaunchedEffect(previous, next) { prefetchNeighbors(listOfNotNull(previous, next)) }
                 PhotoViewer(photo, index, ids.size, busy, Modifier.weight(1f),
-                    previous = previous, next = next,
+                    previous = previous?.let { neighborPreviews[it] }, next = next?.let { neighborPreviews[it] },
                     onBack = ::clearPhoto,
-                    onBrowse = { step -> ids.getOrNull(index + step)?.let(::view) },
-                    onActions = { openAction(LibraryAction.PhotoMenu, listOf(photoId)) })
+                    onBrowse = { step -> ids.getOrNull(index + step)?.let(::view) ?: false },
+                    onActions = { openAction(LibraryAction.PhotoMenu, listOf(photoId)) },
+                    fullscreen = viewerFullscreen, onFullscreen = { viewerFullscreen = !viewerFullscreen })
             }
+        } else if (page == LibraryPage.Drive) {
+            DrivePanel()
         } else if (page == LibraryPage.Settings) {
             OutlinedCard(Modifier.widthIn(max = 520.dp).fillMaxWidth()) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -441,6 +626,7 @@ class MainActivity : ComponentActivity() {
                         selected = emptySet()
                     }) { Text(if (selecting) "Cancel selection" else "Select photos") }
                     if (selected.isNotEmpty()) {
+                        if (driveReady && !inTrash) OutlinedButton(onClick = { backupPhotos(selected.toList()) }, enabled = !busy) { Text("Back up selected") }
                         OutlinedButton(onClick = { openAction(if (inTrash) LibraryAction.Restore else LibraryAction.Move, selected.toList()) }, enabled = !busy) {
                             Text(if (inTrash) "Restore" else "Move to album")
                         }
@@ -478,19 +664,75 @@ class MainActivity : ComponentActivity() {
                 Text(if (inTrash) "Trash is empty." else "No photos yet.")
             }
         }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (busy && photo == null) LinearProgressIndicator(Modifier.fillMaxWidth())
         action?.let { LibraryDialog(it, inTrash) }
     }
 
     @Composable
-    private fun ViewerNeighbor(id: String?): DecodedPhoto? {
-        var preview by remember(id) { mutableStateOf<DecodedPhoto?>(null) }
-        DisposableEffect(id) {
-            val disposed = AtomicBoolean(false)
-            if (id != null && id !in unreadablePhotos) loadPhoto(id, 1280, disposed) { preview = it }
-            onDispose { disposed.set(true); preview?.wipe() }
+    private fun ColumnScope.DrivePanel() {
+        val saved = driveDestination
+        val account = driveAccount
+        val local = remember(library) { (library.photos + library.trash).toSet() }
+        val missing = remember(driveBackups, local) {
+            driveBackups.filter { it.photoId !in local }.groupBy { it.photoId }.values.mapNotNull { it.singleOrNull() }
         }
-        return preview
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(account?.label ?: "Connect Google Drive", style = MaterialTheme.typography.titleLarge)
+                    Text("Slate uploads encrypted photos. Restoring requires the vault that encrypted them.")
+                    if (saved != null) Text("Saved destination · ${saved.account.label} / ${saved.folder.name}")
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = ::connectDrive, enabled = !busy) {
+                            Text(if (account == null) "Connect Google Drive" else "Reconnect")
+                        }
+                        if (account != null) OutlinedButton(onClick = ::refreshDrive, enabled = !busy) { Text("Refresh") }
+                        if (driveReady) OutlinedButton(onClick = { backupPhotos(library.photos) }, enabled = !busy && library.photos.isNotEmpty()) {
+                            Text("Back up library")
+                        }
+                    }
+                }
+            }
+            if (account != null) {
+                Text("Backup destination", style = MaterialTheme.typography.titleMedium)
+                driveFolders.forEach { folder ->
+                    val current = driveReady && folder.id == saved?.folder?.id
+                    OutlinedButton(onClick = { chooseDriveFolder(folder) }, enabled = !busy && !current) {
+                        Text(if (current) "${folder.name} · Selected" else "${folder.name} · ${folder.id.takeLast(6)}")
+                    }
+                }
+                if (driveFolders.isEmpty()) Button(onClick = { chooseDriveFolder(null) }, enabled = !busy) { Text("Create Slate Vault folder") }
+            }
+            if (driveReady) {
+                Text("Restore from Drive", style = MaterialTheme.typography.titleMedium)
+                if (missing.isEmpty()) Text("No additional backups found in this folder.")
+                else Text("${missing.size} backups are missing from the local library and Trash.")
+            }
+        }
+        if (driveReady && missing.isNotEmpty()) {
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(missing.size, key = { missing[it].fileId }) { index ->
+                    val backup = missing[index]
+                    OutlinedButton(onClick = { restoreDriveBackup(backup) }, enabled = !busy) {
+                        Text("Restore backup ${backup.photoId.take(8)}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun prefetchNeighbors(ids: List<String>) {
+        (neighborRequests.keys - ids.toSet()).forEach { neighborRequests.remove(it)?.set(true) }
+        (neighborPreviews.keys - ids.toSet()).forEach { neighborPreviews.remove(it)?.wipe() }
+        for (id in ids) {
+            if (id in unreadablePhotos || id in neighborRequests || id in neighborPreviews) continue
+            val request = AtomicBoolean(false)
+            neighborRequests[id] = request
+            loadPhoto(id, 1280, request, priority = 1) { preview ->
+                neighborRequests.remove(id)
+                if (preview != null) neighborPreviews[id] = preview
+            }
+        }
     }
 
     private fun openAlbum(index: Int) {
@@ -532,6 +774,7 @@ class MainActivity : ComponentActivity() {
                 LibraryAction.PhotoMenu -> Column {
                     if (!inTrash) {
                         TextButton(onClick = { action = LibraryAction.Export }) { Text("Export original…") }
+                        if (driveReady) TextButton(onClick = { action = null; backupPhotos(photos) }) { Text("Back up to Google Drive") }
                         TextButton(onClick = { action = LibraryAction.Move }) { Text("Move to album") }
                     } else TextButton(onClick = { action = LibraryAction.Restore }) { Text("Restore") }
                     TextButton(onClick = { action = if (inTrash) LibraryAction.DeleteForever else LibraryAction.Delete }) {
@@ -589,7 +832,7 @@ class MainActivity : ComponentActivity() {
             if (id in unreadablePhotos) {
                 unavailable = true
             } else {
-                loadPhoto(id, 320, disposed) { photo ->
+                loadPhoto(id, 320, disposed, priority = 3) { photo ->
                     thumbnail = photo?.bitmap
                     unavailable = photo == null
                 }
@@ -618,6 +861,12 @@ class MainActivity : ComponentActivity() {
                     Surface(Modifier.align(Alignment.TopEnd).padding(8.dp), shape = RoundedCornerShape(8.dp),
                         color = MaterialTheme.colorScheme.primaryContainer) {
                         Text("\u2713", Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                    }
+                }
+                if (driveReady && driveBackups.any { it.photoId == id }) {
+                    Surface(Modifier.align(Alignment.BottomStart).padding(6.dp), shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer) {
+                        Text("Drive copy", Modifier.padding(horizontal = 6.dp, vertical = 3.dp), style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -871,27 +1120,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun view(id: String) {
-        if (busy) return
-        if (id in unreadablePhotos) { status = "Slate couldn’t display this photo."; return }
+    private fun view(id: String): Boolean {
+        if (busy) return false
+        if (id in unreadablePhotos) { status = "Slate couldn’t display this photo."; return false }
+        detailRequest?.set(true)
+        detailRequest = null
+        val preview = neighborPreviews.remove(id)
+        if (preview != null) {
+            showPhoto(id, preview)
+            val request = AtomicBoolean(false)
+            detailRequest = request
+            loadPhoto(id, 2560, request, priority = 2) { detail ->
+                if (detail != null) showPhoto(id, detail)
+            }
+            return true
+        }
         busy = true
         loadPhoto(id, 2560) { photo ->
             busy = false
             if (photo == null) {
                 status = "Slate couldn’t display this photo. You can still open other photos."
             } else {
-                clearPhoto()
-                openedPhoto = photo
-                openedId = id
-                status = "Vault unlocked. Photos stay encrypted on this device."
+                showPhoto(id, photo)
             }
         }
+        return true
     }
 
-    private fun loadPhoto(id: String, maxSide: Int, disposed: AtomicBoolean? = null, loaded: (DecodedPhoto?) -> Unit) {
+    private fun showPhoto(id: String, photo: DecodedPhoto) {
+        val old = openedPhoto
+        openedPhoto = photo
+        openedId = id
+        old?.wipe()
+        status = "Vault unlocked. Photos stay encrypted on this device."
+    }
+
+    private fun loadPhoto(id: String, maxSide: Int, disposed: AtomicBoolean? = null, priority: Int = 0, loaded: (DecodedPhoto?) -> Unit) {
         val token = epoch.get()
         val readOp = if (page == LibraryPage.Trash) 16 else 5
-        worker.execute {
+        worker.execute(priority) {
             if (token != epoch.get() || token == failedReadEpoch || disposed?.get() == true) return@execute
             val bytes = try {
                 native(readOp, name = id)
@@ -980,7 +1247,25 @@ class MainActivity : ComponentActivity() {
         handler.removeCallbacks(timer)
         if (isFinishing) imports.pending.forEach(::releasePhoto)
         worker.shutdown()
+        driveWorker.shutdownNow()
         super.onDestroy()
+    }
+}
+
+private class VaultWorker {
+    private val sequence = AtomicLong()
+    private val executor = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, PriorityBlockingQueue())
+
+    fun execute(priority: Int = 0, action: () -> Unit) {
+        executor.execute(VaultWork(priority, sequence.getAndIncrement(), action))
+    }
+
+    fun shutdown() = executor.shutdown()
+
+    private class VaultWork(val priority: Int, val order: Long, val action: () -> Unit) : Runnable, Comparable<VaultWork> {
+        override fun run() = action()
+        override fun compareTo(other: VaultWork): Int = if (priority == other.priority) order.compareTo(other.order)
+        else priority.compareTo(other.priority)
     }
 }
 

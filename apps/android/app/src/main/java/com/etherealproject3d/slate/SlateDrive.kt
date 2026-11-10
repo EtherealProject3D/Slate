@@ -1,0 +1,179 @@
+package com.etherealproject3d.slate
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.UUID
+
+private const val DRIVE_API = "https://www.googleapis.com/drive/v3"
+private const val DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
+private const val FOLDER_TYPE = "application/vnd.google-apps.folder"
+private const val MAX_BACKUP_BYTES = 20 * 1024 * 1024 + 1024
+private val driveId = Regex("[A-Za-z0-9_-]{1,256}")
+private val objectId = Regex("[a-f0-9]{32}")
+
+internal data class DriveAccount(val id: String, val label: String)
+internal data class DriveFolder(val id: String, val name: String)
+internal data class DriveBackup(val fileId: String, val photoId: String, val checksum: String)
+internal data class DriveDestination(val account: DriveAccount, val folder: DriveFolder)
+
+internal class SlateDrive(private val token: String) {
+    @Volatile private var cancelled = false
+    @Volatile private var active: HttpURLConnection? = null
+
+    fun cancel() {
+        cancelled = true
+        active?.disconnect()
+    }
+
+    fun account(): DriveAccount {
+        val user = json("$DRIVE_API/about", mapOf("fields" to "user(permissionId,emailAddress,displayName)")).getJSONObject("user")
+        val id = user.getString("permissionId")
+        check(id.isNotBlank()) { "Google Drive couldn’t identify this account." }
+        return DriveAccount(id, user.optString("emailAddress").ifBlank { user.optString("displayName", "Google account") })
+    }
+
+    fun folders(): List<DriveFolder> = list(
+        "trashed = false and mimeType = '$FOLDER_TYPE' and (name = 'Slate Vault' or appProperties has { key='slate-vault' and value='1' })",
+        "id,name",
+    ).mapNotNull { file ->
+        val id = file.optString("id")
+        if (driveId.matches(id)) DriveFolder(id, file.optString("name", "Slate Vault")) else null
+    }
+
+    fun createFolder(): DriveFolder {
+        val metadata = JSONObject().put("name", "Slate Vault").put("mimeType", FOLDER_TYPE)
+            .put("appProperties", JSONObject().put("slate-vault", "1"))
+        val folder = postJson("$DRIVE_API/files", mapOf("fields" to "id,name"), metadata)
+        val id = folder.getString("id")
+        check(driveId.matches(id)) { "Google Drive returned an invalid folder." }
+        return DriveFolder(id, folder.getString("name"))
+    }
+
+    fun backups(folder: DriveFolder): List<DriveBackup> {
+        require(driveId.matches(folder.id))
+        return list("trashed = false and '${folder.id}' in parents", "id,name,md5Checksum,appProperties")
+            .mapNotNull { file ->
+                val fileId = file.optString("id")
+                val name = file.optString("name")
+                val photoId = file.optJSONObject("appProperties")?.optString("slate-id")?.takeIf(String::isNotBlank)
+                    ?: name.removeSuffix(".vobj").takeIf { name.endsWith(".vobj") }
+                val checksum = file.optString("md5Checksum")
+                if (photoId != null && objectId.matches(photoId) && driveId.matches(fileId) && objectId.matches(checksum)) {
+                    DriveBackup(fileId, photoId, checksum)
+                } else null
+            }
+    }
+
+    fun upload(folder: DriveFolder, id: String, ciphertext: ByteArray, existing: List<DriveBackup>): DriveBackup {
+        require(driveId.matches(folder.id) && objectId.matches(id) && ciphertext.size <= MAX_BACKUP_BYTES)
+        val checksum = digest("MD5", ciphertext)
+        if (existing.isNotEmpty()) {
+            check(existing.size == 1 && existing[0].checksum == checksum) { "Drive already contains conflicting copies of this photo." }
+            return existing[0]
+        }
+        val metadata = JSONObject().put("name", "$id.vobj").put("parents", JSONArray().put(folder.id))
+            .put("mimeType", "application/octet-stream").put("appProperties", JSONObject()
+                .put("slate-id", id).put("slate-sha256", digest("SHA-256", ciphertext)))
+        val boundary = "slate${UUID.randomUUID()}"
+        val head = "--$boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n$metadata\r\n--$boundary\r\nContent-Type: application/octet-stream\r\n\r\n".toByteArray()
+        val tail = "\r\n--$boundary--\r\n".toByteArray()
+        val result = JSONObject(request(DRIVE_UPLOAD, mapOf("uploadType" to "multipart", "fields" to "id,md5Checksum"),
+            contentType = "multipart/related; boundary=$boundary", length = head.size + ciphertext.size + tail.size) {
+            it.write(head)
+            for (start in ciphertext.indices step 65_536) {
+                check(!cancelled)
+                it.write(ciphertext, start, minOf(65_536, ciphertext.size - start))
+            }
+            it.write(tail)
+        }.toString(Charsets.UTF_8))
+        val file = result.getString("id")
+        check(driveId.matches(file) && result.optString("md5Checksum") == checksum) { "Drive couldn’t verify the uploaded backup." }
+        return DriveBackup(file, id, checksum)
+    }
+
+    fun download(file: DriveBackup): ByteArray {
+        require(driveId.matches(file.fileId))
+        val bytes = request("$DRIVE_API/files/${file.fileId}", mapOf("alt" to "media"), limit = MAX_BACKUP_BYTES)
+        check(digest("MD5", bytes) == file.checksum) { "The downloaded backup did not match its Drive checksum." }
+        return bytes
+    }
+
+    private fun list(query: String, fields: String): List<JSONObject> {
+        val result = mutableListOf<JSONObject>()
+        var page = ""
+        do {
+            val params = mutableMapOf("q" to query, "pageSize" to "1000", "fields" to "nextPageToken,incompleteSearch,files($fields)")
+            if (page.isNotEmpty()) params["pageToken"] = page
+            val response = json("$DRIVE_API/files", params)
+            check(!response.optBoolean("incompleteSearch")) { "Google Drive returned an incomplete list." }
+            val files = response.optJSONArray("files") ?: JSONArray()
+            for (i in 0 until files.length()) result.add(files.getJSONObject(i))
+            val next = response.optString("nextPageToken")
+            check(result.size <= 10_000 && (next.isEmpty() || next != page)) { "Google Drive returned too many files." }
+            page = next
+        } while (page.isNotEmpty())
+        return result
+    }
+
+    private fun json(url: String, params: Map<String, String>) = JSONObject(request(url, params).toString(Charsets.UTF_8))
+
+    private fun postJson(url: String, params: Map<String, String>, body: JSONObject): JSONObject {
+        val bytes = body.toString().toByteArray()
+        return JSONObject(request(url, params, contentType = "application/json; charset=UTF-8", length = bytes.size) {
+            it.write(bytes)
+        }.toString(Charsets.UTF_8))
+    }
+
+    private fun request(url: String, params: Map<String, String>, limit: Int = 2 * 1024 * 1024,
+                        contentType: String? = null, length: Int = 0, write: ((OutputStream) -> Unit)? = null): ByteArray {
+        check(!cancelled)
+        val query = params.entries.joinToString("&") { (key, value) -> "$key=${URLEncoder.encode(value, "UTF-8")}" }
+        val connection = URL("$url?$query").openConnection() as HttpURLConnection
+        active = connection
+        try {
+            check(!cancelled)
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 15_000
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            if (write != null) {
+                connection.requestMethod = "POST"
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", contentType)
+                connection.setFixedLengthStreamingMode(length)
+                connection.outputStream.use(write)
+            }
+            val code = connection.responseCode
+            if (code !in 200..299) error(when (code) {
+                401 -> "Drive access expired. Reconnect to Google Drive."
+                403 -> "Google Drive refused access. Check the account, Drive API, and Android registration."
+                404 -> "Google Drive couldn’t find the selected folder or backup."
+                else -> "Google Drive could not complete the request (HTTP $code)."
+            })
+            return connection.inputStream.use { input ->
+                val output = ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                while (true) {
+                    check(!cancelled)
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    check(output.size() + read <= limit) { "Google Drive response exceeded Slate’s size limit." }
+                    output.write(buffer, 0, read)
+                }
+                output.toByteArray()
+            }
+        } finally {
+            active = null
+            connection.disconnect()
+        }
+    }
+
+    private fun digest(algorithm: String, bytes: ByteArray): String = MessageDigest.getInstance(algorithm)
+        .digest(bytes).joinToString("") { "%02x".format(it) }
+}

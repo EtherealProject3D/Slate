@@ -378,14 +378,19 @@ impl Vault {
         prefix.extend(content);
         Ok(EncryptedObject { envelope: prefix })
     }
-    pub fn decrypt(&mut self, blob: &[u8]) -> Result<Photo> {
+    /// Identify the vault named by an envelope header. Authenticating the full
+    /// envelope is still required before using or restoring its contents.
+    pub fn object_matches_vault(&mut self, blob: &[u8]) -> Result<bool> {
         if blob.len() < 154 || blob.len() > MAX_ENVELOPE || &blob[..8] != OBJECT_MAGIC {
             return Err(VaultError::InvalidFormat);
         }
-        let session = self.session()?;
-        if blob[8..24] != session.vault_id {
+        Ok(blob[8..24] == self.session()?.vault_id)
+    }
+    pub fn decrypt(&mut self, blob: &[u8]) -> Result<Photo> {
+        if !self.object_matches_vault(blob)? {
             return Err(VaultError::Authentication);
         }
+        let session = self.session()?;
         let key = open(
             &session.master,
             &blob[40..112],

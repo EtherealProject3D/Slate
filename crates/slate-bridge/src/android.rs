@@ -181,6 +181,29 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                     local.vault.touch();
                     Vec::new()
                 }
+                23 | 24 => {
+                    let id: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    if op == 23 {
+                        local.encrypted_object(&id)?
+                    } else {
+                        let blob = bytes(&env, &data, slate_core::MAX_ENVELOPE)?;
+                        match local.vault.object_matches_vault(&blob) {
+                            Ok(false) => vec![2],
+                            Err(VaultError::InvalidFormat) => vec![3],
+                            Err(e) => return Err(e),
+                            Ok(true) => match local.restore_encrypted_object(&id, &blob) {
+                                Ok(restored) => vec![u8::from(restored)],
+                                Err(VaultError::Authentication | VaultError::InvalidFormat) => {
+                                    vec![3]
+                                }
+                                Err(e) => return Err(e),
+                            },
+                        }
+                    }
+                }
                 _ => return Err(VaultError::InvalidFormat),
             };
             Ok(Zeroizing::new(output))

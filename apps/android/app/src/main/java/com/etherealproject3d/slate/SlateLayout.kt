@@ -15,7 +15,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 internal enum class LibraryPage(val label: String) {
-    Albums("Albums"), Photos("All Photos"), Trash("Trash"), Settings("Settings")
+    Albums("Albums"), Photos("All Photos"), Trash("Trash"), Drive("Google Drive"), Settings("Settings")
 }
 
 @Composable
@@ -56,7 +56,7 @@ internal fun PinPad(
 
 @Composable
 internal fun LibraryLayout(
-    page: LibraryPage, navigate: (LibraryPage) -> Unit, lock: () -> Unit,
+    page: LibraryPage, navigate: (LibraryPage) -> Unit, lock: () -> Unit, fullscreen: Boolean,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -66,7 +66,7 @@ internal fun LibraryLayout(
     }
     if (landscape) {
         Row(insets) {
-            Surface(Modifier.width(168.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainer) {
+            if (!fullscreen) Surface(Modifier.width(168.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainer) {
                 Column(Modifier.padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Slate", style = MaterialTheme.typography.titleLarge)
@@ -74,24 +74,25 @@ internal fun LibraryLayout(
                     SidebarItem(LibraryPage.Photos, page, navigate)
                     SidebarItem(LibraryPage.Trash, page, navigate)
                     Spacer(Modifier.weight(1f))
+                    SidebarItem(LibraryPage.Drive, page, navigate)
                     SidebarItem(LibraryPage.Settings, page, navigate)
                     HorizontalDivider()
                     TextButton(onClick = lock) { Text("Lock") }
                 }
             }
-            Column(Modifier.weight(1f).fillMaxHeight().padding(16.dp),
+            Column(Modifier.weight(1f).fillMaxHeight().padding(if (fullscreen) 0.dp else 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
         }
     } else {
         Column(insets) {
-            Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+            if (!fullscreen) Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     LibraryPage.entries.forEach { nav(it) }
                     TextButton(onClick = lock) { Text("Lock") }
                 }
             }
-            Column(Modifier.weight(1f).fillMaxWidth().padding(16.dp),
+            Column(Modifier.weight(1f).fillMaxWidth().padding(if (fullscreen) 0.dp else 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
         }
     }

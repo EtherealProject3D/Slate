@@ -45,8 +45,10 @@ internal fun PhotoViewer(
     previous: DecodedPhoto?,
     next: DecodedPhoto?,
     onBack: () -> Unit,
-    onBrowse: (Int) -> Unit,
+    onBrowse: (Int) -> Boolean,
     onActions: () -> Unit,
+    fullscreen: Boolean,
+    onFullscreen: () -> Unit,
 ) {
     val image = remember(photo) { photo.bitmap.asImageBitmap() }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
@@ -54,8 +56,11 @@ internal fun PhotoViewer(
     var offset by remember { mutableStateOf(Offset.Zero) }
     var slide by remember { mutableFloatStateOf(0f) }
     var settle by remember { mutableStateOf<Int?>(null) }
+    var waitingForPhoto by remember { mutableStateOf(false) }
     val browse by rememberUpdatedState(onBrowse)
     val actions by rememberUpdatedState(onActions)
+    val toggleFullscreen by rememberUpdatedState(onFullscreen)
+    val currentFullscreen by rememberUpdatedState(fullscreen)
     val fit = minOf(viewport.width.toFloat() / photo.width, viewport.height.toFloat() / photo.height)
     val scale = zoom ?: fit
     val atFit = zoom == null
@@ -63,11 +68,18 @@ internal fun PhotoViewer(
     LaunchedEffect(settle, viewport) {
         val direction = settle ?: return@LaunchedEffect
         animate(slide, -direction * viewport.width.toFloat(), animationSpec = tween(180)) { value, _ -> slide = value }
-        if (direction != 0) browse(direction)
+        if (direction != 0) {
+            waitingForPhoto = browse(direction)
+            if (!waitingForPhoto) slide = 0f
+        }
         settle = null
     }
     LaunchedEffect(busy) {
-        if (!busy && settle == null) slide = 0f
+        if (!busy && waitingForPhoto) {
+            // A failed load leaves this viewer alive. A successful one changes its key.
+            slide = 0f
+            waitingForPhoto = false
+        }
     }
 
     fun transform(next: Float?, anchor: Offset, movement: Offset = Offset.Zero) {
@@ -84,7 +96,7 @@ internal fun PhotoViewer(
     }
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        if (!fullscreen) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             OutlinedButton(onClick = onBack, enabled = !busy) { Text("Back to photos") }
             OutlinedButton(onClick = onActions, enabled = !busy) { Text("Actions") }
         }
@@ -95,8 +107,6 @@ internal fun PhotoViewer(
                 .onSizeChanged { size ->
                     if (size != viewport) {
                         viewport = size
-                        zoom = null
-                        offset = Offset.Zero
                         slide = 0f
                         settle = null
                     }
@@ -104,7 +114,8 @@ internal fun PhotoViewer(
                 .semantics { contentDescription = "Photo ${index + 1} of $count" }
                 .pointerInput(fit, busy) {
                     if (busy || fit <= 0f) return@pointerInput
-                    detectTapGestures(onLongPress = { if (settle == null) actions() }, onDoubleTap = { anchor ->
+                    detectTapGestures(onTap = { if (settle == null) toggleFullscreen() },
+                        onLongPress = { if (settle == null && !currentFullscreen) actions() }, onDoubleTap = { anchor ->
                         if (settle != null) return@detectTapGestures
                         val current = zoom
                         val first = if (fit < 1f) 0 else 1
@@ -175,14 +186,16 @@ internal fun PhotoViewer(
                 drawPhoto(neighbor, neighbor.bitmap.asImageBitmap(), neighborFit, Offset(x, 0f))
             }
         }
-        val percent = (scale * 100).roundToInt()
-        Text("${index + 1} of $count  ·  ${photo.width} × ${photo.height} px  ·  ${if (atFit) "Fit ($percent%)" else "$percent%"}",
-            style = MaterialTheme.typography.bodyMedium)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = { onBrowse(-1) }, enabled = !busy && index > 0) { Text("Previous") }
-            OutlinedButton(onClick = { zoom = null; offset = Offset.Zero }, enabled = !atFit && !busy) { Text("Fit") }
-            OutlinedButton(onClick = { onBrowse(1) }, enabled = !busy && index + 1 < count) { Text("Next") }
+        if (!fullscreen) {
+            val percent = (scale * 100).roundToInt()
+            Text("${index + 1} of $count  ·  ${photo.width} × ${photo.height} px  ·  ${if (atFit) "Fit ($percent%)" else "$percent%"}",
+                style = MaterialTheme.typography.bodyMedium)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { onBrowse(-1) }, enabled = !busy && index > 0) { Text("Previous") }
+                OutlinedButton(onClick = { zoom = null; offset = Offset.Zero }, enabled = !atFit && !busy) { Text("Fit") }
+                OutlinedButton(onClick = { onBrowse(1) }, enabled = !busy && index + 1 < count) { Text("Next") }
+            }
         }
     }
 }
