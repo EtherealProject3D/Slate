@@ -11,8 +11,8 @@ android {
         applicationId = "com.etherealproject3d.valt"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.2"
         manifestPlaceholders["slateAppLabel"] = "Slate"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
@@ -21,8 +21,8 @@ android {
         create("preview") {
             initWith(getByName("debug"))
             matchingFallbacks += listOf("debug")
-            applicationIdSuffix = ".preview"
-            manifestPlaceholders["slateAppLabel"] = "Slate Preview"
+            applicationIdSuffix = ".preview2"
+            manifestPlaceholders["slateAppLabel"] = "Slate Preview 2"
         }
     }
     buildFeatures { compose = true }

@@ -1,5 +1,6 @@
 package com.etherealproject3d.slate
 
+import android.app.KeyguardManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -12,6 +13,9 @@ import java.util.UUID
 class VaultIntegrationTest {
     @Test fun pinCreationAndPassphraseRecovery() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        if (InstrumentationRegistry.getArguments().getString("slateNoScreenLock") == "true") {
+            assertFalse(context.getSystemService(KeyguardManager::class.java)!!.isDeviceSecure)
+        }
         val fresh = File(context.noBackupFilesDir, "pin-test-${UUID.randomUUID()}")
         val legacy = File(context.noBackupFilesDir, "pin-recovery-test-${UUID.randomUUID()}")
         val pin = "0724".toByteArray()

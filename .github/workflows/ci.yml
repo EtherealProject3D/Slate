@@ -100,6 +100,18 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - uses: reactivecircus/android-emulator-runner@v2
         with:
+          api-level: 33
+          arch: x86_64
+          target: google_apis
+          avd-name: slate-android-13
+          script: |
+            set -eo pipefail
+            adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
+            adb install -r apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            adb shell am instrument -w -r -e slateNoScreenLock true -e class 'com.etherealproject3d.slate.VaultIntegrationTest#pinCreationAndPassphraseRecovery' com.etherealproject3d.valt.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/slate-android-13.txt"
+            grep -Fq 'OK (1 test)' "$RUNNER_TEMP/slate-android-13.txt"
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
           api-level: 35
           arch: x86_64
           target: google_apis

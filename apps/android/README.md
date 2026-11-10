@@ -27,7 +27,7 @@ Selecting a photo backgrounds and locks Slate; unlock again to finish importing 
 Only JPEG/PNG up to 20 MiB and 32 million pixels are accepted. Originals are kept.
 No network/media permission or cloud adapter exists.
 
-The CI `slate-android-preview` APK installs alongside Slate as **Slate Preview**
+The CI `slate-android-preview` APK installs alongside Slate as **Slate Preview 2**
 with a separate vault, so you can test setup without replacing a previous debug build.
 
 ## Upgrade an existing installation
