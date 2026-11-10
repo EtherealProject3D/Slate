@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.WindowManager
+import android.view.Choreographer
 import android.view.MotionEvent
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -53,6 +54,8 @@ import androidx.lifecycle.ViewModel
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
@@ -142,10 +145,12 @@ class MainActivity : ComponentActivity() {
     private var driveFolders by mutableStateOf(emptyList<DriveFolder>())
     private var driveBackups by mutableStateOf(emptyList<DriveBackup>())
     private var driveReady by mutableStateOf(false)
+    private var driveConnectionError by mutableStateOf<String?>(null)
     private var driveRefreshPending = false
     private val neighborPreviews = mutableStateMapOf<String, DecodedPhoto>()
     private val neighborRequests = mutableMapOf<String, AtomicBoolean>()
     private var detailRequest: AtomicBoolean? = null
+    private val retiredPhotos = mutableSetOf<DecodedPhoto>()
     private val unreadablePhotos = mutableSetOf<String>()
     private var failedReadEpoch = -1L // Accessed only on the worker.
     private val imports by viewModels<PhotoImports>()
@@ -175,15 +180,21 @@ class MainActivity : ComponentActivity() {
         externalFlow = false
         if (closing) return@registerForActivityResult
         busy = false
-        if (result.resultCode == RESULT_OK) {
-            runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(result.data).accessToken }
-                .onSuccess(::acceptDriveToken).onFailure { status = "Google authorization failed. Check Slate Tablet’s Google Cloud registration." }
-        } else status = "Google Drive connection canceled."
+        val data = result.data
+        if (data == null) {
+            showDriveError("Google closed the account picker without granting Drive access. Check the Android OAuth client and test-user settings, then try again.")
+        } else if (data.hasExtra(ActivityResultContracts.StartIntentSenderForResult.EXTRA_SEND_INTENT_EXCEPTION)) {
+            showDriveError("Android couldn’t open Google’s consent screen. Update Google Play services and try again.")
+        } else {
+            runCatching { Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data).accessToken }
+                .onSuccess(::acceptDriveToken).onFailure(::driveAuthorizationFailed)
+        }
     }
 
     private fun connectDrive() {
         if (busy) return
         busy = true
+        driveConnectionError = null
         val token = epoch.get()
         val request = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/drive.file"))).build()
         Identity.getAuthorizationClient(this).authorize(request).addOnSuccessListener { result ->
@@ -194,16 +205,34 @@ class MainActivity : ComponentActivity() {
                 externalFlow = true
                 googleConsent.launch(IntentSenderRequest.Builder(resolution.intentSender).build())
             } else acceptDriveToken(result.accessToken)
-        }.addOnFailureListener {
+        }.addOnFailureListener { error ->
             if (token == epoch.get() && !closing) {
                 busy = false
-                status = "Google couldn’t authorize Slate Tablet. Check Google Play services and the Android OAuth registration."
+                driveAuthorizationFailed(error)
             }
         }
     }
 
+    private fun showDriveError(message: String) {
+        driveConnectionError = message
+        status = message
+    }
+
+    private fun driveAuthorizationFailed(error: Throwable) {
+        val code = (error as? ApiException)?.statusCode
+        val message = when (code) {
+            CommonStatusCodes.DEVELOPER_ERROR -> "Google rejected Slate Tablet’s OAuth registration. Verify the Android package name and signing SHA-1 in Google Cloud."
+            CommonStatusCodes.NETWORK_ERROR -> "Google couldn’t reach its authorization service. Check the tablet’s connection and try again."
+            CommonStatusCodes.SIGN_IN_REQUIRED -> "Sign in to Google on this tablet, then try connecting again."
+            CommonStatusCodes.CANCELED -> "Google ended authorization without granting access. Check the Android OAuth client and test-user settings."
+            else -> "Google couldn’t authorize Drive access. Check Google Play services and the Android OAuth registration."
+        }
+        showDriveError(if (code == null) message else "$message (Google code $code)")
+    }
+
     private fun acceptDriveToken(token: String?) {
-        if (token.isNullOrBlank()) { status = "Google returned no Drive access. Try connecting again."; return }
+        if (token.isNullOrBlank()) { showDriveError("Google returned no Drive access. Try connecting again."); return }
+        driveConnectionError = null
         driveClient?.cancel()
         driveClient = SlateDrive(token)
         driveReady = false
@@ -460,6 +489,8 @@ class MainActivity : ComponentActivity() {
         neighborRequests.clear()
         neighborPreviews.values.forEach { it.wipe() }
         neighborPreviews.clear()
+        retiredPhotos.forEach { it.wipe() }
+        retiredPhotos.clear()
         openedPhoto?.wipe()
         openedPhoto = null
         openedId = null
@@ -564,7 +595,9 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (!viewerFullscreen) Text(title, style = MaterialTheme.typography.headlineMedium)
-        if (!viewerFullscreen) Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (!viewerFullscreen && !(page == LibraryPage.Drive && driveConnectionError == status)) {
+            Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (!viewerFullscreen && recoveryOutput.isNotEmpty()) {
             Text("Save your recovery key somewhere safe and separate.")
             SelectionContainer { Text(recoveryOutput) }
@@ -573,17 +606,15 @@ class MainActivity : ComponentActivity() {
         if (photo != null && photoId != null) {
             BackHandler { if (viewerFullscreen) viewerFullscreen = false else if (!busy) clearPhoto() }
             val index = ids.indexOf(photoId)
-            key(photoId) {
-                val previous = ids.getOrNull(index - 1)
-                val next = ids.getOrNull(index + 1)
-                LaunchedEffect(previous, next) { prefetchNeighbors(listOfNotNull(previous, next)) }
-                PhotoViewer(photo, index, ids.size, busy, Modifier.weight(1f),
-                    previous = previous?.let { neighborPreviews[it] }, next = next?.let { neighborPreviews[it] },
-                    onBack = ::clearPhoto,
-                    onBrowse = { step -> ids.getOrNull(index + step)?.let(::view) ?: false },
-                    onActions = { openAction(LibraryAction.PhotoMenu, listOf(photoId)) },
-                    fullscreen = viewerFullscreen, onFullscreen = { viewerFullscreen = !viewerFullscreen })
-            }
+            val previous = ids.getOrNull(index - 1)
+            val next = ids.getOrNull(index + 1)
+            LaunchedEffect(previous, next) { prefetchNeighbors(listOfNotNull(previous, next)) }
+            PhotoViewer(photoId, photo, index, ids.size, busy, Modifier.weight(1f),
+                previous = previous?.let { neighborPreviews[it] }, next = next?.let { neighborPreviews[it] },
+                onBack = ::clearPhoto,
+                onBrowse = { step -> ids.getOrNull(index + step)?.let(::view) ?: false },
+                onActions = { openAction(LibraryAction.PhotoMenu, listOf(photoId)) },
+                fullscreen = viewerFullscreen, onFullscreen = { viewerFullscreen = !viewerFullscreen })
         } else if (page == LibraryPage.Drive) {
             DrivePanel()
         } else if (page == LibraryPage.Settings) {
@@ -681,6 +712,7 @@ class MainActivity : ComponentActivity() {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(account?.label ?: "Connect Google Drive", style = MaterialTheme.typography.titleLarge)
                     Text("Slate uploads encrypted photos. Restoring requires the vault that encrypted them.")
+                    driveConnectionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (saved != null) Text("Saved destination · ${saved.account.label} / ${saved.folder.name}")
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = ::connectDrive, enabled = !busy) {
@@ -723,7 +755,7 @@ class MainActivity : ComponentActivity() {
 
     private fun prefetchNeighbors(ids: List<String>) {
         (neighborRequests.keys - ids.toSet()).forEach { neighborRequests.remove(it)?.set(true) }
-        (neighborPreviews.keys - ids.toSet()).forEach { neighborPreviews.remove(it)?.wipe() }
+        (neighborPreviews.keys - ids.toSet()).forEach { neighborPreviews.remove(it)?.let(::retirePhoto) }
         for (id in ids) {
             if (id in unreadablePhotos || id in neighborRequests || id in neighborPreviews) continue
             val request = AtomicBoolean(false)
@@ -1151,8 +1183,17 @@ class MainActivity : ComponentActivity() {
         val old = openedPhoto
         openedPhoto = photo
         openedId = id
-        old?.wipe()
+        if (old != null) retirePhoto(old)
         status = "Vault unlocked. Photos stay encrypted on this device."
+    }
+
+    private fun retirePhoto(photo: DecodedPhoto) {
+        retiredPhotos.add(photo)
+        val frames = Choreographer.getInstance()
+        // The canvas can still have a draw scheduled for the previous bitmap.
+        frames.postFrameCallback {
+            frames.postFrameCallback { if (retiredPhotos.remove(photo)) photo.wipe() }
+        }
     }
 
     private fun loadPhoto(id: String, maxSide: Int, disposed: AtomicBoolean? = null, priority: Int = 0, loaded: (DecodedPhoto?) -> Unit) {

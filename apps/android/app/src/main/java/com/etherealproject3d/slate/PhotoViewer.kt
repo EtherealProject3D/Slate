@@ -37,6 +37,7 @@ private val ZOOM_PRESETS = listOf(1f, 2f, 3f, 4f)
 
 @Composable
 internal fun PhotoViewer(
+    photoId: String,
     photo: DecodedPhoto,
     index: Int,
     count: Int,
@@ -52,11 +53,11 @@ internal fun PhotoViewer(
 ) {
     val image = remember(photo) { photo.bitmap.asImageBitmap() }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
-    var zoom by remember { mutableStateOf<Float?>(null) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
-    var slide by remember { mutableFloatStateOf(0f) }
-    var settle by remember { mutableStateOf<Int?>(null) }
-    var waitingForPhoto by remember { mutableStateOf(false) }
+    var zoom by remember(photoId) { mutableStateOf<Float?>(null) }
+    var offset by remember(photoId) { mutableStateOf(Offset.Zero) }
+    var slide by remember(photoId) { mutableFloatStateOf(0f) }
+    var settle by remember(photoId) { mutableStateOf<Int?>(null) }
+    var waitingForPhoto by remember(photoId) { mutableStateOf(false) }
     val browse by rememberUpdatedState(onBrowse)
     val actions by rememberUpdatedState(onActions)
     val toggleFullscreen by rememberUpdatedState(onFullscreen)
@@ -65,16 +66,18 @@ internal fun PhotoViewer(
     val scale = zoom ?: fit
     val atFit = zoom == null
 
-    LaunchedEffect(settle, viewport) {
+    LaunchedEffect(photoId, settle, viewport) {
         val direction = settle ?: return@LaunchedEffect
-        animate(slide, -direction * viewport.width.toFloat(), animationSpec = tween(180)) { value, _ -> slide = value }
+        val neighbor = if (direction < 0) previous else next
+        val destination = if (direction != 0 && neighbor != null) -direction * viewport.width.toFloat() else 0f
+        animate(slide, destination, animationSpec = tween(180)) { value, _ -> slide = value }
         if (direction != 0) {
             waitingForPhoto = browse(direction)
             if (!waitingForPhoto) slide = 0f
         }
         settle = null
     }
-    LaunchedEffect(busy) {
+    LaunchedEffect(photoId, busy) {
         if (!busy && waitingForPhoto) {
             // A failed load leaves this viewer alive. A successful one changes its key.
             slide = 0f
@@ -112,7 +115,7 @@ internal fun PhotoViewer(
                     }
                 }
                 .semantics { contentDescription = "Photo ${index + 1} of $count" }
-                .pointerInput(fit, busy) {
+                .pointerInput(photoId, fit, busy) {
                     if (busy || fit <= 0f) return@pointerInput
                     detectTapGestures(onTap = { if (settle == null) toggleFullscreen() },
                         onLongPress = { if (settle == null && !currentFullscreen) actions() }, onDoubleTap = { anchor ->
@@ -123,7 +126,7 @@ internal fun PhotoViewer(
                         transform(next, anchor)
                     })
                 }
-                .pointerInput(fit, busy, index, count) {
+                .pointerInput(photoId, fit, busy, index, count) {
                     if (busy || fit <= 0f) return@pointerInput
                     val swipeDistance = 64.dp.toPx()
                     awaitEachGesture {
@@ -177,8 +180,9 @@ internal fun PhotoViewer(
                     }
                 },
         ) {
-            if (scale <= 0f) return@Canvas
-            drawPhoto(photo, image, scale, offset + Offset(slide, 0f))
+            val drawScale = zoom ?: minOf(size.width / photo.width, size.height / photo.height)
+            if (drawScale <= 0f) return@Canvas
+            drawPhoto(photo, image, drawScale, offset + Offset(slide, 0f))
             val neighbor = if (slide > 0f) previous else if (slide < 0f) next else null
             if (neighbor != null) {
                 val neighborFit = minOf(size.width / neighbor.width, size.height / neighbor.height)
