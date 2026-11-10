@@ -145,6 +145,10 @@ class MainActivity : ComponentActivity() {
     private var driveFolders by mutableStateOf(emptyList<DriveFolder>())
     private var driveBackups by mutableStateOf(emptyList<DriveBackup>())
     private var driveReady by mutableStateOf(false)
+    private var driveRestoreStatus by mutableStateOf<String?>(null)
+    private var restoreSource by mutableStateOf<Uri?>(null)
+    private var restoreRequest by mutableStateOf<List<DriveBackup>?>(null)
+    private var restoredSourceIds by mutableStateOf(emptySet<String>())
     private var driveConnectionError by mutableStateOf<String?>(null)
     private var driveRefreshPending = false
     private val neighborPreviews = mutableStateMapOf<String, DecodedPhoto>()
@@ -176,6 +180,13 @@ class MainActivity : ComponentActivity() {
     }
     private val exportJpeg = registerForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg"), ::queueExport)
     private val exportPng = registerForActivityResult(ActivityResultContracts.CreateDocument("image/png"), ::queueExport)
+    private val windowsHeaderPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        externalFlow = false
+        if (uri != null) {
+            restoreSource = uri
+            driveRestoreStatus = "Windows vault header selected. Enter its recovery key when you restore."
+        }
+    }
     private val googleConsent = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         externalFlow = false
         if (closing) return@registerForActivityResult
@@ -300,19 +311,69 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun restoreDriveBackup(backup: DriveBackup) {
+    private fun restoreDriveBackups(backups: List<DriveBackup>, windowsKey: String? = null) {
+        if (backups.isEmpty() || busy || !driveReady) return
+        val source = restoreSource.takeIf { windowsKey != null }
+        driveRestoreStatus = "Starting restore for ${backups.size} ${if (backups.size == 1) "backup" else "backups"}…"
         driveOperation({ client, token ->
-            val ciphertext = client.download(backup)
-            driveVaultCall(token) { native(24, data = ciphertext, name = backup.photoId).first().toInt() to readLibrary() }
-        }) { (result, data) ->
+            val recovery = windowsKey?.toByteArray(Charsets.US_ASCII) ?: byteArrayOf()
+            try {
+                val header = source?.let(::readWindowsHeader) ?: byteArrayOf()
+                if (source != null) check(driveVaultCall(token) { native(25, pass = recovery, device = header).first() == 1.toByte() }) {
+                    "This recovery key does not open the selected Windows vault header."
+                }
+                val results = IntArray(5)
+                val restoredIds = mutableSetOf<String>()
+                var firstError: String? = null
+                for ((index, backup) in backups.withIndex()) {
+                    check(token == epoch.get()) { "Slate locked during restore." }
+                    runOnUiThread {
+                        if (token == epoch.get()) driveRestoreStatus = "Restoring ${index + 1} of ${backups.size}…"
+                    }
+                    val result = runCatching {
+                        val ciphertext = client.download(backup)
+                        driveVaultCall(token) {
+                            native(24, pass = recovery, device = header, data = ciphertext, name = backup.photoId).first().toInt()
+                        }
+                    }.getOrElse { error ->
+                        if (firstError == null) firstError = error.cause?.message ?: error.message
+                        4
+                    }
+                    results[result]++
+                    if (result in 0..1) restoredIds.add(backup.photoId)
+                }
+                RestoreSummary(driveVaultCall(token) { readLibrary() }, results, restoredIds, firstError)
+            } finally { recovery.fill(0) }
+        }, failed = { driveRestoreStatus = it }) { (data, results, restoredIds, firstError) ->
             applyLibrary(data)
-            status = when (result) {
-                1 -> "Photo restored to this vault."
-                2 -> "This backup belongs to a different vault. Open it from the original vault."
-                3 -> "Slate couldn’t authenticate this backup."
-                else -> "This photo is already in the library or Trash."
+            restoredSourceIds = restoredSourceIds + restoredIds
+            driveRestoreStatus = buildString {
+                append("${results[1]} restored")
+                if (results[0] > 0) append(" · ${results[0]} already present")
+                if (results[2] > 0) append(" · ${results[2]} from another vault")
+                if (results[3] > 0) append(" · ${results[3]} could not be authenticated")
+                if (results[4] > 0) append(" · ${results[4]} failed")
+                if (results[2] > 0 && source == null) append(". To restore Windows backups, choose the Windows vault header below.")
+                if (firstError != null) append(". $firstError")
             }
         }
+    }
+
+    private data class RestoreSummary(val library: LibraryData, val counts: IntArray, val restored: Set<String>, val error: String?)
+
+    private fun readWindowsHeader(uri: Uri): ByteArray {
+        val header = ByteArray(184)
+        val input = contentResolver.openInputStream(uri) ?: error("Could not open the Windows vault header.")
+        input.use {
+            var offset = 0
+            while (offset < header.size) {
+                val count = it.read(header, offset, header.size - offset)
+                check(count > 0) { "Choose the Windows vault.header file." }
+                offset += count
+            }
+            check(it.read() == -1) { "Choose the Windows vault.header file." }
+        }
+        return header
     }
 
     private fun <T> driveVaultCall(token: Long, action: () -> T): T {
@@ -324,7 +385,7 @@ class MainActivity : ComponentActivity() {
         return task.get()
     }
 
-    private fun <T> driveOperation(operation: (SlateDrive, Long) -> T, completed: (T) -> Unit) {
+    private fun <T> driveOperation(operation: (SlateDrive, Long) -> T, failed: (String) -> Unit = {}, completed: (T) -> Unit) {
         val client = driveClient ?: return
         if (busy || !unlocked) return
         busy = true
@@ -335,7 +396,10 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 if (token != epoch.get()) return@runOnUiThread
                 busy = false
-                result.onSuccess(completed).onFailure { status = it.cause?.message ?: it.message ?: "The Drive operation could not finish." }
+                result.onSuccess(completed).onFailure {
+                    status = it.cause?.message ?: it.message ?: "The Drive operation could not finish."
+                    failed(status)
+                }
             }
         }
     }
@@ -508,6 +572,7 @@ class MainActivity : ComponentActivity() {
         driveBackups = emptyList()
         driveReady = false
         driveRefreshPending = false
+        restoreRequest = null
         status = if (imports.pending.isEmpty()) "Vault locked." else pendingImportMessage()
         worker.execute { runCatching { native(6) } }
     }
@@ -704,8 +769,11 @@ class MainActivity : ComponentActivity() {
         val saved = driveDestination
         val account = driveAccount
         val local = remember(library) { (library.photos + library.trash).toSet() }
-        val missing = remember(driveBackups, local) {
-            driveBackups.filter { it.photoId !in local }.groupBy { it.photoId }.values.mapNotNull { it.singleOrNull() }
+        val missing = remember(driveBackups, local, restoredSourceIds) {
+            driveBackups.filter { it.photoId !in local && it.photoId !in restoredSourceIds }
+                .groupBy { it.photoId }.values.mapNotNull { copies ->
+                    copies.first().takeIf { first -> copies.all { it.checksum == first.checksum } }
+                }
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedCard(Modifier.fillMaxWidth()) {
@@ -737,20 +805,55 @@ class MainActivity : ComponentActivity() {
             }
             if (driveReady) {
                 Text("Restore from Drive", style = MaterialTheme.typography.titleMedium)
+                driveRestoreStatus?.let { Text(it) }
                 if (missing.isEmpty()) Text("No additional backups found in this folder.")
                 else Text("${missing.size} backups are missing from the local library and Trash.")
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { requestRestore(missing) }, enabled = !busy && missing.isNotEmpty()) { Text("Restore all") }
+                    OutlinedButton(onClick = {
+                        externalFlow = true
+                        windowsHeaderPicker.launch(arrayOf("*/*"))
+                    }, enabled = !busy) {
+                        Text(if (restoreSource == null) "Choose Windows vault header" else "Change Windows vault header")
+                    }
+                }
             }
         }
         if (driveReady && missing.isNotEmpty()) {
             androidx.compose.foundation.lazy.LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(missing.size, key = { missing[it].fileId }) { index ->
                     val backup = missing[index]
-                    OutlinedButton(onClick = { restoreDriveBackup(backup) }, enabled = !busy) {
+                    OutlinedButton(onClick = { requestRestore(listOf(backup)) }, enabled = !busy) {
                         Text("Restore backup ${backup.photoId.take(8)}")
                     }
                 }
             }
         }
+        restoreRequest?.let { backups ->
+            var key by remember { mutableStateOf("") }
+            AlertDialog(onDismissRequest = { restoreRequest = null }, title = { Text("Restore Windows backups") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Enter the 64-character recovery key saved when you set up your Windows vault.")
+                        OutlinedTextField(value = key, onValueChange = { value ->
+                            key = value.filterNot(Char::isWhitespace).take(64)
+                        }, label = { Text("Windows recovery key") }, singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                    }
+                }, confirmButton = {
+                    TextButton(enabled = key.length == 64, onClick = {
+                        val recovery = key
+                        key = ""
+                        restoreRequest = null
+                        restoreDriveBackups(backups, recovery)
+                    }) { Text("Restore") }
+                }, dismissButton = { TextButton(onClick = { restoreRequest = null }) { Text("Cancel") } })
+        }
+    }
+
+    private fun requestRestore(backups: List<DriveBackup>) {
+        if (restoreSource == null) restoreDriveBackups(backups) else restoreRequest = backups
     }
 
     private fun prefetchNeighbors(ids: List<String>) {
@@ -846,6 +949,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun changePhotos(photos: List<String>, op: Int, message: String) {
+        if (op == 19) restoredSourceIds = emptySet()
         val token = epoch.get()
         libraryOperation(message) {
             for (id in photos) {

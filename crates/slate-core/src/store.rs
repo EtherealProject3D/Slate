@@ -1,4 +1,5 @@
 use crate::*;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -149,6 +150,52 @@ impl LocalVault {
             return Ok(false);
         }
         write_new(&path, blob)?;
+        Ok(true)
+    }
+
+    /// Authenticate a backup with its original recovery key, then encrypt the
+    /// recovered photo under this vault. The derived ID makes retries safe.
+    pub fn import_recovered_backup(
+        &mut self,
+        id: &str,
+        blob: &[u8],
+        header: &[u8],
+        recovery: &[u8],
+    ) -> Result<bool> {
+        let target_vault = self.vault.session()?.vault_id;
+        if !valid_id(id) || blob.len() < 40 || hex(&blob[24..40]) != id {
+            return Err(VaultError::InvalidFormat);
+        }
+        let mut source = Vault::open_recovery_source(header, recovery)?;
+        let photo = source.decrypt(blob)?;
+        let digest = Sha256::new()
+            .chain_update(b"slate-recovered-photo-v1")
+            .chain_update(target_vault)
+            .chain_update(&blob[8..40])
+            .finalize();
+        let new_id: [u8; 16] = digest[..16]
+            .try_into()
+            .map_err(|_| VaultError::InvalidFormat)?;
+        let id = hex(&new_id);
+        let _album_lock = self.lock_albums()?;
+        let path = self.root.join(format!("{id}.vobj"));
+        if path.try_exists()? {
+            let _ = self.read(&id)?;
+            return Ok(false);
+        }
+        if self
+            .root
+            .join("recently-deleted")
+            .join(format!("{id}.vobj"))
+            .try_exists()?
+        {
+            let _ = self.read_trashed(&id)?;
+            return Ok(false);
+        }
+        let encrypted = self
+            .vault
+            .import_with_id(&photo.name, &photo.bytes, new_id)?;
+        write_new(&path, encrypted.envelope())?;
         Ok(true)
     }
 

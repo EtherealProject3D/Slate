@@ -294,33 +294,42 @@ impl Vault {
         pass: &[u8],
         device: &[u8; 32],
     ) -> Result<(Vec<u8>, Zeroizing<String>, Self)> {
-        UnlockKind::from_header(header)?;
         kind.validate(pass)?;
+        let master = Self::recovery_master(header, recovery)?;
+        let new_recovery = random_secret()?;
+        let mut next = kind.magic().to_vec();
+        next.extend_from_slice(&header[8..24]);
+        next.extend_from_slice(&random::<16>()?);
+        let key = pass_key(pass, device, &next[24..40])?;
+        let pw = seal(&key, &master[..], &slot_aad(&next, b"password"))?;
+        let rec = seal(&new_recovery, &master[..], &slot_aad(&next, b"recovery"))?;
+        next.extend(pw);
+        next.extend(rec);
+        let vault = Self::with_master(&next, master)?;
+        Ok((next, Zeroizing::new(hex(&new_recovery[..])), vault))
+    }
+    fn recovery_master(header: &[u8], recovery: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        UnlockKind::from_header(header)?;
         let recovery = recovery_bytes(recovery)?;
         let master = open(
             &recovery,
             &header[112..],
             &slot_aad(&header[..40], b"recovery"),
         )?;
-        let new_recovery = random_secret()?;
-        let mut next = kind.magic().to_vec();
-        next.extend_from_slice(&header[8..24]);
-        next.extend_from_slice(&random::<16>()?);
-        let key = pass_key(pass, device, &next[24..40])?;
-        let pw = seal(&key, &master, &slot_aad(&next, b"password"))?;
-        let rec = seal(&new_recovery, &master, &slot_aad(&next, b"recovery"))?;
-        next.extend(pw);
-        next.extend(rec);
-        let vault = Self::with_master(
-            &next,
-            Zeroizing::new(
-                master
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| VaultError::InvalidFormat)?,
-            ),
-        )?;
-        Ok((next, Zeroizing::new(hex(&new_recovery[..])), vault))
+        Ok(Zeroizing::new(
+            master
+                .as_slice()
+                .try_into()
+                .map_err(|_| VaultError::InvalidFormat)?,
+        ))
+    }
+
+    fn open_recovery_source(header: &[u8], recovery: &[u8]) -> Result<Self> {
+        Self::with_master(header, Self::recovery_master(header, recovery)?)
+    }
+
+    pub fn verify_recovery_source(header: &[u8], recovery: &[u8]) -> Result<()> {
+        Self::recovery_master(header, recovery).map(|_| ())
     }
     pub fn lock(&mut self) {
         self.session = None;
@@ -356,6 +365,15 @@ impl Vault {
         Ok(s)
     }
     pub fn import(&mut self, name: &str, media: &[u8]) -> Result<EncryptedObject> {
+        self.import_with_id(name, media, random::<16>()?)
+    }
+
+    fn import_with_id(
+        &mut self,
+        name: &str,
+        media: &[u8],
+        id: [u8; 16],
+    ) -> Result<EncryptedObject> {
         if media.is_empty() || media.len() > MAX_MEDIA || name.len() > 255 {
             return Err(VaultError::TooLarge);
         }
@@ -363,7 +381,7 @@ impl Vault {
         let data_key = random_secret()?;
         let mut prefix = OBJECT_MAGIC.to_vec();
         prefix.extend_from_slice(&session.vault_id);
-        prefix.extend_from_slice(&random::<16>()?);
+        prefix.extend_from_slice(&id);
         let wrapped = seal(
             &session.master,
             &data_key[..],

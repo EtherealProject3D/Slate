@@ -3,7 +3,7 @@ use jni::{
     objects::{JByteArray, JObject, JString},
     sys::{jbyteArray, jint},
 };
-use slate_core::{LocalVault, UnlockKind, VaultError};
+use slate_core::{LocalVault, UnlockKind, Vault, VaultError};
 use std::{
     fmt::Write,
     path::PathBuf,
@@ -191,7 +191,26 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                     } else {
                         let blob = bytes(&env, &data, slate_core::MAX_ENVELOPE)?;
                         match local.vault.object_matches_vault(&blob) {
-                            Ok(false) => vec![2],
+                            Ok(false) => {
+                                let header = bytes(&env, &device, slate_core::HEADER_LEN)?;
+                                let recovery = bytes(&env, &pass, 64)?;
+                                if header.is_empty()
+                                    || recovery.is_empty()
+                                    || header.get(8..24) != blob.get(8..24)
+                                {
+                                    vec![2]
+                                } else {
+                                    match local
+                                        .import_recovered_backup(&id, &blob, &header, &recovery)
+                                    {
+                                        Ok(restored) => vec![u8::from(restored)],
+                                        Err(
+                                            VaultError::Authentication | VaultError::InvalidFormat,
+                                        ) => vec![3],
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                            }
                             Err(VaultError::InvalidFormat) => vec![3],
                             Err(e) => return Err(e),
                             Ok(true) => match local.restore_encrypted_object(&id, &blob) {
@@ -203,6 +222,13 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                             },
                         }
                     }
+                }
+                25 => {
+                    let header = bytes(&env, &device, slate_core::HEADER_LEN)?;
+                    let recovery = bytes(&env, &pass, 64)?;
+                    vec![u8::from(
+                        Vault::verify_recovery_source(&header, &recovery).is_ok(),
+                    )]
                 }
                 _ => return Err(VaultError::InvalidFormat),
             };

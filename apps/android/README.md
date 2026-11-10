@@ -39,9 +39,17 @@ Use the fingerprint of the installed build if signing it with a different key.
 
 In Slate, open **Google Drive**, connect the account, and choose an accessible
 **Slate Vault** folder or create one. Unlock again if Android’s consent screen
-backgrounds Slate. Drive receives only encrypted photo objects. Backup and restore
-work with the original vault keys. A separate Windows or Android vault cannot
-decrypt those copies just by connecting the same Google account.
+backgrounds Slate. Drive receives only encrypted photo objects. **Restore all**
+restores missing backups and reports which ones Slate could open.
+
+To copy Windows backups into Slate Tablet, on the PC copy only `vault.header`
+from `%LOCALAPPDATA%\EtherealProject3D\Valt` to a location the tablet can open.
+In Slate Tablet, open **Google Drive → Choose Windows vault header** and select
+that copy. Unlock and reconnect Drive if prompted, choose the folder that contains
+the Windows backups, then tap **Restore all** or restore a single backup. Enter
+the 64-character Windows recovery key that matches the header. Slate verifies
+each backup and encrypts the restored photo under the tablet vault’s own key.
+Keep the recovery key separate from the header and enter it only inside Slate.
 
 The CI `slate-android-preview` artifact builds **Slate Tablet** with its own
 application ID and vault. For tablet builds that can update each other, sign the
