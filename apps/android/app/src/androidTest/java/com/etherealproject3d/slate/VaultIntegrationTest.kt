@@ -1,11 +1,13 @@
 package com.etherealproject3d.slate
 
 import android.app.KeyguardManager
+import android.graphics.Bitmap
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 
@@ -40,6 +42,28 @@ class VaultIntegrationTest {
                 fail("Wrong PIN unlocked the vault")
             } catch (_: IllegalStateException) { }
             call(fresh, CoreBridge.UNLOCK, pin, freshDevice)
+            assertArrayEquals(byteArrayOf(1), call(fresh, 7))
+            val source = Bitmap.createBitmap(2048, 1024, Bitmap.Config.ARGB_8888)
+            val png = try {
+                source.eraseColor(0xff315c87.toInt())
+                ByteArrayOutputStream().use { output ->
+                    assertTrue(source.compress(Bitmap.CompressFormat.PNG, 100, output))
+                    output.toByteArray()
+                }
+            } finally { source.recycle() }
+            val photoId = call(fresh, 3, data = png, name = "sample.png").toString(Charsets.UTF_8)
+            call(fresh, 6)
+            call(fresh, CoreBridge.UNLOCK, pin, freshDevice)
+            val decrypted = call(fresh, 5, name = photoId)
+            for ((maxSide, expectedWidth) in listOf(320 to 256, 1600 to 1024)) {
+                val photo = requireNotNull(decodePhoto(decrypted, maxSide))
+                try {
+                    assertEquals(expectedWidth, photo.width)
+                    assertEquals(expectedWidth / 2, photo.height)
+                    assertEquals(0xff315c87.toInt(), photo.getPixel(0, 0))
+                } finally { photo.recycle() }
+            }
+            assertNull(decodePhoto(byteArrayOf(1, 2, 3), 320))
             assertArrayEquals(byteArrayOf(1), call(fresh, 7))
             call(fresh, 6)
 

@@ -10,12 +10,16 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -23,9 +27,11 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -33,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 private val SlateColors = darkColorScheme(
@@ -58,7 +65,6 @@ internal class PhotoImports : ViewModel() {
     var imported = 0
     var skipped = 0
     var lastError: String? = null
-    var lastPhoto: String? = null
 }
 
 class MainActivity : ComponentActivity() {
@@ -79,6 +85,8 @@ class MainActivity : ComponentActivity() {
     private var status by mutableStateOf("Checking this device for a vault…")
     private var ids by mutableStateOf(emptyList<String>())
     private var bitmap by mutableStateOf<Bitmap?>(null)
+    private val unreadablePhotos = mutableSetOf<String>()
+    private var failedReadEpoch = -1L // Accessed only on the worker.
     private val imports by viewModels<PhotoImports>()
     private var resumed = false
     private lateinit var root: File
@@ -91,7 +99,6 @@ class MainActivity : ComponentActivity() {
             imports.imported = 0
             imports.skipped = (selected.size - MAX_IMPORT_BATCH).coerceAtLeast(0)
             imports.lastError = if (imports.skipped > 0) "Select up to $MAX_IMPORT_BATCH photos at a time." else null
-            imports.lastPhoto = null
             selected.take(MAX_IMPORT_BATCH).forEach { uri ->
                 runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
                 imports.pending.addLast(uri)
@@ -155,7 +162,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = SlateColors) {
                 Surface(Modifier.fillMaxSize()) {
-                    Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(24.dp).verticalScroll(rememberScrollState()),
+                    val content = Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(24.dp)
+                    Column(if (unlocked) content.fillMaxSize() else content.verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Slate", style = MaterialTheme.typography.headlineLarge)
                         Text(status)
@@ -176,9 +184,22 @@ class MainActivity : ComponentActivity() {
                                 Text("Save this recovery key somewhere safe and separate. It disappears when locked.")
                                 SelectionContainer { Text(recoveryOutput) }
                             }
-                            bitmap?.let { Image(it.asImageBitmap(), "Unlocked photo", Modifier.fillMaxWidth().heightIn(max = 400.dp)) }
-                            ids.forEachIndexed { index, id ->
-                                TextButton(onClick = { view(id) }, enabled = !busy) { Text("View photo ${index + 1}") }
+                            val photo = bitmap
+                            if (photo != null) {
+                                BackHandler { clearPhoto() }
+                                OutlinedButton(onClick = { clearPhoto() }) { Text("Back to photos") }
+                                Image(photo.asImageBitmap(), "Unlocked photo", Modifier.fillMaxWidth().weight(1f))
+                            } else if (ids.isEmpty()) {
+                                Text("No photos yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            } else {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Adaptive(minSize = 112.dp),
+                                    modifier = Modifier.weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    itemsIndexed(ids, key = { _, id -> id }) { index, id -> PhotoTile(id, index + 1) }
+                                }
                             }
                         }
                         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -187,6 +208,40 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    @Composable
+    private fun PhotoTile(id: String, number: Int) {
+        var thumbnail by remember(id) { mutableStateOf<Bitmap?>(null) }
+        var unavailable by remember(id) { mutableStateOf(false) }
+        DisposableEffect(id) {
+            val disposed = AtomicBoolean(false)
+            if (id in unreadablePhotos) {
+                unavailable = true
+            } else {
+                loadPhoto(id, 320, disposed) { photo ->
+                    thumbnail = photo
+                    unavailable = photo == null
+                }
+            }
+            onDispose {
+                disposed.set(true)
+                thumbnail?.eraseColor(0)
+                thumbnail?.recycle()
+            }
+        }
+        ElevatedCard(onClick = { view(id) }, enabled = !busy && !unavailable, modifier = Modifier.aspectRatio(1f)) {
+            val photo = thumbnail
+            if (photo != null) {
+                Image(photo.asImageBitmap(), "Photo $number", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(if (unavailable) "Preview unavailable" else "Loading photo $number…",
+                        modifier = Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+
     @Composable
     private fun UnlockForm() {
         val creating = kind == VaultKind.New
@@ -386,7 +441,6 @@ class MainActivity : ComponentActivity() {
             releasePhoto(uri)
             if (id != null) {
                 imports.imported++
-                imports.lastPhoto = id
             } else {
                 imports.skipped++
                 imports.lastError = error
@@ -405,40 +459,53 @@ class MainActivity : ComponentActivity() {
         } else {
             status = "${imports.imported} imported · ${imports.skipped} skipped" +
                 (imports.lastError?.let { ". $it" } ?: ".")
-            imports.lastPhoto?.let { view(it) }
+            if (imports.imported > 0) clearPhoto()
         }
     }
 
     private fun view(id: String) {
-        val token = epoch.get(); busy = true
-        worker.execute {
-            var bytes: ByteArray? = null
-            var photo: Bitmap? = null
-            try {
-                check(token == epoch.get()) { "Vault locked." }
-                bytes = native(5, name = id)
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                check(bounds.outWidth in 1..8192 && bounds.outHeight in 1..8192 &&
-                    bounds.outWidth.toLong() * bounds.outHeight <= 32_000_000) { "Unsupported photo dimensions." }
-                val options = BitmapFactory.Options().apply {
-                    inMutable = true
-                    while (bounds.outWidth / inSampleSize > 1600 || bounds.outHeight / inSampleSize > 1600) inSampleSize *= 2
-                }
-                photo = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: error("Unable to decode this photo.")
-                val ready = requireNotNull(photo); photo = null
-                runOnUiThread {
-                    if (token == epoch.get()) { clearPhoto(); bitmap = ready; busy = false }
-                    else { ready.eraseColor(0); ready.recycle() }
-                }
-            } catch (e: Exception) { fail(token, e) }
-            finally { bytes?.fill(0); photo?.eraseColor(0); photo?.recycle() }
+        busy = true
+        loadPhoto(id, 1600) { photo ->
+            busy = false
+            if (photo == null) {
+                status = "Slate couldn’t display this photo. You can still open other photos."
+            } else {
+                clearPhoto()
+                bitmap = photo
+                status = "Vault unlocked. Photos stay encrypted on this device."
+            }
         }
     }
-    private fun fail(token: Long, error: Exception) {
-        runCatching { native(6) }
-        runOnUiThread {
-            if (token == epoch.get()) { lock(); busy = false; status = error.message ?: "Vault operation failed." }
+
+    private fun loadPhoto(id: String, maxSide: Int, disposed: AtomicBoolean? = null, loaded: (Bitmap?) -> Unit) {
+        val token = epoch.get()
+        worker.execute {
+            if (token != epoch.get() || token == failedReadEpoch || disposed?.get() == true) return@execute
+            val bytes = try {
+                native(5, name = id)
+            } catch (e: Exception) {
+                // The native vault has already locked. Skip queued reads for this session.
+                failedReadEpoch = token
+                runOnUiThread {
+                    if (token == epoch.get()) {
+                        unreadablePhotos.add(id)
+                        lock()
+                        status = "Slate couldn’t read a photo from the vault. Unlock to view the other photos."
+                    }
+                }
+                return@execute
+            }
+            val photo = try {
+                decodePhoto(bytes, maxSide)
+            } catch (_: Exception) {
+                null
+            } finally {
+                bytes.fill(0)
+            }
+            runOnUiThread {
+                if (token == epoch.get() && disposed?.get() != true) loaded(photo)
+                else { photo?.eraseColor(0); photo?.recycle() }
+            }
         }
     }
     override fun onStart() {
@@ -469,6 +536,20 @@ class MainActivity : ComponentActivity() {
         worker.shutdown()
         super.onDestroy()
     }
+}
+
+internal fun decodePhoto(bytes: ByteArray, maxSide: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth !in 1..8192 || bounds.outHeight !in 1..8192 ||
+        bounds.outWidth.toLong() * bounds.outHeight > 32_000_000) return null
+
+    val options = BitmapFactory.Options().apply {
+        inMutable = true
+        inSampleSize = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize > maxSide) inSampleSize *= 2
+    }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
 }
 
 private class WipingOutput : java.io.ByteArrayOutputStream() {
