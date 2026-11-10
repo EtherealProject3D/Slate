@@ -23,12 +23,16 @@ The libraries are required: the app never silently falls back to plaintext stora
 
 New vaults use a four-digit PIN. Existing vaults still use their passphrase.
 Save the displayed recovery key separately. Recovery on this device can set a new PIN.
-Selecting a photo backgrounds and locks Slate; unlock again to finish importing it.
+Use **Import photo** to select an image in Android’s photo picker. If the picker
+backgrounds and locks Slate, unlock again to finish the import.
 Only JPEG/PNG up to 20 MiB and 32 million pixels are accepted. Originals are kept.
 No network/media permission or cloud adapter exists.
 
-The CI `slate-android-preview` APK installs alongside Slate as **Slate Preview 2**
-with a separate vault, so you can test setup without replacing a previous debug build.
+The CI `slate-android-preview` artifact builds **Slate Tablet** with its own
+application ID and vault. For tablet builds that can update each other, sign the
+CI APK locally using `sign-tablet.ps1` and the Android SDK's `apksigner.jar`.
+The script keeps the reusable signing key in Local AppData on the signing PC.
+Future installs must use the same key and an increased Android version code.
 
 ## Upgrade an existing installation
 

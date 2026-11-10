@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
@@ -65,11 +66,20 @@ class MainActivity : ComponentActivity() {
     private fun native(op: Int, pass: ByteArray = byteArrayOf(), device: ByteArray = byteArrayOf(),
                        data: ByteArray = byteArrayOf(), name: String = ""): ByteArray =
         CoreBridge.call(op, root.absolutePath, pass, device, data, name)
-    private val picker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    private val picker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             pendingUri = uri
-            status = "Photo selected. Unlock your vault to import it. The original is kept."
+            if (unlocked && !busy) {
+                importPendingPhoto()
+            } else {
+                status = "Photo selected. Unlock Slate to finish importing it."
+            }
         }
+    }
+    private fun importPendingPhoto() {
+        val uri = pendingUri ?: return
+        pendingUri = null
+        importPhoto(uri)
     }
     private fun clearPhoto() { bitmap?.eraseColor(0); bitmap?.recycle(); bitmap = null }
     private fun lock() {
@@ -111,7 +121,9 @@ class MainActivity : ComponentActivity() {
                             }
                         } else {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { picker.launch(arrayOf("image/jpeg", "image/png")) }, enabled = !busy) { Text("Import photo") }
+                                Button(onClick = {
+                                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                }, enabled = !busy) { Text("Import photo") }
                                 OutlinedButton(onClick = { lock() }) { Text("Lock") }
                             }
                             if (recoveryOutput.isNotEmpty()) {
@@ -248,7 +260,7 @@ class MainActivity : ComponentActivity() {
                         failedPins = 0; retryAt = 0; retrySeconds = 0; recovering = false
                         unlocked = true; ids = listed; recoveryOutput = output; busy = false
                         status = "Vault unlocked. Photos stay encrypted on this device."
-                        pendingUri?.let { uri -> pendingUri = null; importPhoto(uri) }
+                        importPendingPhoto()
                     }
                 }
             } catch (e: Exception) {
@@ -273,6 +285,7 @@ class MainActivity : ComponentActivity() {
         val token = epoch.get(); busy = true
         worker.execute {
             var bytes: ByteArray? = null
+            var vaultOperation = false
             try {
                 check(token == epoch.get()) { "Vault locked." }
                 bytes = contentResolver.openInputStream(uri)?.use { stream ->
@@ -293,13 +306,28 @@ class MainActivity : ComponentActivity() {
                 check(bytes.size <= 20 * 1024 * 1024) { "Photo exceeds the 20 MiB limit." }
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                check(bounds.outMimeType in listOf("image/jpeg", "image/png") && bounds.outWidth in 1..8192 &&
-                    bounds.outHeight in 1..8192 && bounds.outWidth.toLong() * bounds.outHeight <= 32_000_000) { "Unsupported or oversized photo." }
+                check(bounds.outMimeType in listOf("image/jpeg", "image/png")) { "Choose a readable JPEG or PNG photo." }
+                check(bounds.outWidth in 1..8192 && bounds.outHeight in 1..8192 &&
+                    bounds.outWidth.toLong() * bounds.outHeight <= 32_000_000) {
+                    "Photo dimensions exceed Slate’s Android limit of 32 megapixels or 8,192 pixels per side."
+                }
                 check(token == epoch.get()) { "Vault locked." }
+                vaultOperation = true
                 val id = native(3, data = bytes, name = "Photo").toString(Charsets.UTF_8)
                 val listed = native(4).toString(Charsets.UTF_8).lines().filter { it.isNotEmpty() }
                 runOnUiThread { if (token == epoch.get()) { ids = listed; busy = false; status = "Photo encrypted. The original is kept."; view(id) } }
-            } catch (e: Exception) { fail(token, e) }
+            } catch (e: Exception) {
+                if (vaultOperation) {
+                    fail(token, e)
+                } else {
+                    runOnUiThread {
+                        if (token == epoch.get()) {
+                            busy = false
+                            status = e.message ?: "Could not import the selected photo."
+                        }
+                    }
+                }
+            }
             finally { bytes?.fill(0) }
         }
     }
