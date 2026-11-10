@@ -23,8 +23,9 @@ The libraries are required: the app never silently falls back to plaintext stora
 
 New vaults use a four-digit PIN. Existing vaults still use their passphrase.
 Save the displayed recovery key separately. Recovery on this device can set a new PIN.
-Use **Import photo** to select an image in Android’s photo picker. If the picker
-backgrounds and locks Slate, unlock again to finish the import.
+Use **Import photos** to select up to 50 images in Android’s photo picker. If Slate
+locks while the picker is open, enter your PIN and tap the keypad’s check button
+to unlock and finish the import.
 Only JPEG/PNG up to 20 MiB and 32 million pixels are accepted. Originals are kept.
 No network/media permission or cloud adapter exists.
 

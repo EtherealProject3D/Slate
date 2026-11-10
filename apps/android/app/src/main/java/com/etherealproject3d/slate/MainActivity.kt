@@ -1,5 +1,6 @@
 package com.etherealproject3d.slate
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -12,9 +13,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -23,9 +26,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -42,6 +47,19 @@ private val SlateColors = darkColorScheme(
 )
 
 private enum class VaultKind { Loading, New, Passphrase, Pin, Unavailable }
+
+private const val MAX_IMPORT_BATCH = 50
+private const val PENDING_PHOTOS = "slate.pendingPhotos"
+
+internal class PhotoImports : ViewModel() {
+    val pending = ArrayDeque<Uri>()
+    var initialized = false
+    var active: Uri? = null
+    var imported = 0
+    var skipped = 0
+    var lastError: String? = null
+    var lastPhoto: String? = null
+}
 
 class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
@@ -61,36 +79,56 @@ class MainActivity : ComponentActivity() {
     private var status by mutableStateOf("Checking this device for a vault…")
     private var ids by mutableStateOf(emptyList<String>())
     private var bitmap by mutableStateOf<Bitmap?>(null)
-    private var pendingUri: Uri? = null
+    private val imports by viewModels<PhotoImports>()
+    private var resumed = false
     private lateinit var root: File
     private fun native(op: Int, pass: ByteArray = byteArrayOf(), device: ByteArray = byteArrayOf(),
                        data: ByteArray = byteArrayOf(), name: String = ""): ByteArray =
         CoreBridge.call(op, root.absolutePath, pass, device, data, name)
-    private val picker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) {
-            pendingUri = uri
-            if (unlocked && !busy) {
-                importPendingPhoto()
-            } else {
-                status = "Photo selected. Unlock Slate to finish importing it."
+    private val picker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_IMPORT_BATCH)) { uris ->
+        if (uris.isNotEmpty() && imports.pending.isEmpty()) {
+            val selected = uris.distinct()
+            imports.imported = 0
+            imports.skipped = (selected.size - MAX_IMPORT_BATCH).coerceAtLeast(0)
+            imports.lastError = if (imports.skipped > 0) "Select up to $MAX_IMPORT_BATCH photos at a time." else null
+            imports.lastPhoto = null
+            selected.take(MAX_IMPORT_BATCH).forEach { uri ->
+                runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                imports.pending.addLast(uri)
             }
+            status = pendingImportMessage()
+            importPendingPhoto()
         }
     }
+
+    private fun pendingImportMessage(): String {
+        val count = imports.pending.size
+        return if (count == 1) "1 photo selected. Unlock Slate to import it."
+        else "$count photos selected. Unlock Slate to import them."
+    }
+
+    private fun releasePhoto(uri: Uri) {
+        runCatching { contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+    }
+
     private fun importPendingPhoto() {
-        val uri = pendingUri ?: return
-        pendingUri = null
+        if (!resumed || !unlocked || busy || imports.active != null) return
+        val uri = imports.pending.firstOrNull() ?: return
+        imports.active = uri
         importPhoto(uri)
     }
     private fun clearPhoto() { bitmap?.eraseColor(0); bitmap?.recycle(); bitmap = null }
     private fun lock() {
         epoch.incrementAndGet(); unlocked = false
         pass = ""; confirmation = ""; recovering = false; recoveryInput = ""; recoveryOutput = ""
-        ids = emptyList(); clearPhoto(); status = "Vault locked."
+        ids = emptyList(); clearPhoto(); busy = false
+        status = if (imports.pending.isEmpty()) "Vault locked." else pendingImportMessage()
         worker.execute { runCatching { native(6) } }
     }
     private val timer = object : Runnable {
         override fun run() {
             retrySeconds = ((retryAt - SystemClock.elapsedRealtime() + 999) / 1000).toInt().coerceAtLeast(0)
+            importPendingPhoto()
             if (unlocked && !busy) {
                 val token = epoch.get()
                 worker.execute {
@@ -104,6 +142,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         root = File(noBackupFilesDir, "vault")
+        if (!imports.initialized) {
+            imports.initialized = true
+            savedInstanceState?.getStringArrayList(PENDING_PHOTOS)?.take(MAX_IMPORT_BATCH)
+                ?.forEach { imports.pending.addLast(Uri.parse(it)) }
+            contentResolver.persistedUriPermissions
+                .filter { it.isReadPermission && it.uri !in imports.pending }
+                .forEach { releasePhoto(it.uri) }
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         handler.post(timer)
         setContent {
@@ -123,7 +169,7 @@ class MainActivity : ComponentActivity() {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = {
                                     picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                                }, enabled = !busy) { Text("Import photo") }
+                                }, enabled = !busy && imports.pending.isEmpty()) { Text("Import photos") }
                                 OutlinedButton(onClick = { lock() }) { Text("Lock") }
                             }
                             if (recoveryOutput.isNotEmpty()) {
@@ -147,6 +193,20 @@ class MainActivity : ComponentActivity() {
         val settingPin = creating || recovering
         val pin = settingPin || kind == VaultKind.Pin
         val waiting = !settingPin && pin && retrySeconds > 0
+        val ready = when {
+            settingPin -> pass.length == 4 && pass == confirmation && (!recovering || recoveryInput.length == 64)
+            pin -> pass.length == 4
+            else -> pass.isNotEmpty()
+        }
+        val submit: () -> Unit = {
+            if (!busy && !waiting && ready) {
+                authenticate(when {
+                    creating -> CoreBridge.CREATE_PIN
+                    recovering -> CoreBridge.RECOVER_TO_PIN
+                    else -> CoreBridge.UNLOCK
+                })
+            }
+        }
         OutlinedTextField(
             pass,
             { value -> if (pin) {
@@ -156,7 +216,11 @@ class MainActivity : ComponentActivity() {
             enabled = !busy && !waiting,
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = if (pin) KeyboardType.NumberPassword else KeyboardType.Password),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = if (pin) KeyboardType.NumberPassword else KeyboardType.Password,
+                imeAction = if (settingPin) ImeAction.Next else ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(onDone = { if (!settingPin) submit() }),
         )
         if (settingPin) {
             OutlinedTextField(
@@ -182,19 +246,8 @@ class MainActivity : ComponentActivity() {
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             )
         }
-        val ready = when {
-            settingPin -> pass.length == 4 && pass == confirmation && (!recovering || recoveryInput.length == 64)
-            pin -> pass.length == 4
-            else -> pass.isNotEmpty()
-        }
         Button(
-            onClick = {
-                authenticate(when {
-                    creating -> CoreBridge.CREATE_PIN
-                    recovering -> CoreBridge.RECOVER_TO_PIN
-                    else -> CoreBridge.UNLOCK
-                })
-            },
+            onClick = submit,
             enabled = !busy && !waiting && ready,
         ) {
             Text(when {
@@ -227,10 +280,8 @@ class MainActivity : ComponentActivity() {
                 kind = detected
                 if (updateStatus) status = when (detected) {
                     VaultKind.New -> "Choose a PIN for your encrypted vault on this device."
-                    VaultKind.Pin -> if (pendingUri == null) "Enter your PIN to unlock Slate." else
-                        "Photo selected. Enter your PIN to import it."
-                    VaultKind.Passphrase -> if (pendingUri == null) "Enter the passphrase for your existing vault." else
-                        "Photo selected. Enter your passphrase to import it."
+                    VaultKind.Pin -> if (imports.pending.isEmpty()) "Enter your PIN to unlock Slate." else pendingImportMessage()
+                    VaultKind.Passphrase -> if (imports.pending.isEmpty()) "Enter the passphrase for your existing vault." else pendingImportMessage()
                     else -> "Could not read the vault on this device."
                 }
             }
@@ -283,11 +334,15 @@ class MainActivity : ComponentActivity() {
     }
     private fun importPhoto(uri: Uri) {
         val token = epoch.get(); busy = true
+        val processed = imports.imported + imports.skipped
+        status = "Importing photo ${processed + 1} of ${processed + imports.pending.size}…"
         worker.execute {
             var bytes: ByteArray? = null
+            var id: String? = null
+            var error: String? = null
             var vaultOperation = false
             try {
-                check(token == epoch.get()) { "Vault locked." }
+                if (token != epoch.get()) return@execute
                 bytes = contentResolver.openInputStream(uri)?.use { stream ->
                     // Bounded copy works on minSdk 26 (InputStream.readNBytes needs newer Android).
                     val output = WipingOutput()
@@ -311,26 +366,49 @@ class MainActivity : ComponentActivity() {
                     bounds.outWidth.toLong() * bounds.outHeight <= 32_000_000) {
                     "Photo dimensions exceed Slate’s Android limit of 32 megapixels or 8,192 pixels per side."
                 }
-                check(token == epoch.get()) { "Vault locked." }
+                if (token != epoch.get()) return@execute
                 vaultOperation = true
-                val id = native(3, data = bytes, name = "Photo").toString(Charsets.UTF_8)
-                val listed = native(4).toString(Charsets.UTF_8).lines().filter { it.isNotEmpty() }
-                runOnUiThread { if (token == epoch.get()) { ids = listed; busy = false; status = "Photo encrypted. The original is kept."; view(id) } }
+                id = native(3, data = bytes, name = "Photo").toString(Charsets.UTF_8)
+                vaultOperation = false
             } catch (e: Exception) {
-                if (vaultOperation) {
-                    fail(token, e)
-                } else {
-                    runOnUiThread {
-                        if (token == epoch.get()) {
-                            busy = false
-                            status = e.message ?: "Could not import the selected photo."
-                        }
-                    }
-                }
+                if (token == epoch.get()) error = e.message ?: "Could not import the selected photo."
+            } finally {
+                bytes?.fill(0)
+                runOnUiThread { finishPhotoImport(uri, token, id, error, vaultOperation) }
             }
-            finally { bytes?.fill(0) }
         }
     }
+
+    private fun finishPhotoImport(uri: Uri, token: Long, id: String?, error: String?, vaultFailed: Boolean) {
+        imports.active = null
+        if (id != null || error != null) {
+            imports.pending.removeFirst()
+            releasePhoto(uri)
+            if (id != null) {
+                imports.imported++
+                imports.lastPhoto = id
+            } else {
+                imports.skipped++
+                imports.lastError = error
+            }
+        }
+        if (token != epoch.get()) return
+        busy = false
+        if (vaultFailed) {
+            lock()
+            status = error ?: "Vault locked. Unlock Slate to continue importing."
+            return
+        }
+        if (id != null) ids = (ids + id).sorted()
+        if (imports.pending.isNotEmpty()) {
+            importPendingPhoto()
+        } else {
+            status = "${imports.imported} imported · ${imports.skipped} skipped" +
+                (imports.lastError?.let { ". $it" } ?: ".")
+            imports.lastPhoto?.let { view(it) }
+        }
+    }
+
     private fun view(id: String) {
         val token = epoch.get(); busy = true
         worker.execute {
@@ -367,8 +445,30 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         if (::root.isInitialized && !unlocked) readVaultKind()
     }
-    override fun onStop() { lock(); busy = false; super.onStop() }
-    override fun onDestroy() { handler.removeCallbacks(timer); worker.shutdown(); super.onDestroy() }
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        importPendingPhoto()
+    }
+    override fun onPause() {
+        resumed = false
+        super.onPause()
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // Retained state keeps active work on rotation. On process death, skip
+        // the in-flight item because its vault write may already have completed.
+        outState.putStringArrayList(PENDING_PHOTOS, ArrayList(
+            imports.pending.filterNot { it == imports.active }.map(Uri::toString)
+        ))
+    }
+    override fun onStop() { lock(); super.onStop() }
+    override fun onDestroy() {
+        handler.removeCallbacks(timer)
+        if (isFinishing) imports.pending.forEach(::releasePhoto)
+        worker.shutdown()
+        super.onDestroy()
+    }
 }
 
 private class WipingOutput : java.io.ByteArrayOutputStream() {
