@@ -521,13 +521,9 @@ impl App {
         let catalog = self.store.albums()?;
         self.set_album_catalog(catalog);
         self.gallery.all = self.store.list()?;
-        self.gallery.all.sort_by_cached_key(|id| {
-            std::cmp::Reverse(
-                fs::metadata(self.root.join(format!("{id}.vobj")))
-                    .and_then(|entry| entry.created())
-                    .ok(),
-            )
-        });
+        self.gallery
+            .all
+            .sort_by_cached_key(|id| std::cmp::Reverse(self.store.photo_created(id).ok()));
         Ok(())
     }
 

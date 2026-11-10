@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use super::*;
+use crate::sync::SyncIndex;
 
 const CATALOG: &str = "albums.vcat";
 const MAX_CATALOG: usize = 1024 * 1024;
@@ -31,6 +32,44 @@ impl AlbumCatalog {
 }
 
 impl LocalVault {
+    /// Materialize a complete shared album catalog after local changes have
+    /// been journaled. Stable album IDs make moves independent of row order.
+    pub fn apply_synced_albums(&mut self, index: &SyncIndex) -> Result<AlbumCatalog> {
+        let mut names = Vec::new();
+        let mut rows = BTreeMap::new();
+        let mut used =
+            std::collections::BTreeSet::from(["all photos".to_owned(), "main album".to_owned()]);
+        for (id, name) in index.albums() {
+            if names.len() >= MAX_ALBUMS {
+                return Err(VaultError::AlbumLimit);
+            }
+            let mut label = name.to_owned();
+            if !used.insert(label.to_lowercase()) {
+                for suffix in 1..=MAX_ALBUMS {
+                    let tail = format!(" ({suffix})");
+                    let limit = name.floor_char_boundary(120 - tail.len());
+                    label = format!("{}{tail}", &name[..limit]);
+                    if used.insert(label.to_lowercase()) {
+                        break;
+                    }
+                }
+            }
+            rows.insert(id, names.len());
+            names.push(label);
+        }
+        let mut membership = BTreeMap::new();
+        for id in self.list()?.into_iter().chain(self.recently_deleted()?) {
+            if let Some(row) = index.photo_album(&id).and_then(|album| rows.get(album)) {
+                membership.insert(id, *row);
+            }
+        }
+        self.update_albums(move |catalog| {
+            catalog.names.zeroize();
+            catalog.names = names;
+            catalog.membership = membership;
+            Ok(())
+        })
+    }
     pub fn albums(&mut self) -> Result<AlbumCatalog> {
         let session = self.vault.session()?;
         let path = self.root.join(CATALOG);

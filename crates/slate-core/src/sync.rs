@@ -1,0 +1,195 @@
+//! Encrypted, replay-safe library changes shared by the desktop and tablet.
+//! Photo payloads use the existing encrypted-object format; this log carries
+//! the library state needed to agree on albums, moves, and deletions.
+
+use crate::store::valid_id;
+use crate::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+const LOG_DOMAIN: &[u8] = b"slate-library-change-v1";
+pub(crate) const MAX_RECORD: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct Revision {
+    counter: u64,
+    device: [u8; 16],
+    event: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PhotoState {
+    Active,
+    Trash,
+    Deleted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LibraryChange {
+    Photo { id: String, state: PhotoState },
+    Album { id: String, name: Option<String> },
+    Assignment { id: String, album: Option<String> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SyncRecord {
+    revision: Revision,
+    change: LibraryChange,
+}
+
+impl SyncRecord {
+    fn validate(&self) -> Result<()> {
+        if self.revision.counter == 0 || self.revision.counter == u64::MAX {
+            return Err(VaultError::InvalidFormat);
+        }
+        let valid = match &self.change {
+            LibraryChange::Photo { id, .. } => valid_id(id),
+            LibraryChange::Album { id, name } => {
+                valid_id(id)
+                    && name.as_ref().is_none_or(|value| {
+                        !value.is_empty()
+                            && value.len() <= 120
+                            && value.trim() == value
+                            && !value.chars().any(char::is_control)
+                    })
+            }
+            LibraryChange::Assignment { id, album } => {
+                valid_id(id) && album.as_ref().is_none_or(|id| valid_id(id))
+            }
+        };
+        if !valid {
+            return Err(VaultError::InvalidFormat);
+        }
+        Ok(())
+    }
+}
+
+impl Vault {
+    /// Opaque identifier for finding this vault's namespace in the relay.
+    pub fn sync_id(&mut self) -> Result<String> {
+        Ok(hex(&self.session()?.vault_id))
+    }
+
+    pub fn encrypt_change(&mut self, record: &SyncRecord) -> Result<Vec<u8>> {
+        record.validate()?;
+        let session = self.session()?;
+        let plain =
+            Zeroizing::new(serde_json::to_vec(record).map_err(|_| VaultError::InvalidFormat)?);
+        let blob = seal(
+            &session.master,
+            &plain,
+            &slot_aad(LOG_DOMAIN, &session.vault_id),
+        )?;
+        if blob.len() > MAX_RECORD {
+            return Err(VaultError::TooLarge);
+        }
+        Ok(blob)
+    }
+
+    pub fn decrypt_change(&mut self, blob: &[u8]) -> Result<SyncRecord> {
+        if blob.len() > MAX_RECORD {
+            return Err(VaultError::TooLarge);
+        }
+        let session = self.session()?;
+        let plain = open(
+            &session.master,
+            blob,
+            &slot_aad(LOG_DOMAIN, &session.vault_id),
+        )?;
+        let record: SyncRecord =
+            serde_json::from_slice(&plain).map_err(|_| VaultError::InvalidFormat)?;
+        record.validate()?;
+        Ok(record)
+    }
+}
+
+struct Entry<T> {
+    revision: Revision,
+    value: T,
+}
+
+#[derive(Default)]
+pub struct SyncIndex {
+    clock: u64,
+    photos: BTreeMap<String, Entry<PhotoState>>,
+    albums: BTreeMap<String, Entry<Option<String>>>,
+    assignments: BTreeMap<String, Entry<Option<String>>>,
+}
+
+impl SyncIndex {
+    /// Derive the next revision after replaying the local journal and any
+    /// remote records already received. The caller persists before publishing.
+    pub fn record(&self, device: [u8; 16], change: LibraryChange) -> Result<SyncRecord> {
+        let revision = Revision {
+            counter: self.clock.checked_add(1).ok_or(VaultError::TooLarge)?,
+            device,
+            event: random()?,
+        };
+        let record = SyncRecord { revision, change };
+        record.validate()?;
+        Ok(record)
+    }
+
+    /// Replay is idempotent and independent of arrival order. Permanent
+    /// deletion is terminal, even when an offline device later sends a restore.
+    pub fn apply(&mut self, record: SyncRecord) -> Result<()> {
+        record.validate()?;
+        let SyncRecord { revision, change } = record;
+        self.clock = self.clock.max(revision.counter);
+        match change {
+            LibraryChange::Photo { id, state } => match self.photos.get(&id) {
+                Some(entry) if entry.value == PhotoState::Deleted => {}
+                _ if state == PhotoState::Deleted => {
+                    self.photos.insert(
+                        id,
+                        Entry {
+                            revision,
+                            value: state,
+                        },
+                    );
+                }
+                _ => assign(&mut self.photos, id, revision, state),
+            },
+            LibraryChange::Album { id, name } => assign(&mut self.albums, id, revision, name),
+            LibraryChange::Assignment { id, album } => {
+                assign(&mut self.assignments, id, revision, album)
+            }
+        }
+        Ok(())
+    }
+
+    pub fn photo_state(&self, id: &str) -> Option<PhotoState> {
+        self.photos.get(id).map(|entry| entry.value)
+    }
+
+    pub fn photo_states(&self) -> impl Iterator<Item = (&str, PhotoState)> {
+        self.photos
+            .iter()
+            .map(|(id, entry)| (id.as_str(), entry.value))
+    }
+
+    pub fn album_name(&self, id: &str) -> Option<&str> {
+        self.albums.get(id)?.value.as_deref()
+    }
+
+    pub fn albums(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.albums
+            .iter()
+            .filter_map(|(id, entry)| Some((id.as_str(), entry.value.as_deref()?)))
+    }
+
+    pub fn photo_album(&self, id: &str) -> Option<&str> {
+        let album = self.assignments.get(id)?.value.as_deref()?;
+        self.album_name(album)?;
+        Some(album)
+    }
+}
+
+fn assign<T>(entries: &mut BTreeMap<String, Entry<T>>, id: String, revision: Revision, value: T) {
+    if entries
+        .get(&id)
+        .is_none_or(|entry| revision > entry.revision)
+    {
+        entries.insert(id, Entry { revision, value });
+    }
+}

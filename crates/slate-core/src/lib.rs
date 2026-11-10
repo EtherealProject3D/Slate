@@ -1,6 +1,9 @@
 //! Local vault encryption. Cloud transfer and sync remain disabled.
 #![forbid(unsafe_code)]
+pub mod pairing;
 mod store;
+pub mod sync;
+pub mod vault_set;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -52,6 +55,8 @@ pub enum VaultError {
     TooLarge,
     WeakPassphrase,
     InvalidPin,
+    DuplicatePin,
+    VaultLimit,
     InvalidAlbumName,
     DuplicateAlbum,
     AlbumNotFound,
@@ -72,6 +77,8 @@ impl std::fmt::Display for VaultError {
                 "Use a passphrase of at least 12 characters (maximum 1024 bytes)."
             }
             Self::InvalidPin => "Enter exactly four digits.",
+            Self::DuplicatePin => "This PIN already opens a vault on this device.",
+            Self::VaultLimit => "This device has reached its vault limit.",
             Self::InvalidAlbumName => "Enter an album name of up to 120 bytes.",
             Self::DuplicateAlbum => "An album already uses that name.",
             Self::AlbumNotFound => "This album no longer exists.",

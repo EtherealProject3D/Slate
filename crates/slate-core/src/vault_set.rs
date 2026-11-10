@@ -1,0 +1,186 @@
+//! Device-local routing for PIN vaults. A PIN is verified against the same
+//! authenticated header used to unlock the vault. There is no PIN index.
+
+use crate::{
+    HEADER_LEN, LocalVault, Result, UnlockKind, Vault, VaultError, hex, pairing::PairingJoin,
+    random, read_bounded,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+const MAX_VAULTS: usize = 8;
+const SECONDARY: &str = "linked-vaults";
+
+pub struct VaultSet {
+    root: PathBuf,
+}
+
+impl VaultSet {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Route a PIN without changing the primary vault or its on-disk location.
+    pub fn unlock_pin(&self, pin: &[u8], device: &[u8; 32]) -> Result<LocalVault> {
+        UnlockKind::Pin.validate(pin)?;
+        self.matching_pin(&self.paths()?, pin, device)?
+            .ok_or(VaultError::Authentication)
+    }
+
+    pub fn has_pin_vault(&self) -> Result<bool> {
+        for path in self.paths()? {
+            if LocalVault::new(path).unlock_kind()? == Some(UnlockKind::Pin) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn create_pin(
+        &self,
+        pin: &[u8],
+        device: &[u8; 32],
+    ) -> Result<(LocalVault, Zeroizing<String>)> {
+        let _guard = self.lock_index()?;
+        let mut store = self.empty_slot(pin, device)?;
+        let recovery = store.create_with(UnlockKind::Pin, pin, device)?;
+        Ok((store, recovery))
+    }
+
+    /// Recover only the vault that authenticates this recovery key.
+    pub fn recover_pin(
+        &self,
+        recovery: &[u8],
+        new_pin: &[u8],
+        device: &[u8; 32],
+    ) -> Result<(LocalVault, Zeroizing<String>)> {
+        UnlockKind::Pin.validate(new_pin)?;
+        let _guard = self.lock_index()?;
+        let paths = self.paths()?;
+        let mut matched = None;
+        for path in &paths {
+            let header = read_bounded(&path.join("vault.header"), HEADER_LEN)?;
+            match Vault::verify_recovery_source(&header, recovery) {
+                Ok(()) if matched.is_none() => matched = Some(path),
+                Ok(()) => return Err(VaultError::Authentication),
+                Err(VaultError::Authentication) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let target = matched.ok_or(VaultError::Authentication)?;
+        let other: Vec<_> = paths
+            .iter()
+            .filter(|path| *path != target)
+            .cloned()
+            .collect();
+        if self.matching_pin(&other, new_pin, device)?.is_some() {
+            return Err(VaultError::DuplicatePin);
+        }
+        let mut store = LocalVault::new(target);
+        let new_recovery = store.recover_with(recovery, UnlockKind::Pin, new_pin, device)?;
+        Ok((store, new_recovery))
+    }
+
+    pub fn accept_link(
+        &self,
+        join: PairingJoin,
+        approval: &[u8],
+        pin: &[u8],
+        device: &[u8; 32],
+    ) -> Result<LocalVault> {
+        let _guard = self.lock_index()?;
+        let mut store = self.empty_slot(pin, device)?;
+        join.accept(&mut store, approval, pin, device)?;
+        Ok(store)
+    }
+
+    fn matching_pin(
+        &self,
+        paths: &[PathBuf],
+        pin: &[u8],
+        device: &[u8; 32],
+    ) -> Result<Option<LocalVault>> {
+        let mut found = None;
+        for path in paths {
+            let mut store = LocalVault::new(path);
+            if store.unlock_kind()? != Some(UnlockKind::Pin) {
+                continue;
+            }
+            match store.unlock(pin, device) {
+                Ok(()) if found.is_none() => found = Some(store),
+                Ok(()) => return Err(VaultError::DuplicatePin),
+                Err(VaultError::Authentication) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(found)
+    }
+
+    fn empty_slot(&self, pin: &[u8], device: &[u8; 32]) -> Result<LocalVault> {
+        UnlockKind::Pin.validate(pin)?;
+        let paths = self.paths()?;
+        if self.matching_pin(&paths, pin, device)?.is_some() {
+            return Err(VaultError::DuplicatePin);
+        }
+        if paths.len() >= MAX_VAULTS {
+            return Err(VaultError::VaultLimit);
+        }
+        let root = if paths.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(SECONDARY).join(hex(&random::<16>()?))
+        };
+        Ok(LocalVault::new(root))
+    }
+
+    fn lock_index(&self) -> Result<fs::File> {
+        fs::create_dir_all(&self.root)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("vault-set.lock"))?;
+        file.try_lock().map_err(|_| VaultError::Io)?;
+        Ok(file)
+    }
+
+    fn paths(&self) -> Result<Vec<PathBuf>> {
+        let mut result = Vec::new();
+        if header_exists(&self.root)? {
+            result.push(self.root.clone());
+        }
+        let secondary = self.root.join(SECONDARY);
+        if !secondary.try_exists()? {
+            return Ok(result);
+        }
+        for entry in fs::read_dir(secondary)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if entry.file_type()?.is_dir()
+                && name.len() == 32
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && header_exists(&entry.path())?
+            {
+                if result.len() >= MAX_VAULTS {
+                    return Err(VaultError::VaultLimit);
+                }
+                result.push(entry.path());
+            }
+        }
+        result.sort_unstable();
+        Ok(result)
+    }
+}
+
+fn header_exists(root: &Path) -> Result<bool> {
+    Ok(root.join("vault.header").try_exists()?)
+}

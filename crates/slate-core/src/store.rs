@@ -7,6 +7,7 @@ use std::{
 };
 
 mod albums;
+mod journal;
 pub use albums::AlbumCatalog;
 
 /// Only ciphertext is persisted. Use an app-private directory, never a sync folder.
@@ -23,6 +24,28 @@ impl LocalVault {
     }
     pub fn exists(&self) -> bool {
         self.root.join("vault.header").exists()
+    }
+
+    pub fn photo_created(&self, id: &str) -> Result<std::time::SystemTime> {
+        if !valid_id(id) {
+            return Err(VaultError::InvalidFormat);
+        }
+        Ok(fs::metadata(self.root.join(format!("{id}.vobj")))?.created()?)
+    }
+    pub(crate) fn pairing_header(&mut self) -> Result<Vec<u8>> {
+        let id = self.vault.session()?.vault_id;
+        let header = read_bounded(&self.root.join("vault.header"), HEADER_LEN)?;
+        if header.get(8..24) != Some(id.as_slice()) {
+            return Err(VaultError::Authentication);
+        }
+        Ok(header)
+    }
+
+    pub(crate) fn install_paired_header(&mut self, header: &[u8], vault: Vault) -> Result<()> {
+        fs::create_dir_all(&self.root)?;
+        write_new(&self.root.join("vault.header"), header)?;
+        self.vault = vault;
+        Ok(())
     }
     pub fn create(&mut self, pass: &[u8], device: &[u8; 32]) -> Result<Zeroizing<String>> {
         self.create_with(UnlockKind::Passphrase, pass, device)
@@ -162,16 +185,39 @@ impl LocalVault {
         header: &[u8],
         recovery: &[u8],
     ) -> Result<bool> {
-        let target_vault = self.vault.session()?.vault_id;
+        self.vault.session()?;
         if !valid_id(id) || blob.len() < 40 || hex(&blob[24..40]) != id {
             return Err(VaultError::InvalidFormat);
         }
         let mut source = Vault::open_recovery_source(header, recovery)?;
         let photo = source.decrypt(blob)?;
+        self.save_reencrypted_photo(&photo, &blob[8..40])
+    }
+
+    /// Copy active photos from another unlocked local vault. The originals
+    /// and their vault stay available, and repeating a copy skips existing data.
+    pub fn copy_photos_from(&mut self, source: &mut Self) -> Result<usize> {
+        let same_vault = self.vault.session()?.vault_id == source.vault.session()?.vault_id;
+        let mut copied = 0;
+        for id in source.list()? {
+            let blob = source.encrypted_object(&id)?;
+            let added = if same_vault {
+                self.restore_encrypted_object(&id, &blob)?
+            } else {
+                let photo = source.vault.decrypt(&blob)?;
+                self.save_reencrypted_photo(&photo, &blob[8..40])?
+            };
+            copied += usize::from(added);
+        }
+        Ok(copied)
+    }
+
+    fn save_reencrypted_photo(&mut self, photo: &Photo, source_id: &[u8]) -> Result<bool> {
+        let target_vault = self.vault.session()?.vault_id;
         let digest = Sha256::new()
             .chain_update(b"slate-recovered-photo-v1")
             .chain_update(target_vault)
-            .chain_update(&blob[8..40])
+            .chain_update(source_id)
             .finalize();
         let new_id: [u8; 16] = digest[..16]
             .try_into()
@@ -408,7 +454,7 @@ impl LocalVault {
         self.vault.decrypt(&blob)
     }
 }
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()

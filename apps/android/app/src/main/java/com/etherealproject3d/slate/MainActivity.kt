@@ -110,6 +110,7 @@ class MainActivity : ComponentActivity() {
     private var pass by mutableStateOf("")
     private var confirmation by mutableStateOf("")
     private var recovering by mutableStateOf(false)
+    private var addingVault by mutableStateOf(false)
     private var kind by mutableStateOf(VaultKind.Loading)
     private var failedPins = 0
     private var retryAt = 0L
@@ -562,7 +563,7 @@ class MainActivity : ComponentActivity() {
     }
     private fun lock() {
         epoch.incrementAndGet(); unlocked = false
-        pass = ""; confirmation = ""; recovering = false; recoveryInput = ""; recoveryOutput = ""
+        pass = ""; confirmation = ""; recovering = false; addingVault = false; recoveryInput = ""; recoveryOutput = ""
         ids = emptyList(); library = LibraryData(); selected = emptySet(); selecting = false; action = null; actionIds = emptyList()
         clearPhoto(); busy = false
         runCatching { driveClient?.cancel() }
@@ -630,7 +631,7 @@ class MainActivity : ComponentActivity() {
                             Column(Modifier.widthIn(max = 400.dp).verticalScroll(rememberScrollState()),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                if (kind != VaultKind.Pin || recovering) Text(status)
+                                if (kind != VaultKind.Pin || recovering || addingVault) Text(status)
                                 if (kind in listOf(VaultKind.New, VaultKind.Pin, VaultKind.Passphrase)) {
                                     UnlockForm()
                                 } else if (kind == VaultKind.Unavailable) {
@@ -699,6 +700,11 @@ class MainActivity : ComponentActivity() {
                     }
                     HorizontalDivider()
                     Text("Lock and close when you leave Slate or lock the screen.")
+                    if (kind == VaultKind.Pin) OutlinedButton(enabled = !busy, onClick = {
+                        lock()
+                        addingVault = true
+                        status = "Choose a different PIN for the new vault."
+                    }) { Text("Create another vault") }
                 }
             }
         } else {
@@ -1011,7 +1017,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun UnlockForm() {
-        if (kind == VaultKind.Pin && !recovering) {
+        if (kind == VaultKind.Pin && !recovering && !addingVault) {
             PinPad(pass.length, !busy && retrySeconds == 0,
                 if (retrySeconds > 0) "Try again in ${retrySeconds}s" else status,
                 onDigit = { digit ->
@@ -1024,7 +1030,7 @@ class MainActivity : ComponentActivity() {
                 onRecover = { pass = ""; recovering = true })
             return
         }
-        val creating = kind == VaultKind.New
+        val creating = kind == VaultKind.New || addingVault
         val settingPin = creating || recovering
         val pin = settingPin || kind == VaultKind.Pin
         val waiting = !settingPin && pin && retrySeconds > 0
@@ -1036,6 +1042,7 @@ class MainActivity : ComponentActivity() {
         val submit: () -> Unit = {
             if (!busy && !waiting && ready) {
                 authenticate(when {
+                    addingVault -> CoreBridge.CREATE_ADDITIONAL_PIN
                     creating -> CoreBridge.CREATE_PIN
                     recovering -> CoreBridge.RECOVER_TO_PIN
                     else -> CoreBridge.UNLOCK
@@ -1092,7 +1099,10 @@ class MainActivity : ComponentActivity() {
                 else -> "Unlock"
             })
         }
-        if (!creating) {
+        if (addingVault) {
+            TextButton(onClick = { pass = ""; confirmation = ""; addingVault = false; status = "Enter your PIN to unlock Slate." },
+                enabled = !busy) { Text("Back to unlock") }
+        } else if (!creating) {
             TextButton(onClick = {
                 pass = ""; confirmation = ""; recoveryInput = ""; recovering = !recovering
             }, enabled = !busy) { Text(if (recovering) "Back to unlock" else "Use recovery key") }
@@ -1145,7 +1155,7 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     if (token == epoch.get()) {
                         if (op != CoreBridge.UNLOCK) kind = VaultKind.Pin
-                        failedPins = 0; retryAt = 0; retrySeconds = 0; recovering = false
+                        failedPins = 0; retryAt = 0; retrySeconds = 0; recovering = false; addingVault = false
                         savePinThrottle()
                         unlocked = true; applyLibrary(data); recoveryOutput = output; busy = false
                         status = "Vault unlocked. Photos stay encrypted on this device."

@@ -1,5 +1,6 @@
 use slate_core::{
     LocalVault, MAX_MEDIA, Result, UnlockKind, VaultError, random_secret, read_bounded,
+    vault_set::VaultSet,
 };
 use std::{
     cell::RefCell,
@@ -142,6 +143,7 @@ impl App {
                 self.security.lock_on_minimize = !self.security.lock_on_minimize;
                 self.save_security();
             }
+            53 if self.flow.screen == Screen::Settings => self.begin_additional_vault(),
             1..=3 => self.authenticate(id)?,
             28..=38 => self.keypad(id)?,
             4 if self.flow.screen.is_library()

@@ -72,7 +72,8 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 52],
+    buttons: [HWND; 53],
+    additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
     connection: Connection,
@@ -235,6 +236,7 @@ impl Flow {
             "Restore from Drive",
             "Restore selected",
             "Back to Google Drive",
+            "Create another vault",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -275,6 +277,7 @@ impl Flow {
             album_name,
             restore_list,
             buttons,
+            additional_vault: false,
             attempts: 0,
             retry_after: None,
             connection: Connection::Idle,
@@ -322,6 +325,7 @@ impl App {
             (Screen::Recover, VK_RETURN) if focus == self.flow.recovery => Some(3),
             (Screen::NewAlbum, VK_RETURN) if focus == self.flow.album_name => Some(16),
             (Screen::Recover, VK_ESCAPE) => Some(9),
+            (Screen::Create, VK_ESCAPE) if self.flow.additional_vault => Some(9),
             (Screen::NewAlbum, VK_ESCAPE) => Some(17),
             (Screen::DriveRestore, VK_ESCAPE) => Some(52),
             _ => None,
@@ -364,6 +368,7 @@ impl App {
             &[4]
         } else {
             match screen {
+                Create if self.flow.additional_vault => &[1, 9],
                 Create => &[1],
                 Unlock if keypad => &[29, 30, 31, 32, 33, 34, 35, 36, 37, 28, 38, 8],
                 Unlock => &[2, 8],
@@ -388,6 +393,7 @@ impl App {
                 Trash => &[],
                 MovePhotos => &[26, 20, 21],
                 Viewer => &[26, 6, 7, 22, 24, 23, 25],
+                Settings if pin => &[40, 41, 42, 53, 4],
                 Settings => &[40, 41, 42, 4],
             }
         };
@@ -794,6 +800,15 @@ impl App {
         }
     }
 
+    pub(super) fn begin_additional_vault(&mut self) {
+        if self.flow.kind == UnlockKind::Pin && self.store.vault.is_unlocked() {
+            self.lock_pixels();
+            self.clear_fields();
+            self.flow.additional_vault = true;
+            self.page(Screen::Create, "Choose a different PIN for the new vault.");
+        }
+    }
+
     pub(super) fn authenticate(&mut self, id: usize) -> Result<()> {
         if !matches!(
             (id, self.flow.screen),
@@ -818,6 +833,7 @@ impl App {
             return Ok(());
         }
         if id == 1
+            && !self.flow.additional_vault
             && let Some(kind) = self.store.unlock_kind()?
         {
             self.flow.kind = kind;
@@ -841,10 +857,25 @@ impl App {
             return Ok(());
         }
         let device = self.device(id != 2, id == 3)?;
+        let vaults = VaultSet::new(&self.root);
         let recovery = match id {
+            1 if self.flow.additional_vault => {
+                let (store, key) = vaults.create_pin(pass.as_bytes(), &device)?;
+                self.store = store;
+                self.flow.additional_vault = false;
+                Some(key)
+            }
             1 => Some(self.store.create_with(kind, pass.as_bytes(), &device)?),
             2 => {
-                match self.store.unlock(pass.as_bytes(), &device) {
+                let unlocked = if kind == UnlockKind::Pin {
+                    vaults
+                        .unlock_pin(pass.as_bytes(), &device)
+                        .map(|store| self.store = store)
+                } else {
+                    self.store = LocalVault::new(&self.root);
+                    self.store.unlock(pass.as_bytes(), &device)
+                };
+                match unlocked {
                     Err(VaultError::Authentication) if kind == UnlockKind::Pin => {
                         self.flow.attempts += 1;
                         let message = if self.flow.attempts == 5 {
@@ -860,6 +891,11 @@ impl App {
                     result => result?,
                 }
                 None
+            }
+            _ if kind == UnlockKind::Pin => {
+                let (store, key) = vaults.recover_pin(key.as_bytes(), pass.as_bytes(), &device)?;
+                self.store = store;
+                Some(key)
             }
             _ => Some(
                 self.store
@@ -890,6 +926,11 @@ impl App {
                 self.page(Screen::Recover, "Reset access with your recovery key.");
             }
             (9, Screen::Recover) => {
+                self.clear_fields();
+                self.page(Screen::Unlock, "Unlock Slate to see your photos.");
+            }
+            (9, Screen::Create) if self.flow.additional_vault => {
+                self.flow.additional_vault = false;
                 self.clear_fields();
                 self.page(Screen::Unlock, "Unlock Slate to see your photos.");
             }
@@ -1150,6 +1191,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             40 => rect(area.right - 186, 23, 154, 38),
             41 => rect(panel.right - 176, panel.top + 68, 154, 38),
             42 => rect(panel.right - 176, panel.top + 139, 154, 38),
+            53 => rect(panel.left, panel.bottom + 12, 192, 38),
             4 => rect(panel.left, area.bottom - 62, 154, 42),
             _ => RECT::default(),
         };

@@ -122,6 +122,16 @@ class VaultIntegrationTest {
             val migrated = call(fresh, 4).toString(Charsets.UTF_8).lines().single { it != backedUpId }
             assertNotEquals(id, migrated)
             assertArrayEquals(pixels, call(fresh, 5, name = migrated))
+            val secondaryPin = "4628".toByteArray()
+            call(fresh, CoreBridge.CREATE_ADDITIONAL_PIN, secondaryPin, freshDevice).fill(0)
+            val privateId = call(fresh, 3, data = pixels, name = "private.jpg").toString(Charsets.UTF_8)
+            call(fresh, 6)
+            call(fresh, CoreBridge.UNLOCK, pin, freshDevice)
+            assertFalse(call(fresh, 4).toString(Charsets.UTF_8).lines().contains(privateId))
+            call(fresh, 6)
+            call(fresh, CoreBridge.UNLOCK, secondaryPin, freshDevice)
+            assertEquals(privateId, call(fresh, 4).toString(Charsets.UTF_8))
+            call(fresh, 6)
         } finally {
             call(legacy, 6)
             pin.fill(0); legacyPass.fill(0); freshDevice.fill(0); legacyDevice.fill(0); recovery.fill(0)
