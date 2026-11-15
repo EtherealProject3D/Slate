@@ -22,6 +22,7 @@ pub(super) enum Screen {
     SaveRecovery,
     Drive,
     DriveRestore,
+    DriveManage,
     Albums,
     Photos,
     Trash,
@@ -73,7 +74,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 60],
+    buttons: [HWND; 68],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -245,6 +246,14 @@ impl Flow {
             "Sync from backup",
             "Back",
             "Connect pasted invitation",
+            "Manage backups",
+            "Refresh",
+            "Delete from Drive",
+            "Delete from Drive",
+            "Previous page",
+            "Next page",
+            "Back to Google Drive",
+            "Cancel",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -336,6 +345,7 @@ impl App {
             (Screen::Create, VK_ESCAPE) if self.flow.additional_vault => Some(9),
             (Screen::NewAlbum, VK_ESCAPE) => Some(17),
             (Screen::DriveRestore, VK_ESCAPE) => Some(52),
+            (Screen::DriveManage, VK_ESCAPE) => Some(67),
             _ => None,
         }
     }
@@ -383,7 +393,7 @@ impl App {
                 Recover => &[3, 9],
                 SaveRecovery => &[10],
                 Drive => match self.flow.connection {
-                    Connection::Idle if self.flow.drive_saved => &[11, 43, 49, 50, 58, 12],
+                    Connection::Idle if self.flow.drive_saved => &[11, 43, 49, 50, 58, 61, 12],
                     Connection::Idle => &[11, 12],
                     Connection::SigningIn(..) => &[12],
                     Connection::Review(_) => &[13, 12],
@@ -391,6 +401,7 @@ impl App {
                 },
                 DriveRestore if self.drive_restore.busy() => &[52, 4],
                 DriveRestore => &[52, 51, 4],
+                DriveManage => self.manage_buttons(),
                 Albums => &[15, 5, 20, 21],
                 NewAlbum => &[16],
                 Photos if self.gallery.has_selection() => &[18, 19, 44, 45, 20, 21],
@@ -426,6 +437,7 @@ impl App {
             SaveRecovery => "Save your recovery key",
             Drive => "Google Drive",
             DriveRestore => "Restore from Google Drive",
+            DriveManage => "Manage backups",
             Albums => "Albums",
             Photos => self.gallery.album_name(),
             Trash => "Trash",
@@ -571,7 +583,7 @@ impl App {
                         54,
                     ),
                 )
-            } else if screen == DriveRestore {
+            } else if matches!(screen, DriveRestore | DriveManage) {
                 (
                     layout::rect(32, 24, area.right - 284, 36),
                     layout::rect(32, 81, area.right - 64, 54),
@@ -606,7 +618,7 @@ impl App {
             theme::center_static(self.status, keypad || screen == Viewer);
             for label in [self.title, self.status, self.flow.album_label] {
                 let canvas = screen.sidebar()
-                    || matches!(screen, Settings | DriveRestore)
+                    || matches!(screen, Settings | DriveRestore | DriveManage)
                     || screen == Drive && label == self.title;
                 SetWindowLongPtrW(label, GWLP_USERDATA, isize::from(canvas));
             }
@@ -710,6 +722,7 @@ impl App {
             for (position, id) in controls().filter(|id| visible(*id)).enumerate() {
                 let button = self.flow.buttons[id - 1];
                 let enabled = self.shared_control_enabled(id)
+                    && self.manage_enabled(id)
                     && match id {
                         20 => current_page > 0,
                         21 => current_page + 1 < page_count,
@@ -771,6 +784,9 @@ impl App {
         } else if screen == Screen::Link {
             theme::paint_background(dc, dirty, None);
             self.paint_shared(dc, area);
+        } else if screen == Screen::DriveManage {
+            theme::paint_background(dc, dirty, None);
+            self.paint_managed_backups(dc, area);
         } else if screen == Screen::DriveRestore {
             theme::paint_background(dc, dirty, None);
             theme::preference_text(
@@ -1224,6 +1240,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             49 => rect(x + 350, y, 160, 38),
             50 => rect(x, y + 50, 200, 38),
             58 => rect(x + 212, y + 50, 200, 38),
+            61 => rect(x + 424, y + 50, 164, 38),
             12 => rect(area.right - 186, 23, 154, 38),
             _ => RECT::default(),
         };
@@ -1233,6 +1250,16 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             52 => rect(area.right - 246, 23, 214, 38),
             51 => rect(area.right - 230, area.bottom - 62, 198, 42),
             4 => rect(32, area.bottom - 62, 154, 42),
+            _ => RECT::default(),
+        };
+    }
+    if screen == Screen::DriveManage {
+        return match id {
+            67 => rect(area.right - 246, 23, 214, 38),
+            62 | 68 => rect(32, area.bottom - 62, 140, 42),
+            63 | 64 => rect(area.right - 230, area.bottom - 62, 198, 42),
+            65 => rect(184, area.bottom - 62, 126, 42),
+            66 => rect(322, area.bottom - 62, 126, 42),
             _ => RECT::default(),
         };
     }

@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 mod drive;
 mod gallery;
 mod layout;
+mod manage;
 mod onboarding;
 mod restore;
 mod security;
@@ -47,6 +48,7 @@ struct App {
     gallery: gallery::Gallery,
     backup: drive::BackupCheck,
     drive_restore: restore::Restore,
+    managed_backups: manage::Manage,
     was_unlocked: bool,
     security: security::Preferences,
     last_activity: Instant,
@@ -124,7 +126,10 @@ impl App {
             ),
             screen
                 if screen.is_library()
-                    || matches!(screen, Screen::Settings | Screen::DriveRestore) =>
+                    || matches!(
+                        screen,
+                        Screen::Settings | Screen::DriveRestore | Screen::DriveManage
+                    ) =>
             {
                 self.page(
                     Screen::Unlock,
@@ -144,6 +149,7 @@ impl App {
         }
         self.activity();
         match id {
+            61..=68 => self.manage_command(id)?,
             43 if self.flow.screen == Screen::Drive && self.flow.drive_restore_available() => {
                 self.start_shared_transfer(shared::Transfer::Upload)
             }
@@ -166,7 +172,7 @@ impl App {
             4 if self.flow.screen.is_library()
                 || matches!(
                     self.flow.screen,
-                    Screen::Settings | Screen::DriveRestore | Screen::Link
+                    Screen::Settings | Screen::DriveRestore | Screen::DriveManage | Screen::Link
                 ) =>
             {
                 self.lock()
@@ -200,6 +206,7 @@ impl App {
         self.gallery = gallery::Gallery::default();
         self.backup = drive::BackupCheck::default();
         self.clear_drive_restore();
+        self.clear_managed_backups();
         self.was_unlocked = false;
     }
 
@@ -389,6 +396,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     app.poll_drive();
                     app.poll_drive_restore();
+                    app.poll_managed_backups();
                     app.poll_shared();
                     if app.backup.poll() {
                         unsafe {
@@ -453,7 +461,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     app.end_drag();
                     let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
-                    let result = if app.gallery.actions_open() {
+                    let result = if app.flow.screen == Screen::DriveManage {
+                        app.click_managed_backup(x, y)
+                    } else if app.gallery.actions_open() {
                         app.activity();
                         app.click_gallery_actions(x, y)
                     } else {
@@ -667,6 +677,7 @@ pub fn run() {
             gallery: gallery::Gallery::default(),
             backup: drive::BackupCheck::default(),
             drive_restore: restore::Restore::default(),
+            managed_backups: manage::Manage::default(),
             was_unlocked: false,
             security,
             shared: shared::Shared::default(),

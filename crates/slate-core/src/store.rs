@@ -288,6 +288,11 @@ impl LocalVault {
 
     /// Read the original filename from an authenticated backup without restoring it.
     pub fn inspect_encrypted_object(&mut self, id: &str, blob: &[u8]) -> Result<Zeroizing<String>> {
+        Ok(self.read_encrypted_backup(id, blob)?.name)
+    }
+
+    /// Preview an authenticated cloud object without writing it into the vault.
+    pub fn read_encrypted_backup(&mut self, id: &str, blob: &[u8]) -> Result<Photo> {
         if !self.vault.is_unlocked() {
             return Err(VaultError::Locked);
         }
@@ -295,7 +300,7 @@ impl LocalVault {
         {
             return Err(VaultError::InvalidFormat);
         }
-        Ok(self.vault.decrypt(blob)?.name)
+        self.vault.decrypt(blob)
     }
 
     /// Move a photo to the encrypted Recently Deleted area without changing its
@@ -599,6 +604,11 @@ mod cloud_export_tests {
             "photo.png"
         );
         assert!(!original.exists());
+        let preview = store.read_encrypted_backup(&id, &blob).unwrap();
+        assert_eq!(preview.name.as_str(), "photo.png");
+        assert_eq!(&*preview.bytes, b"synthetic photo");
+        assert!(!original.exists());
+        assert!(store.list().unwrap().is_empty());
         assert!(store.restore_encrypted_object(&id, &blob).unwrap());
         assert_eq!(store.albums().unwrap().album_for(&id), Some(0));
         assert_eq!(fs::read(&original).unwrap(), blob);

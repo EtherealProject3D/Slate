@@ -52,6 +52,7 @@ class VaultIntegrationTest {
                 }
             } finally { source.recycle() }
             val photoId = call(fresh, 3, data = png, name = "sample.png").toString(Charsets.UTF_8)
+            val backup = call(fresh, 23, name = photoId)
             call(fresh, 6)
             call(fresh, CoreBridge.UNLOCK, pin, freshDevice)
             val decrypted = call(fresh, 5, name = photoId)
@@ -83,6 +84,12 @@ class VaultIntegrationTest {
             call(fresh, 19, name = photoId)
             call(fresh, 13, name = "Test album")
             assertEquals(0, call(fresh, 11).size)
+            assertFalse(File(fresh, "$photoId.vobj").exists())
+            assertArrayEquals(png, call(fresh, 46, data = backup, name = photoId))
+            assertFalse(File(fresh, "$photoId.vobj").exists())
+            val damagedBackup = backup.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+            assertEquals(0, call(fresh, 46, data = damagedBackup, name = photoId).size)
+            assertArrayEquals(byteArrayOf(1), call(fresh, 7))
             assertEquals(0, call(fresh, 15).size)
             val backedUpId = call(fresh, 3, data = png, name = "backup.png").toString(Charsets.UTF_8)
             val ciphertext = call(fresh, 23, name = backedUpId)

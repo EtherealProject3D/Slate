@@ -338,6 +338,18 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                     let blob = bytes(&env, &data, slate_core::MAX_ENVELOPE)?;
                     local.replication_command(op as u32, &id, &blob)?
                 }
+                46 => {
+                    let id: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    let blob = bytes(&env, &data, slate_core::MAX_ENVELOPE)?;
+                    match local.read_encrypted_backup(&id, &blob) {
+                        Ok(photo) => photo.bytes.to_vec(),
+                        Err(VaultError::Authentication | VaultError::InvalidFormat) => Vec::new(),
+                        Err(e) => return Err(e),
+                    }
+                }
                 _ => return Err(VaultError::InvalidFormat),
             };
             Ok(Zeroizing::new(output))

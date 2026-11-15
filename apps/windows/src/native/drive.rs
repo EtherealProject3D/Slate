@@ -1108,6 +1108,46 @@ impl SavedDrive {
         ))
     }
 
+    pub(super) fn trash_backup(&self, backup: &RemoteBackup) -> DriveResult<()> {
+        if backup.folder_id != self.folder_id || !valid_drive_id(&backup.file_id) {
+            return Err("This backup does not belong to the connected folder.");
+        }
+        let url = format!("{DRIVE}/files/{}", backup.file_id);
+        let file: TrashTarget = decode(
+            self.session
+                .agent
+                .get(&url)
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .query(
+                    "fields",
+                    "id,parents,md5Checksum,trashed,capabilities(canTrash)",
+                )
+                .call(),
+        )?;
+        validate_trash_target(&file, backup)?;
+        if file.trashed {
+            return Ok(());
+        }
+        let response: TrashTarget = decode(
+            self.session
+                .agent
+                .patch(&url)
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .query("fields", "id,trashed")
+                .send_json(serde_json::json!({"trashed":true})),
+        )?;
+        if response.id != backup.file_id || !response.trashed {
+            return Err(REQUEST_FAILED);
+        }
+        Ok(())
+    }
+
     pub(super) fn download(&self, backup: &RemoteBackup) -> DriveResult<Vec<u8>> {
         let response = self
             .session
@@ -1121,6 +1161,35 @@ impl SavedDrive {
             .call();
         read_backup(response, &backup.checksum)
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TrashTarget {
+    id: String,
+    parents: Vec<String>,
+    md5_checksum: String,
+    trashed: bool,
+    capabilities: TrashCapabilities,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TrashCapabilities {
+    can_trash: bool,
+}
+
+fn validate_trash_target(file: &TrashTarget, backup: &RemoteBackup) -> DriveResult<()> {
+    if file.id != backup.file_id
+        || !file.parents.contains(&backup.folder_id)
+        || file.md5_checksum != backup.checksum
+    {
+        return Err("This backup changed or moved. Refresh Manage backups before deleting.");
+    }
+    if !file.trashed && !file.capabilities.can_trash {
+        return Err("This account cannot move the backup to Drive Trash.");
+    }
+    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1359,6 +1428,36 @@ mod tests {
             [missing]
         );
         assert_eq!(candidates[missing].file_id, "drive-file-1");
+    }
+
+    #[test]
+    fn backup_deletion_rejects_changed_moved_or_restricted_targets() {
+        let backup = RemoteBackup {
+            file_id: "photo-file".into(),
+            folder_id: "vault-folder".into(),
+            checksum: "checksum".into(),
+        };
+        let mut file = TrashTarget {
+            id: "photo-file".into(),
+            parents: vec!["vault-folder".into()],
+            md5_checksum: "checksum".into(),
+            capabilities: TrashCapabilities { can_trash: true },
+            ..Default::default()
+        };
+        assert!(validate_trash_target(&file, &backup).is_ok());
+        file.id = "other-file".into();
+        assert!(validate_trash_target(&file, &backup).is_err());
+        file.id = backup.file_id.clone();
+        file.parents.clear();
+        assert!(validate_trash_target(&file, &backup).is_err());
+        file.parents.push(backup.folder_id.clone());
+        file.md5_checksum = "changed".into();
+        assert!(validate_trash_target(&file, &backup).is_err());
+        file.md5_checksum = backup.checksum.clone();
+        file.capabilities.can_trash = false;
+        assert!(validate_trash_target(&file, &backup).is_err());
+        file.trashed = true;
+        assert!(validate_trash_target(&file, &backup).is_ok());
     }
 
     #[test]

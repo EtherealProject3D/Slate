@@ -61,6 +61,13 @@ ciphertext remains on disk for recovery. Create additional PIN vaults from
 
 Transfers are manual. On the device where you made changes, open **Google Drive**
 and choose **Upload backup**. On the other device, choose **Sync from backup**.
+
+In **Google Drive → Manage backups**, browse photo previews from the unlocked
+vault and tap previews to select cloud copies. **Delete from Drive** asks for
+confirmation before moving selected copies to Google Drive Trash. Device photos
+stay in Slate, and **Upload backup** can upload them again. Previews are decrypted
+in memory without importing photos. Other vaults' backups cannot be previewed or
+selected. Windows offers the same manager with pages of previews.
 Google may request consent again when connecting to Drive.
 Photos, albums, moves, and Trash changes transfer through encrypted records.
 Permanent deletion wins over a stale restore from an offline device. Photos

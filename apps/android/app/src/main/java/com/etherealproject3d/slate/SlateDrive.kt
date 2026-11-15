@@ -112,6 +112,23 @@ internal class SlateDrive(private val token: String) {
         return bytes
     }
 
+    fun trashBackup(folder: DriveFolder, backup: DriveBackup) {
+        require(driveId.matches(folder.id) && driveId.matches(backup.fileId))
+        val params = mapOf("fields" to "id,parents,trashed,md5Checksum,capabilities(canTrash)")
+        val url = "$DRIVE_API/files/${backup.fileId}"
+        val file = json(url, params)
+        val parents = file.optJSONArray("parents") ?: JSONArray()
+        check(file.optString("id") == backup.fileId && (0 until parents.length()).any { parents.getString(it) == folder.id } && file.optString("md5Checksum") == backup.checksum) {
+            "This backup changed or moved. Refresh Manage backups before deleting."
+        }
+        if (file.optBoolean("trashed")) return
+        check(file.optJSONObject("capabilities")?.optBoolean("canTrash") == true) { "This account cannot move the backup to Drive Trash." }
+        val body = "{\"trashed\":true}".toByteArray()
+        val response = JSONObject(request(url, mapOf("fields" to "id,trashed"), contentType = "application/json", length = body.size,
+            method = "PATCH") { it.write(body) }.toString(Charsets.UTF_8))
+        check(response.getString("id") == backup.fileId && response.getBoolean("trashed")) { "Drive could not confirm that the backup was moved to Trash." }
+    }
+
     fun records(prefix: String, folder: DriveFolder? = null): List<DriveRecord> {
         require(Regex("[a-zA-Z0-9._-]{1,140}").matches(prefix))
         val parent = folder?.id ?: "root"
@@ -186,7 +203,7 @@ internal class SlateDrive(private val token: String) {
     }
 
     private fun request(url: String, params: Map<String, String>, limit: Int = 2 * 1024 * 1024,
-                        contentType: String? = null, length: Int = 0, write: ((OutputStream) -> Unit)? = null): ByteArray {
+                        contentType: String? = null, length: Int = 0, method: String = "POST", write: ((OutputStream) -> Unit)? = null): ByteArray {
         check(!cancelled)
         val query = params.entries.joinToString("&") { (key, value) -> "$key=${URLEncoder.encode(value, "UTF-8")}" }
         val connection = URL("$url?$query").openConnection() as HttpURLConnection
@@ -198,7 +215,7 @@ internal class SlateDrive(private val token: String) {
             connection.readTimeout = 15_000
             connection.setRequestProperty("Authorization", "Bearer $token")
             if (write != null) {
-                connection.requestMethod = "POST"
+                connection.requestMethod = method
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type", contentType)
                 connection.setFixedLengthStreamingMode(length)

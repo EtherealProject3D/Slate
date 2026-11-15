@@ -45,7 +45,7 @@ impl Album {
     }
 }
 
-struct Picture {
+pub(super) struct Picture {
     name: Zeroizing<String>,
     pixels: Zeroizing<Vec<u8>>,
     width: i32,
@@ -62,7 +62,7 @@ impl Picture {
         Self::decode_photo(store.read_trashed(id)?, limit)
     }
 
-    fn decode_photo(photo: slate_core::Photo, limit: u32) -> Result<Self> {
+    pub(super) fn decode_photo(photo: slate_core::Photo, limit: u32) -> Result<Self> {
         let image = decode(&photo.bytes)?;
         let original = (image.width(), image.height());
         let scaled = if original.0.max(original.1) > limit {
@@ -106,7 +106,7 @@ impl Picture {
         )
     }
 
-    fn paint(&self, dc: HDC, area: RECT, zoom: f64, pan: (i32, i32)) {
+    pub(super) fn paint(&self, dc: HDC, area: RECT, zoom: f64, pan: (i32, i32)) {
         let image = self.draw_rect(area, zoom, pan);
         let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
