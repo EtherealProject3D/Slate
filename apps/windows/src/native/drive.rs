@@ -863,12 +863,191 @@ fn check_backups(root: &Path, canceled: &AtomicBool) -> DriveResult<Option<Backu
     Ok(Some(inventory))
 }
 
+#[derive(Deserialize)]
+pub(super) struct SyncFile {
+    pub(super) id: String,
+    pub(super) name: String,
+    #[serde(rename = "md5Checksum")]
+    md5_checksum: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncFiles {
+    files: Vec<SyncFile>,
+    next_page_token: Option<String>,
+    #[serde(default)]
+    incomplete_search: bool,
+}
+
 pub(super) struct SavedDrive {
     session: Pending,
     folder_id: String,
 }
 
 impl SavedDrive {
+    pub(super) fn records(&self, prefix: &str, root: bool) -> DriveResult<Vec<SyncFile>> {
+        if !prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || prefix.len() > 200
+        {
+            return Err(REQUEST_FAILED);
+        }
+        let parent = if root { "root" } else { &self.folder_id };
+        let query = if prefix.is_empty() {
+            format!("trashed = false and '{parent}' in parents")
+        } else {
+            format!("trashed = false and '{parent}' in parents and name contains '{prefix}'")
+        };
+        let mut files = Vec::new();
+        let mut page_token = None::<String>;
+        for _ in 0..200 {
+            let mut request = self
+                .session
+                .agent
+                .get(format!("{DRIVE}/files"))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .query("q", &query)
+                .query("pageSize", "1000")
+                .query(
+                    "fields",
+                    "nextPageToken,incompleteSearch,files(id,name,md5Checksum)",
+                );
+            if let Some(token) = &page_token {
+                request = request.query("pageToken", token);
+            }
+            let response: SyncFiles = decode(request.call())?;
+            if response.incomplete_search {
+                return Err(REQUEST_FAILED);
+            }
+            files.extend(
+                response
+                    .files
+                    .into_iter()
+                    .filter(|file| file.name.starts_with(prefix)),
+            );
+            if files.len() > 100_000 {
+                return Err(REQUEST_FAILED);
+            }
+            match response.next_page_token {
+                Some(next) if page_token.as_ref() != Some(&next) => page_token = Some(next),
+                None => return Ok(files),
+                _ => return Err(REQUEST_FAILED),
+            }
+        }
+        Err(REQUEST_FAILED)
+    }
+
+    pub(super) fn record(&self, file: &SyncFile, limit: usize) -> DriveResult<Vec<u8>> {
+        if !valid_drive_id(&file.id) {
+            return Err(REQUEST_FAILED);
+        }
+        let response = self
+            .session
+            .agent
+            .get(format!("{DRIVE}/files/{}", file.id))
+            .query("alt", "media")
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.session.token.access_token),
+            )
+            .call();
+        let bytes = read_backup(response, &file.md5_checksum)?;
+        if bytes.len() > limit {
+            return Err(REQUEST_FAILED);
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn put_record(&self, name: &str, bytes: &[u8], root: bool) -> DriveResult<()> {
+        if !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || name.len() > 200
+            || bytes.len() > MAX_ENVELOPE
+        {
+            return Err(REQUEST_FAILED);
+        }
+        let existing: Vec<_> = self
+            .records(name, root)?
+            .into_iter()
+            .filter(|file| file.name == name)
+            .collect();
+        let checksum = format!("{:x}", md5::compute(bytes));
+        if !existing.is_empty() {
+            return if existing.iter().all(|file| file.md5_checksum == checksum) {
+                Ok(())
+            } else {
+                Err("Drive has conflicting copies of this sync record.")
+            };
+        }
+        let mut metadata =
+            serde_json::json!({"name": name, "mimeType": "application/octet-stream"});
+        if !root {
+            metadata["parents"] = serde_json::json!([self.folder_id]);
+        }
+        let boundary = format!(
+            "slate{}",
+            hex(&random_secret().map_err(|_| REQUEST_FAILED)?[..16])
+        );
+        let head = format!(
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
+        );
+        let mut body = head.into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let result: SyncFile = decode(
+            self.session
+                .agent
+                .post("https://www.googleapis.com/upload/drive/v3/files")
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .header(
+                    "Content-Type",
+                    format!("multipart/related; boundary={boundary}"),
+                )
+                .query("uploadType", "multipart")
+                .query("fields", "id,name,md5Checksum")
+                .send(body.as_slice()),
+        )?;
+        if result.md5_checksum != checksum {
+            return Err("Drive could not verify the sync record.");
+        }
+        Ok(())
+    }
+
+    pub(super) fn folder_id(&self) -> &str {
+        &self.folder_id
+    }
+
+    pub(super) fn use_folder(&mut self, root: &Path, id: &str) -> DriveResult<()> {
+        if !valid_drive_id(id) {
+            return Err(REQUEST_FAILED);
+        }
+        let folder: Folder = decode(
+            self.session
+                .agent
+                .get(format!("{DRIVE}/files/{id}"))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .query("fields", "id,name")
+                .call(),
+        )?;
+        let mut destination = saved_destination_record(root)?.ok_or(REQUEST_FAILED)?;
+        destination.folder = folder;
+        destination.save(root)?;
+        self.folder_id = id.to_owned();
+        Ok(())
+    }
+
     pub(super) fn connect(root: &Path) -> DriveResult<Option<Self>> {
         let Some(destination) = saved_destination_record(root)? else {
             return Ok(None);

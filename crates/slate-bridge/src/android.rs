@@ -3,7 +3,11 @@ use jni::{
     objects::{JByteArray, JObject, JString},
     sys::{jbyteArray, jint},
 };
-use slate_core::{LocalVault, UnlockKind, Vault, VaultError, vault_set::VaultSet};
+use slate_core::{
+    LocalVault, UnlockKind, Vault, VaultError,
+    pairing::{PairingJoin, PairingOffer},
+    vault_set::VaultSet,
+};
 use std::{
     fmt::Write,
     path::PathBuf,
@@ -11,6 +15,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 static STORE: OnceLock<Mutex<Option<(PathBuf, LocalVault)>>> = OnceLock::new();
+static LINK: OnceLock<Mutex<Option<Link>>> = OnceLock::new();
+enum Link {
+    Offer(PairingOffer),
+    Join(PairingJoin),
+}
 
 fn close_session() {
     if let Some(lock) = STORE.get() {
@@ -131,6 +140,10 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                 }
                 6 => {
                     local.vault.lock();
+                    *LINK
+                        .get_or_init(|| Mutex::new(None))
+                        .lock()
+                        .map_err(|_| VaultError::Locked)? = None;
                     Vec::new()
                 }
                 7 => vec![u8::from(local.vault.is_unlocked())],
@@ -245,6 +258,85 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                     vec![u8::from(
                         Vault::verify_recovery_source(&header, &recovery).is_ok(),
                     )]
+                }
+                27..=34 => {
+                    let mut link = LINK
+                        .get_or_init(|| Mutex::new(None))
+                        .lock()
+                        .map_err(|_| VaultError::Locked)?;
+                    match op {
+                        27 => {
+                            local.vault.sync_id()?;
+                            let offer = PairingOffer::new()?;
+                            let qr = offer.qr_text().as_bytes().to_vec();
+                            *link = Some(Link::Offer(offer));
+                            qr
+                        }
+                        28 => {
+                            let raw: String = env
+                                .get_string(&name)
+                                .map_err(|_| VaultError::InvalidFormat)?
+                                .into();
+                            let join = PairingJoin::from_qr(&raw)?;
+                            let result = [
+                                join.relay_id().as_bytes(),
+                                b"\n",
+                                join.confirmation_code().as_bytes(),
+                                b"\n",
+                                &join.request()?,
+                            ]
+                            .concat();
+                            *link = Some(Link::Join(join));
+                            result
+                        }
+                        29 => {
+                            let request = bytes(&env, &data, 1024)?;
+                            match link.as_ref() {
+                                Some(Link::Offer(offer)) => {
+                                    offer.confirmation_code(&request)?.into_bytes()
+                                }
+                                _ => return Err(VaultError::InvalidFormat),
+                            }
+                        }
+                        30 | 31 => {
+                            let raw = bytes(&env, &data, 1024)?;
+                            let pin = bytes(&env, &pass, 4)?;
+                            let factor = bytes(&env, &device, 32)?;
+                            let factor = factor
+                                .as_slice()
+                                .try_into()
+                                .map_err(|_| VaultError::InvalidFormat)?;
+                            match (op, link.take()) {
+                                (30, Some(Link::Offer(offer))) => {
+                                    offer.approve(local, &raw, &pin, factor)?
+                                }
+                                (31, Some(Link::Join(join))) => {
+                                    *local = VaultSet::new(&path)
+                                        .accept_link(join, &raw, &pin, factor)?;
+                                    Vec::new()
+                                }
+                                _ => return Err(VaultError::InvalidFormat),
+                            }
+                        }
+                        32 => {
+                            *link = None;
+                            Vec::new()
+                        }
+                        33 => local.vault.sync_id()?.into_bytes(),
+                        34 => {
+                            local.capture_sync_changes()?;
+                            local.sync_entries()?.join("\n").into_bytes()
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                35..=43 => {
+                    let id: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    let blob = bytes(&env, &data, slate_core::MAX_ENVELOPE)?;
+                    local.replication_command(op as u32, &id, &blob)?
                 }
                 _ => return Err(VaultError::InvalidFormat),
             };

@@ -1,6 +1,7 @@
 //! Local vault encryption. Cloud transfer and sync remain disabled.
 #![forbid(unsafe_code)]
 pub mod pairing;
+mod replication;
 mod store;
 pub mod sync;
 pub mod vault_set;

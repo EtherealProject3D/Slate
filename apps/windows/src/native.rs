@@ -29,6 +29,7 @@ mod layout;
 mod onboarding;
 mod restore;
 mod security;
+mod shared;
 mod theme;
 
 use onboarding::{Flow, Screen};
@@ -49,6 +50,7 @@ struct App {
     was_unlocked: bool,
     security: security::Preferences,
     last_activity: Instant,
+    shared: shared::Shared,
 }
 fn wide(s: &str) -> Zeroizing<Vec<u16>> {
     Zeroizing::new(s.encode_utf16().chain(Some(0)).collect())
@@ -129,8 +131,12 @@ impl App {
         }
     }
     fn command(&mut self, id: usize, window: HWND) -> Result<()> {
+        if self.shared_busy() && id != 4 {
+            return Ok(());
+        }
         self.activity();
         match id {
+            54..=59 => self.shared_command(id)?,
             39 if self.flow.screen.is_library() => self.page(Screen::Settings, ""),
             40 if self.flow.screen == Screen::Settings => {
                 self.open_library("Choose an album to see its photos.")?;
@@ -173,6 +179,7 @@ impl App {
         }
     }
     fn lock_pixels(&mut self) {
+        self.cancel_shared();
         self.store.vault.lock();
         self.end_drag();
         self.gallery.leave_fullscreen(self.window);
@@ -369,6 +376,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     app.poll_drive();
                     app.poll_drive_restore();
+                    app.poll_shared();
                     let automatic = app.flow.screen.is_library() && app.was_unlocked;
                     let App { backup, root, .. } = &mut *app;
                     if backup.poll(root, automatic) {
@@ -644,6 +652,7 @@ pub fn run() {
             drive_restore: restore::Restore::default(),
             was_unlocked: false,
             security,
+            shared: shared::Shared::default(),
             last_activity: Instant::now(),
         }));
         app.borrow().render();

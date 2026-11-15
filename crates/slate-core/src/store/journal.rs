@@ -1,11 +1,207 @@
 use super::*;
 use crate::sync::{LibraryChange, MAX_RECORD, PhotoState, SyncIndex};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 const DIRECTORY: &str = "sync-journal";
 const MAX_ENTRIES: usize = 100_000;
+const SNAPSHOT: &str = "sync-snapshot";
+const SNAPSHOT_DOMAIN: &[u8] = b"slate-local-sync-snapshot-v1";
+
+#[derive(Default, Serialize, Deserialize)]
+struct Snapshot {
+    photos: BTreeMap<String, PhotoState>,
+    albums: BTreeMap<String, String>,
+    assignments: BTreeMap<String, String>,
+}
 
 impl LocalVault {
+    pub fn enable_sync(&mut self) -> Result<()> {
+        self.vault.session()?;
+        let path = self.root.join("sync-enabled");
+        if !path.try_exists()? {
+            write_new(&path, b"1")?;
+        }
+        Ok(())
+    }
+
+    pub fn sync_enabled(&mut self) -> Result<bool> {
+        self.vault.session()?;
+        Ok(self.root.join("sync-enabled").try_exists()?)
+    }
+    /// Capture local edits before downloading any remote changes. The baseline
+    /// describes materialized local files, so missing remote downloads never
+    /// become local deletion records.
+    pub fn capture_sync_changes(&mut self) -> Result<()> {
+        let before = self.read_snapshot()?;
+        let after = self.local_snapshot()?;
+        let mut changes = Vec::new();
+        for (id, state) in &after.photos {
+            if before.photos.get(id) != Some(state) {
+                changes.push(LibraryChange::Photo {
+                    id: id.clone(),
+                    state: *state,
+                });
+            }
+            let album = after.assignments.get(id);
+            if before.assignments.get(id) != album {
+                changes.push(LibraryChange::Assignment {
+                    id: id.clone(),
+                    album: album.cloned(),
+                });
+            }
+        }
+        for id in before
+            .photos
+            .keys()
+            .filter(|id| !after.photos.contains_key(*id))
+        {
+            changes.push(LibraryChange::Photo {
+                id: id.clone(),
+                state: PhotoState::Deleted,
+            });
+        }
+        for (id, name) in &after.albums {
+            if before.albums.get(id) != Some(name) {
+                changes.push(LibraryChange::Album {
+                    id: id.clone(),
+                    name: Some(name.clone()),
+                });
+            }
+        }
+        for id in before
+            .albums
+            .keys()
+            .filter(|id| !after.albums.contains_key(*id))
+        {
+            changes.push(LibraryChange::Album {
+                id: id.clone(),
+                name: None,
+            });
+        }
+        self.append_sync_changes(self.sync_device()?, changes)?;
+        self.write_snapshot(&after)
+    }
+
+    /// Called only after the transport has received authenticated changes and
+    /// downloaded available photos. A durable intent makes interrupted
+    /// materialization resume before the next local edit is captured.
+    pub fn finish_sync(&mut self) -> Result<()> {
+        let marker = self.root.join("sync-applying");
+        if !marker.try_exists()? {
+            write_new(&marker, b"1")?;
+        }
+        let index = self.sync_index()?;
+        self.apply_synced_photo_states(&index)?;
+        self.apply_synced_albums(&index)?;
+        let snapshot = self.local_snapshot()?;
+        self.write_snapshot(&snapshot)?;
+        fs::remove_file(marker)?;
+        Ok(())
+    }
+
+    pub fn resume_sync(&mut self) -> Result<()> {
+        if self.root.join("sync-applying").try_exists()? {
+            self.finish_sync()?;
+        }
+        Ok(())
+    }
+
+    pub fn sync_photo_ids(&mut self) -> Result<Vec<String>> {
+        let index = self.sync_index()?;
+        Ok(index
+            .photo_states()
+            .filter(|(_, state)| *state != PhotoState::Deleted)
+            .map(|(id, _)| id.to_owned())
+            .collect())
+    }
+
+    pub fn sync_photo(&mut self, id: &str) -> Result<Vec<u8>> {
+        if !valid_id(id) {
+            return Err(VaultError::InvalidFormat);
+        }
+        let path = if self.root.join(format!("{id}.vobj")).try_exists()? {
+            self.root.join(format!("{id}.vobj"))
+        } else {
+            self.root
+                .join("recently-deleted")
+                .join(format!("{id}.vobj"))
+        };
+        let blob = read_bounded(&path, MAX_ENVELOPE)?;
+        self.inspect_encrypted_object(id, &blob)?;
+        Ok(blob)
+    }
+
+    fn sync_device(&self) -> Result<[u8; 16]> {
+        let path = self.root.join("sync-device");
+        if !path.try_exists()? {
+            write_new(&path, &random::<16>()?)?;
+        }
+        read_bounded(&path, 16)?
+            .try_into()
+            .map_err(|_| VaultError::InvalidFormat)
+    }
+
+    fn local_snapshot(&mut self) -> Result<Snapshot> {
+        let catalog = self.albums()?;
+        let mut snapshot = Snapshot::default();
+        let album_ids: Vec<_> = catalog
+            .names()
+            .iter()
+            .map(|name| {
+                hex(
+                    &Sha256::digest([b"slate-album-id-v1".as_slice(), name.as_bytes()].concat())
+                        [..16],
+                )
+            })
+            .collect();
+        for (id, name) in album_ids.iter().zip(catalog.names()) {
+            snapshot.albums.insert(id.clone(), name.clone());
+        }
+        for (ids, state) in [
+            (self.list()?, PhotoState::Active),
+            (self.recently_deleted()?, PhotoState::Trash),
+        ] {
+            for id in ids {
+                if let Some(album) = catalog.album_for(&id).and_then(|row| album_ids.get(row)) {
+                    snapshot.assignments.insert(id.clone(), album.clone());
+                }
+                snapshot.photos.insert(id, state);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn read_snapshot(&mut self) -> Result<Snapshot> {
+        let path = self.root.join(SNAPSHOT);
+        if !path.try_exists()? {
+            return Ok(Snapshot::default());
+        }
+        let blob = read_bounded(&path, 4 * 1024 * 1024)?;
+        let session = self.vault.session()?;
+        let plain = open(
+            &session.master,
+            &blob,
+            &slot_aad(SNAPSHOT_DOMAIN, &session.vault_id),
+        )?;
+        serde_json::from_slice(&plain).map_err(|_| VaultError::InvalidFormat)
+    }
+
+    fn write_snapshot(&mut self, snapshot: &Snapshot) -> Result<()> {
+        let plain =
+            Zeroizing::new(serde_json::to_vec(snapshot).map_err(|_| VaultError::InvalidFormat)?);
+        let session = self.vault.session()?;
+        let blob = seal(
+            &session.master,
+            &plain,
+            &slot_aad(SNAPSHOT_DOMAIN, &session.vault_id),
+        )?;
+        let temporary = self.root.join(format!("{}.partial", hex(&random::<16>()?)));
+        write_new(&temporary, &blob)?;
+        fs::rename(temporary, self.root.join(SNAPSHOT))?;
+        Ok(())
+    }
     /// Append an encrypted, immutable change before it is sent to the relay.
     pub fn append_sync_changes(
         &mut self,

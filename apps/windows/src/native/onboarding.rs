@@ -29,6 +29,7 @@ pub(super) enum Screen {
     MovePhotos,
     Viewer,
     Settings,
+    Link,
 }
 
 impl Screen {
@@ -64,7 +65,7 @@ pub(super) struct Flow {
     pub(super) screen: Screen,
     kind: UnlockKind,
     prompt: HWND,
-    pass: HWND,
+    pub(super) pass: HWND,
     confirmation_label: HWND,
     confirmation: HWND,
     recovery_label: HWND,
@@ -72,7 +73,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 53],
+    buttons: [HWND; 59],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -237,6 +238,12 @@ impl Flow {
             "Restore selected",
             "Back to Google Drive",
             "Create another vault",
+            "Link a device",
+            "Scan QR image…",
+            "Check link",
+            "Confirm link",
+            "Sync now",
+            "Back",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -359,7 +366,7 @@ impl App {
         let screen = self.flow.screen;
         let pin = self.flow.kind == UnlockKind::Pin;
         let keypad = self.pin_pad_visible();
-        let credential = matches!(screen, Create | Unlock | Recover) && !keypad;
+        let credential = matches!(screen, Create | Unlock | Recover | Link) && !keypad;
         let confirm = pin && matches!(screen, Create | Recover);
         let recovery = matches!(screen, Recover | SaveRecovery);
         let buttons: &[usize] = if self.gallery.fullscreen() {
@@ -369,7 +376,7 @@ impl App {
         } else {
             match screen {
                 Create if self.flow.additional_vault => &[1, 9],
-                Create => &[1],
+                Create => &[1, 55, 14],
                 Unlock if keypad => &[29, 30, 31, 32, 33, 34, 35, 36, 37, 28, 38, 8],
                 Unlock => &[2, 8],
                 Recover => &[3, 9],
@@ -393,8 +400,9 @@ impl App {
                 Trash => &[],
                 MovePhotos => &[26, 20, 21],
                 Viewer => &[26, 6, 7, 22, 24, 23, 25],
-                Settings if pin => &[40, 41, 42, 53, 4],
+                Settings if pin => &[40, 41, 42, 53, 54, 55, 58, 4],
                 Settings => &[40, 41, 42, 4],
+                Link => &[54, 55, 56, 57, 58, 59, 14, 4],
             }
         };
         let navigation = if screen.sidebar() && !self.gallery.busy() {
@@ -424,6 +432,7 @@ impl App {
             MovePhotos => "Move photos",
             Viewer => "Photo viewer",
             Settings => "Security settings",
+            Link => "Link devices and sync",
         };
         text(self.title, heading);
         if screen == Settings {
@@ -727,6 +736,9 @@ impl App {
             theme::card(dc, &card, false, false);
             let digits = unsafe { GetWindowTextLengthW(self.flow.pass) };
             theme::pin_dots(dc, card, digits);
+        } else if screen == Screen::Link {
+            theme::paint_background(dc, dirty, None);
+            self.paint_shared(dc, area);
         } else if screen == Screen::DriveRestore {
             theme::paint_background(dc, dirty, None);
             theme::preference_text(
@@ -905,6 +917,7 @@ impl App {
         self.flow.attempts = 0;
         self.flow.retry_after = None;
         self.was_unlocked = true;
+        self.restore_sync_setting()?;
         self.store.vault.set_timeout(self.security.minutes);
         self.last_activity = Instant::now();
         if let Some(key) = recovery {
@@ -963,7 +976,9 @@ impl App {
                 self.leave_drive("Continue with your local vault.");
             }
             (13, Screen::Drive) => self.confirm_drive(),
-            (14, screen) if screen.sidebar() => self.drive_page(),
+            (14, screen) if screen.sidebar() || matches!(screen, Screen::Create | Screen::Link) => {
+                self.drive_page()
+            }
             _ => {}
         }
     }
@@ -983,6 +998,10 @@ impl App {
     }
 
     fn leave_drive(&mut self, message: &str) {
+        if self.has_pending_link() {
+            self.page(Screen::Link, message);
+            return;
+        }
         if self.store.vault.is_unlocked() {
             if let Err(error) = self.open_library(message) {
                 self.lock();
@@ -1192,7 +1211,23 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             41 => rect(panel.right - 176, panel.top + 68, 154, 38),
             42 => rect(panel.right - 176, panel.top + 139, 154, 38),
             53 => rect(panel.left, panel.bottom + 12, 192, 38),
+            54 => rect(panel.left + 204, panel.bottom + 12, 154, 38),
+            55 => rect(panel.left + 370, panel.bottom + 12, 154, 38),
+            58 => rect(panel.left + 536, panel.bottom + 12, 120, 38),
             4 => rect(panel.left, area.bottom - 62, 154, 42),
+            _ => RECT::default(),
+        };
+    }
+    if screen == Screen::Link {
+        return match id {
+            54 => rect(24, area.bottom - 104, 154, 38),
+            55 => rect(190, area.bottom - 104, 154, 38),
+            56 => rect(356, area.bottom - 104, 132, 38),
+            57 => rect(500, area.bottom - 104, 154, 38),
+            58 => rect(24, area.bottom - 56, 132, 38),
+            59 => rect(168, area.bottom - 56, 112, 38),
+            14 => rect(292, area.bottom - 56, 154, 38),
+            4 => rect(458, area.bottom - 56, 112, 38),
             _ => RECT::default(),
         };
     }

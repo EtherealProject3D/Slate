@@ -21,6 +21,7 @@ internal data class DriveAccount(val id: String, val label: String)
 internal data class DriveFolder(val id: String, val name: String)
 internal data class DriveBackup(val fileId: String, val photoId: String, val checksum: String)
 internal data class DriveDestination(val account: DriveAccount, val folder: DriveFolder)
+internal data class DriveRecord(val fileId: String, val name: String, val checksum: String)
 
 internal class SlateDrive(private val token: String) {
     @Volatile private var cancelled = false
@@ -102,6 +103,53 @@ internal class SlateDrive(private val token: String) {
         val bytes = request("$DRIVE_API/files/${file.fileId}", mapOf("alt" to "media"), limit = MAX_BACKUP_BYTES)
         check(digest("MD5", bytes) == file.checksum) { "The downloaded backup did not match its Drive checksum." }
         return bytes
+    }
+
+    fun records(prefix: String, folder: DriveFolder? = null): List<DriveRecord> {
+        require(Regex("[a-zA-Z0-9._-]{1,140}").matches(prefix))
+        val parent = folder?.id ?: "root"
+        require(parent == "root" || driveId.matches(parent))
+        return list("trashed = false and '$parent' in parents and name contains '$prefix'", "id,name,md5Checksum")
+            .mapNotNull { file ->
+                val name = file.optString("name")
+                val id = file.optString("id")
+                val checksum = file.optString("md5Checksum")
+                if (name.startsWith(prefix) && driveId.matches(id) && objectId.matches(checksum)) DriveRecord(id, name, checksum) else null
+            }
+    }
+
+    fun record(record: DriveRecord, limit: Int = MAX_BACKUP_BYTES): ByteArray {
+        require(driveId.matches(record.fileId))
+        val bytes = request("$DRIVE_API/files/${record.fileId}", mapOf("alt" to "media"), limit = limit)
+        check(digest("MD5", bytes) == record.checksum) { "Drive returned a damaged sync record." }
+        return bytes
+    }
+
+    fun putRecord(name: String, bytes: ByteArray, folder: DriveFolder? = null): DriveRecord {
+        require(Regex("[a-zA-Z0-9._-]{1,200}").matches(name) && bytes.size <= MAX_BACKUP_BYTES)
+        val matches = records(name, folder).filter { it.name == name }
+        val checksum = digest("MD5", bytes)
+        if (matches.isNotEmpty()) {
+            check(matches.all { it.checksum == checksum }) { "Drive has conflicting copies of a sync record." }
+            return matches.first()
+        }
+        val metadata = JSONObject().put("name", name).put("mimeType", "application/octet-stream")
+        if (folder != null) { require(driveId.matches(folder.id)); metadata.put("parents", JSONArray().put(folder.id)) }
+        val boundary = "slate${UUID.randomUUID()}"
+        val head = "--$boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n$metadata\r\n--$boundary\r\nContent-Type: application/octet-stream\r\n\r\n".toByteArray()
+        val tail = "\r\n--$boundary--\r\n".toByteArray()
+        val result = JSONObject(request(DRIVE_UPLOAD, mapOf("uploadType" to "multipart", "fields" to "id,md5Checksum"),
+            contentType = "multipart/related; boundary=$boundary", length = head.size + bytes.size + tail.size) {
+            it.write(head)
+            for (start in bytes.indices step 65_536) {
+                check(!cancelled)
+                it.write(bytes, start, minOf(65_536, bytes.size - start))
+            }
+            it.write(tail)
+        }.toString(Charsets.UTF_8))
+        val id = result.getString("id")
+        check(driveId.matches(id) && result.optString("md5Checksum") == checksum) { "Drive could not verify the sync record." }
+        return DriveRecord(id, name, checksum)
     }
 
     private fun list(query: String, fields: String): List<JSONObject> {

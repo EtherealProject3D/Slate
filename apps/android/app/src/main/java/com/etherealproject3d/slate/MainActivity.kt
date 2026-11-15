@@ -56,6 +56,9 @@ import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
@@ -152,6 +155,18 @@ class MainActivity : ComponentActivity() {
     private var restoredSourceIds by mutableStateOf(emptySet<String>())
     private var driveConnectionError by mutableStateOf<String?>(null)
     private var driveRefreshPending = false
+    private var linkQr by mutableStateOf<String?>(null)
+    private var linkRelay by mutableStateOf<String?>(null)
+    private var linkCode by mutableStateOf<String?>(null)
+    private var linkRequest: ByteArray? = null
+    private var linkApproval: ByteArray? = null
+    private var joining by mutableStateOf(false)
+    private var linkPinPrompt by mutableStateOf(false)
+    private var pendingJoinQr: String? = null
+    private var linkFolder: String? = null
+    private var nextLinkPoll = 0L
+    private var nextSync = 0L
+    private var syncEnabled = false
     private val neighborPreviews = mutableStateMapOf<String, DecodedPhoto>()
     private val neighborRequests = mutableMapOf<String, AtomicBoolean>()
     private var detailRequest: AtomicBoolean? = null
@@ -255,7 +270,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun finishDriveConnection() {
-        if (!unlocked || !resumed || busy || !driveRefreshPending) return
+        if ((!unlocked && !joining) || !resumed || busy || !driveRefreshPending) return
         driveRefreshPending = false
         refreshDrive()
     }
@@ -274,6 +289,7 @@ class MainActivity : ComponentActivity() {
             driveReady = backups != null
             driveBackups = backups.orEmpty()
             status = if (driveReady) "Google Drive backups refreshed." else "Choose a backup folder for ${account.label}."
+            if (pendingJoinQr != null) startJoin()
         }
     }
 
@@ -388,7 +404,7 @@ class MainActivity : ComponentActivity() {
 
     private fun <T> driveOperation(operation: (SlateDrive, Long) -> T, failed: (String) -> Unit = {}, completed: (T) -> Unit) {
         val client = driveClient ?: return
-        if (busy || !unlocked) return
+        if (busy || (!unlocked && !joining)) return
         busy = true
         val token = epoch.get()
         driveWorker.execute {
@@ -403,6 +419,168 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun linkDevice() {
+        val folder = driveDestination?.folder ?: return
+        if (!driveReady) { status = "Connect Google Drive and choose a folder first."; return }
+        libraryOperation("Scan this QR on the new device. It expires in five minutes.") {
+            val qr = native(27).toString(Charsets.UTF_8)
+            runOnUiThread {
+                joining = false
+                linkRelay = qr.removePrefix("slate-link-v1:").take(32)
+                linkQr = "$qr|${folder.id}"
+                linkCode = null
+                linkRequest = null
+            }
+        }
+    }
+
+    private fun scanDeviceLink() {
+        if (busy) return
+        externalFlow = true
+        GmsBarcodeScanning.getClient(this).startScan().addOnSuccessListener { barcode ->
+            externalFlow = false
+            val qr = barcode.rawValue.orEmpty()
+            val parts = qr.split('|')
+            if (parts.size != 2 || !parts[0].startsWith("slate-link-v1:") || !Regex("[A-Za-z0-9_-]{1,256}").matches(parts[1])) {
+                status = "This QR is not a Slate device invitation."
+                return@addOnSuccessListener
+            }
+            pendingJoinQr = parts[0]
+            linkFolder = parts[1]
+            joining = true
+            page = LibraryPage.Drive
+            status = "Connect the same Google account as the device showing the QR."
+            connectDrive()
+        }.addOnCanceledListener { externalFlow = false; status = "QR scan canceled." }
+            .addOnFailureListener { externalFlow = false; status = "Google’s QR scanner could not start. Check Google Play services." }
+    }
+
+    private fun startJoin() {
+        val qr = pendingJoinQr ?: return
+        pendingJoinQr = null
+        driveOperation({ _, token -> driveVaultCall(token) { native(28, name = qr) } }) { packet ->
+            val first = packet.indexOf(10)
+            check(first >= 0)
+            val second = packet.drop(first + 1).indexOf(10.toByte()).let { if (it < 0) -1 else it + first + 1 }
+            check(second > first)
+            linkRelay = packet.copyOfRange(0, first).toString(Charsets.UTF_8)
+            linkCode = packet.copyOfRange(first + 1, second).toString(Charsets.UTF_8)
+            linkRequest = packet.copyOfRange(second + 1, packet.size)
+            publishJoinRequest()
+        }
+    }
+
+    private fun publishJoinRequest() {
+        val relay = linkRelay ?: return
+        val request = linkRequest ?: return
+        driveOperation({ client, _ -> client.putRecord("slate-link-$relay-request", request) }) {
+            status = "Compare code $linkCode on the other device and approve the link."
+        }
+    }
+
+    private fun pollLink() {
+        val relay = linkRelay ?: return
+        if (busy || linkPinPrompt || driveClient == null || (!unlocked && !joining)) return
+        val receiveApproval = joining
+        val name = "slate-link-$relay-${if (receiveApproval) "approval" else "request"}"
+        driveOperation({ client, token ->
+            val records = client.records(name).filter { it.name == name }
+            check(records.map { it.checksum }.distinct().size <= 1) { "Conflicting link requests. Cancel and scan a fresh QR." }
+            val data = records.firstOrNull()?.let { client.record(it, 1024) }
+            val code = if (data != null && !receiveApproval) driveVaultCall(token) { native(29, data = data).toString(Charsets.UTF_8) } else null
+            data to code
+        }) { (data, code) ->
+            if (data != null) {
+                if (receiveApproval) linkApproval = data else { linkRequest = data; linkCode = code }
+                linkPinPrompt = true
+            }
+        }
+    }
+
+    private fun confirmLink(pin: String) {
+        val relay = linkRelay ?: return
+        val receiver = joining
+        val raw = if (receiver) linkApproval else linkRequest
+        if (raw == null) return
+        val folder = linkFolder
+        driveOperation({ client, token ->
+            val packet = driveVaultCall(token) {
+                val factor = DeviceSecret(root).readOrCreate(true)
+                val credential = pin.toByteArray()
+                try {
+                    val result = native(if (receiver) 31 else 30, pass = credential, device = factor, data = raw)
+                    native(42)
+                    result
+                }
+                finally { factor.fill(0); credential.fill(0) }
+            }
+            if (!receiver) client.putRecord("slate-link-$relay-approval", packet)
+            driveVaultCall(token) { native(33).toString(Charsets.UTF_8) }
+        }) {
+            linkPinPrompt = false
+            linkRelay = null
+            linkQr = null
+            linkApproval = null
+            linkRequest = null
+            if (receiver) {
+                joining = false
+                kind = VaultKind.Pin
+                unlocked = true
+                libraryOperation("Device linked. Your existing vaults are available with their own PINs.") { }
+                val account = driveAccount
+                if (folder != null && account != null) {
+                    val destination = DriveFolder(folder, "Slate Vault")
+                    driveDestination = DriveDestination(account, destination)
+                    getPreferences(MODE_PRIVATE).edit().putString("driveAccountId", account.id).putString("driveAccountLabel", account.label)
+                        .putString("driveFolderId", folder).putString("driveFolderName", "Slate Vault").apply()
+                    driveReady = true
+                }
+            }
+            syncEnabled = true
+            nextSync = 0
+            status = "Device linked. Sync is enabled for this vault."
+        }
+    }
+
+    private fun syncLibrary() {
+        val folder = driveDestination?.folder ?: return
+        if (!driveReady || !unlocked || busy || openedId != null || imports.pending.isNotEmpty()) return
+        driveOperation({ client, token ->
+            driveVaultCall(token) { native(42) }
+            val vault = driveVaultCall(token) { native(33).toString(Charsets.UTF_8) }
+            val prefix = "slate-sync-$vault-"
+            val localChanges = driveVaultCall(token) { native(34).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }.toSet()
+            val remote = client.records(prefix, folder)
+            val remoteChanges = remote.filter { it.name.startsWith("${prefix}change-") }.groupBy { it.name.removePrefix("${prefix}change-") }.mapValues { (_, copies) ->
+                check(copies.map { it.checksum }.distinct().size == 1) { "Conflicting Drive sync records." }
+                copies.first()
+            }
+            for (id in localChanges - remoteChanges.keys) {
+                client.putRecord("${prefix}change-$id", driveVaultCall(token) { native(35, name = id) }, folder)
+            }
+            for ((id, record) in remoteChanges) {
+                if (id !in localChanges && Regex("[a-f0-9]{64}").matches(id)) {
+                    val blob = client.record(record, 1024)
+                    driveVaultCall(token) { check(native(36, data = blob).toString(Charsets.UTF_8) == id) }
+                }
+            }
+            val photoIds = driveVaultCall(token) { native(37).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }
+            val inventory = client.backups(folder).groupBy { it.photoId }
+            val local = driveVaultCall(token) { readLibrary().let { (it.photos + it.trash).toSet() } }
+            for (id in photoIds) {
+                if (id in local) {
+                    val blob = driveVaultCall(token) { native(38, name = id) }
+                    client.upload(folder, id, blob, inventory[id].orEmpty())
+                } else {
+                    val copy = inventory[id]?.singleOrNull() ?: continue
+                    val blob = client.download(copy)
+                    driveVaultCall(token) { check(native(24, data = blob, name = id).first().toInt() in 0..1) { "Sync photo belongs to another vault." } }
+                }
+            }
+            driveVaultCall(token) { native(39); readLibrary() }
+        }) { data -> applyLibrary(data); status = "Vault synced with Google Drive." }
     }
 
     private fun readLibrary(purgeTrash: Boolean = false): LibraryData {
@@ -432,7 +610,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun navigate(target: LibraryPage) {
-        if (busy) return
+        if (busy || joining) return
         page = target
         albumIndex = null
         clearPhoto()
@@ -574,6 +752,11 @@ class MainActivity : ComponentActivity() {
         driveReady = false
         driveRefreshPending = false
         restoreRequest = null
+        linkQr = null
+        linkRelay = null
+        linkRequest = null
+        linkApproval = null
+        linkPinPrompt = false
         status = if (imports.pending.isEmpty()) "Vault locked." else pendingImportMessage()
         worker.execute { runCatching { native(6) } }
     }
@@ -582,6 +765,9 @@ class MainActivity : ComponentActivity() {
             retrySeconds = ((retryAt - SystemClock.elapsedRealtime() + 999) / 1000).toInt().coerceAtLeast(0)
             importPendingPhoto()
             finishDriveConnection()
+            val now = SystemClock.elapsedRealtime()
+            if (now >= nextLinkPoll && linkRelay != null) { nextLinkPoll = now + 3000; pollLink() }
+            if (now >= nextSync && syncEnabled && linkRelay == null) { nextSync = now + 30_000; syncLibrary() }
             if (unlocked && !busy) {
                 val token = epoch.get()
                 worker.execute {
@@ -623,7 +809,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = SlateColors) {
                 Surface(Modifier.fillMaxSize()) {
-                    if (unlocked) {
+                    if (unlocked || (joining && driveAccount != null)) {
                         LibraryLayout(page, ::navigate, ::lock, viewerFullscreen) { Library() }
                     } else {
                         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(20.dp),
@@ -638,6 +824,7 @@ class MainActivity : ComponentActivity() {
                                     Button(onClick = { readVaultKind() }) { Text("Check vault again") }
                                 }
                                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                if (kind == VaultKind.New && !busy) TextButton(onClick = ::scanDeviceLink) { Text("Connect to an existing vault") }
                             }
                         }
                     }
@@ -700,6 +887,7 @@ class MainActivity : ComponentActivity() {
                     }
                     HorizontalDivider()
                     Text("Lock and close when you leave Slate or lock the screen.")
+                    OutlinedButton(enabled = !busy, onClick = { page = LibraryPage.Drive }) { Text("Link a device / Sync") }
                     if (kind == VaultKind.Pin) OutlinedButton(enabled = !busy, onClick = {
                         lock()
                         addingVault = true
@@ -782,6 +970,35 @@ class MainActivity : ComponentActivity() {
                 }
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (driveClient != null) {
+                OutlinedCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Linked devices and sync", style = MaterialTheme.typography.titleLarge)
+                        Text("Use the same vault PIN on each paired device. Compare the six-digit code before approving.")
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = ::linkDevice, enabled = unlocked && driveReady && !busy && linkRelay == null) { Text("Link a device") }
+                            OutlinedButton(onClick = ::scanDeviceLink, enabled = !busy && linkRelay == null) { Text("Connect existing vault") }
+                            OutlinedButton(onClick = { syncEnabled = true; nextSync = 0; syncLibrary() }, enabled = unlocked && driveReady && !busy && linkRelay == null) { Text("Sync now") }
+                        }
+                        linkQr?.let { qr ->
+                            val image = remember(qr) {
+                                val matrix = QRCodeWriter().encode(qr, BarcodeFormat.QR_CODE, 360, 360)
+                                Bitmap.createBitmap(360, 360, Bitmap.Config.ARGB_8888).apply {
+                                    setPixels(IntArray(360 * 360) { offset -> if (matrix[offset % 360, offset / 360]) android.graphics.Color.BLACK else android.graphics.Color.WHITE },
+                                        0, 360, 0, 0, 360, 360)
+                                }
+                            }
+                            DisposableEffect(image) { onDispose { image.eraseColor(0); image.recycle() } }
+                            Image(image.asImageBitmap(), "Scan this Slate device link", Modifier.sizeIn(maxWidth = 300.dp, maxHeight = 300.dp).aspectRatio(1f))
+                        }
+                        linkCode?.let { Text("Confirmation code · $it", style = MaterialTheme.typography.titleLarge) }
+                        if (linkRelay != null) TextButton(onClick = {
+                            worker.execute { runCatching { native(32) } }
+                            linkRelay = null; linkQr = null; linkPinPrompt = false; joining = false
+                        }, enabled = !busy) { Text("Cancel link") }
+                    }
+                }
+            }
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(account?.label ?: "Connect Google Drive", style = MaterialTheme.typography.titleLarge)
@@ -855,6 +1072,18 @@ class MainActivity : ComponentActivity() {
                         restoreDriveBackups(backups, recovery)
                     }) { Text("Restore") }
                 }, dismissButton = { TextButton(onClick = { restoreRequest = null }) { Text("Cancel") } })
+        }
+        if (linkPinPrompt) {
+            var pin by remember { mutableStateOf("") }
+            AlertDialog(onDismissRequest = { linkPinPrompt = false }, title = { Text(if (joining) "Open linked vault" else "Approve new device") },
+                text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Check that code $linkCode matches on both devices, then enter this vault’s PIN.")
+                    OutlinedTextField(pin, { if (it.length <= 4 && it.all(Char::isDigit)) pin = it }, label = { Text("Vault PIN") },
+                        singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                } }, confirmButton = {
+                    TextButton(enabled = pin.length == 4 && !busy, onClick = { val credential = pin; pin = ""; confirmLink(credential) }) { Text("Confirm") }
+                }, dismissButton = { TextButton(onClick = { linkPinPrompt = false }) { Text("Cancel") } })
         }
     }
 
@@ -1151,6 +1380,7 @@ class MainActivity : ComponentActivity() {
                 if (token != epoch.get()) { native(6); return@execute }
                 native(20, name = lockMinutes.toString())
                 val data = readLibrary(purgeTrash = true)
+                val automaticSync = native(43).first() == 1.toByte()
                 val output = result.toString(Charsets.UTF_8)
                 runOnUiThread {
                     if (token == epoch.get()) {
@@ -1159,6 +1389,8 @@ class MainActivity : ComponentActivity() {
                         savePinThrottle()
                         unlocked = true; applyLibrary(data); recoveryOutput = output; busy = false
                         status = "Vault unlocked. Photos stay encrypted on this device."
+                        syncEnabled = automaticSync
+                        if (automaticSync && driveDestination != null && !busy && imports.pending.isEmpty() && exportId == null) connectDrive()
                         finishExport()
                         importPendingPhoto()
                     }

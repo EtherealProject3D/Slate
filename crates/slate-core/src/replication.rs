@@ -1,0 +1,37 @@
+//! Shared sync operation boundary for hosts that keep vault keys on a UI or
+//! vault worker thread while Drive requests run separately.
+use crate::*;
+
+impl LocalVault {
+    pub fn replication_command(&mut self, op: u32, name: &str, data: &[u8]) -> Result<Vec<u8>> {
+        match op {
+            42 => {
+                self.enable_sync()?;
+                Ok(Vec::new())
+            }
+            43 => Ok(vec![u8::from(self.sync_enabled()?)]),
+            33 => Ok(self.vault.sync_id()?.into_bytes()),
+            34 => {
+                self.capture_sync_changes()?;
+                Ok(self.sync_entries()?.join("\n").into_bytes())
+            }
+            35 => self.sync_envelope(name),
+            36 => Ok(self.receive_sync_change(data)?.into_bytes()),
+            37 => Ok(self.sync_photo_ids()?.join("\n").into_bytes()),
+            38 => self.sync_photo(name),
+            39 => {
+                self.finish_sync()?;
+                Ok(Vec::new())
+            }
+            40 => Ok(self
+                .list()?
+                .into_iter()
+                .chain(self.recently_deleted()?)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes()),
+            41 => Ok(vec![u8::from(self.restore_encrypted_object(name, data)?)]),
+            _ => Err(VaultError::InvalidFormat),
+        }
+    }
+}

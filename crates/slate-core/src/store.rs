@@ -74,7 +74,8 @@ impl LocalVault {
     pub fn unlock(&mut self, pass: &[u8], device: &[u8; 32]) -> Result<()> {
         self.vault.lock();
         let header = read_bounded(&self.root.join("vault.header"), HEADER_LEN)?;
-        self.vault.unlock(&header, pass, device)
+        self.vault.unlock(&header, pass, device)?;
+        self.resume_sync()
     }
     pub fn recover(
         &mut self,
