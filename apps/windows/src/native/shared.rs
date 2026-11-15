@@ -204,6 +204,8 @@ impl App {
                 if !self.store.vault.is_unlocked() {
                     return Err(VaultError::Locked);
                 }
+                self.cancel_shared();
+                self.clear_fields();
                 let offer = PairingOffer::new()?;
                 let qr = offer.qr_text();
                 let relay = offer.relay_id();
@@ -298,6 +300,8 @@ impl App {
         }
         let join = PairingJoin::from_qr(qr)?;
         let request = join.request()?;
+        self.cancel_shared();
+        self.clear_fields();
         self.shared.relay = Some(join.relay_id());
         self.shared.code = Some(join.confirmation_code());
         self.shared.folder = Some(folder.to_owned());
