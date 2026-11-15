@@ -375,11 +375,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     return 0;
                 }
                 WM_TIMER => {
-                    let restore_timed_out = app.flow.screen == Screen::DriveRestore
-                        && app.security.minutes != 0
+                    let timed_out = app.security.minutes != 0
                         && app.last_activity.elapsed()
                             >= std::time::Duration::from_secs(u64::from(app.security.minutes) * 60);
-                    if app.was_unlocked && (!app.store.vault.is_unlocked() || restore_timed_out) {
+                    if app.was_unlocked && (!app.store.vault.is_unlocked() || timed_out) {
                         app.lock();
                         unsafe {
                             InvalidateRect(window, std::ptr::null(), 1);

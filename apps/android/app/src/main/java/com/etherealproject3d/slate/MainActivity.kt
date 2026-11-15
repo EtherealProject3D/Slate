@@ -536,6 +536,7 @@ class MainActivity : ComponentActivity() {
                 joining = false
                 kind = VaultKind.Pin
                 unlocked = true
+                lastTouch = SystemClock.elapsedRealtime()
                 libraryOperation("Device linked. Your existing vaults are available with their own PINs.") { }
                 val account = driveAccount
                 if (folder != null && account != null) {
@@ -775,6 +776,7 @@ class MainActivity : ComponentActivity() {
     private val timer = object : Runnable {
         override fun run() {
             retrySeconds = ((retryAt - SystemClock.elapsedRealtime() + 999) / 1000).toInt().coerceAtLeast(0)
+            if (unlocked && timeout > 0 && SystemClock.elapsedRealtime() - lastTouch >= timeout * 60_000L) lock()
             importPendingPhoto()
             finishDriveConnection()
             val now = SystemClock.elapsedRealtime()
@@ -1099,7 +1101,7 @@ class MainActivity : ComponentActivity() {
             AlertDialog(onDismissRequest = { linkPinPrompt = false }, title = { Text(if (joining) "Open linked vault" else "Approve new device") },
                 text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Check that code $linkCode matches on both devices, then enter this vault’s PIN.")
-                    OutlinedTextField(pin, { if (it.length <= 4 && it.all(Char::isDigit)) pin = it }, label = { Text("Vault PIN") },
+                    OutlinedTextField(pin, { if (it.length <= 4 && it.all { digit -> digit in '0'..'9' }) pin = it }, label = { Text("Vault PIN") },
                         singleLine = true, visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
                 } }, confirmButton = {
@@ -1408,7 +1410,7 @@ class MainActivity : ComponentActivity() {
                         if (op != CoreBridge.UNLOCK) kind = VaultKind.Pin
                         failedPins = 0; retryAt = 0; retrySeconds = 0; recovering = false; addingVault = false
                         savePinThrottle()
-                        unlocked = true; applyLibrary(data); recoveryOutput = output; busy = false
+                        unlocked = true; lastTouch = SystemClock.elapsedRealtime(); applyLibrary(data); recoveryOutput = output; busy = false
                         status = "Vault unlocked. Photos stay encrypted on this device."
                         syncEnabled = automaticSync
                         if (automaticSync && driveDestination != null && !busy && imports.pending.isEmpty() && exportId == null) connectDrive()

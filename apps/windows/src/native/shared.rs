@@ -240,7 +240,14 @@ impl App {
             return Ok(());
         };
         let raw = read_bounded(&path, 8 * 1024 * 1024)?;
-        let image = image::load_from_memory(&raw)
+        let mut reader = image::ImageReader::new(Cursor::new(&raw)).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        let image = reader
+            .decode()
             .map_err(|_| VaultError::InvalidFormat)?
             .to_luma8();
         if image.width() > 8192 || image.height() > 8192 {
