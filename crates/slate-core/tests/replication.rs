@@ -40,6 +40,7 @@ impl Relay {
         for blob in self.changes.values() {
             vault.receive_sync_change(blob).unwrap();
         }
+        vault.begin_sync_apply().unwrap();
         let local: BTreeSet<_> = vault
             .list()
             .unwrap()
@@ -137,4 +138,43 @@ fn interrupted_materialization_resumes_before_capturing_local_edits() {
     let mut reopened = set.unlock_pin(b"2345", &[1; 32]).unwrap();
     assert_eq!(reopened.recently_deleted().unwrap(), vec![id]);
     assert!(!root.0.join("sync-applying").exists());
+}
+
+#[test]
+fn interruption_after_download_keeps_a_remote_trashed_photo_in_trash() {
+    let root = Root::new();
+    let (mut source, _) = VaultSet::new(root.0.join("source"))
+        .create_pin(b"2345", &[1; 32])
+        .unwrap();
+    let target = VaultSet::new(root.0.join("target"));
+    let offer = PairingOffer::new().unwrap();
+    let join = PairingJoin::from_qr(&offer.qr_text()).unwrap();
+    let approval = offer
+        .approve(&mut source, &join.request().unwrap(), b"2345", &[1; 32])
+        .unwrap();
+    let mut receiver = target
+        .accept_link(join, &approval, b"2345", &[2; 32])
+        .unwrap();
+    let id = source.import("trash.jpg", b"private pixels").unwrap();
+    source.trash_photo(&id).unwrap();
+    source.capture_sync_changes().unwrap();
+    receiver.capture_sync_changes().unwrap();
+    for entry in source.sync_entries().unwrap() {
+        receiver
+            .receive_sync_change(&source.sync_envelope(&entry).unwrap())
+            .unwrap();
+    }
+    receiver.begin_sync_apply().unwrap();
+    receiver
+        .restore_encrypted_object(&id, &source.sync_photo(&id).unwrap())
+        .unwrap();
+    assert_eq!(receiver.list().unwrap(), vec![id.clone()]);
+    receiver.vault.lock();
+    let mut receiver = target.unlock_pin(b"2345", &[2; 32]).unwrap();
+    assert_eq!(receiver.recently_deleted().unwrap(), vec![id.clone()]);
+    receiver.capture_sync_changes().unwrap();
+    assert_eq!(
+        receiver.sync_index().unwrap().photo_state(&id),
+        Some(slate_core::sync::PhotoState::Trash)
+    );
 }

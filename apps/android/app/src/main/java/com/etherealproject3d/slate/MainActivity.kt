@@ -410,9 +410,21 @@ class MainActivity : ComponentActivity() {
         driveWorker.execute {
             if (token != epoch.get()) return@execute
             val result = runCatching { operation(client, token) }
+            var repaired: LibraryData? = null
+            var repairFinished = true
+            if (result.isFailure && token == epoch.get()) {
+                repairFinished = runCatching {
+                    repaired = driveVaultCall(token) {
+                        native(45)
+                        if (native(7).firstOrNull() == 1.toByte()) readLibrary() else null
+                    }
+                }.isSuccess
+            }
             runOnUiThread {
                 if (token != epoch.get()) return@runOnUiThread
                 busy = false
+                if (!repairFinished) { lock(); status = "Unlock Slate to finish applying the interrupted sync."; return@runOnUiThread }
+                repaired?.let(::applyLibrary)
                 result.onSuccess(completed).onFailure {
                     status = it.cause?.message ?: it.message ?: "The Drive operation could not finish."
                     failed(status)
@@ -576,6 +588,7 @@ class MainActivity : ComponentActivity() {
                     driveVaultCall(token) { check(native(36, data = blob).toString(Charsets.UTF_8) == id) }
                 }
             }
+            driveVaultCall(token) { native(44) }
             val photoIds = driveVaultCall(token) { native(37).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }
             val inventory = client.backups(folder).groupBy { it.photoId }
             val local = driveVaultCall(token) { readLibrary().let { (it.photos + it.trash).toSet() } }

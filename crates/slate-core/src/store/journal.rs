@@ -88,16 +88,23 @@ impl LocalVault {
     /// downloaded available photos. A durable intent makes interrupted
     /// materialization resume before the next local edit is captured.
     pub fn finish_sync(&mut self) -> Result<()> {
+        self.begin_sync_apply()?;
         let marker = self.root.join("sync-applying");
-        if !marker.try_exists()? {
-            write_new(&marker, b"1")?;
-        }
         let index = self.sync_index()?;
         self.apply_synced_photo_states(&index)?;
         self.apply_synced_albums(&index)?;
         let snapshot = self.local_snapshot()?;
         self.write_snapshot(&snapshot)?;
         fs::remove_file(marker)?;
+        Ok(())
+    }
+
+    pub fn begin_sync_apply(&mut self) -> Result<()> {
+        self.vault.session()?;
+        let marker = self.root.join("sync-applying");
+        if !marker.try_exists()? {
+            write_new(&marker, b"1")?;
+        }
         Ok(())
     }
 

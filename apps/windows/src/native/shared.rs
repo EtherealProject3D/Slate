@@ -133,6 +133,7 @@ fn transfer(
             }
         }
     }
+    ask(send, canceled, 44, "", vec![])?;
     let wanted = lines(ask(send, canceled, 37, "", vec![])?)?;
     let existing: HashSet<_> = lines(ask(send, canceled, 40, "", vec![])?)?
         .into_iter()
@@ -372,6 +373,10 @@ impl App {
             }
             if let Ok(result) = job.done.try_recv() {
                 self.shared.sync = None;
+                if result.is_err() && self.was_unlocked && self.store.resume_sync().is_err() {
+                    self.lock();
+                    return;
+                }
                 let message = result.map_or_else(
                     |error| error.to_owned(),
                     |_| "Vault synced with Google Drive.".to_owned(),

@@ -5,6 +5,14 @@ use crate::*;
 impl LocalVault {
     pub fn replication_command(&mut self, op: u32, name: &str, data: &[u8]) -> Result<Vec<u8>> {
         match op {
+            44 => {
+                self.begin_sync_apply()?;
+                Ok(Vec::new())
+            }
+            45 => {
+                self.resume_sync()?;
+                Ok(Vec::new())
+            }
             42 => {
                 self.enable_sync()?;
                 Ok(Vec::new())

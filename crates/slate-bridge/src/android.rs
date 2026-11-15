@@ -330,7 +330,7 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                         _ => unreachable!(),
                     }
                 }
-                35..=43 => {
+                35..=45 => {
                     let id: String = env
                         .get_string(&name)
                         .map_err(|_| VaultError::InvalidFormat)?
