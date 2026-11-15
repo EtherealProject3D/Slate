@@ -144,6 +144,9 @@ impl App {
         }
         self.activity();
         match id {
+            43 if self.flow.screen == Screen::Drive && self.flow.drive_restore_available() => {
+                self.start_shared_transfer(shared::Transfer::Upload)
+            }
             54..=60 => self.shared_command(id)?,
             39 if self.flow.screen.is_library() => self.page(Screen::Settings, ""),
             40 if self.flow.screen == Screen::Settings => {
@@ -387,9 +390,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     app.poll_drive();
                     app.poll_drive_restore();
                     app.poll_shared();
-                    let automatic = app.flow.screen.is_library() && app.was_unlocked;
-                    let App { backup, root, .. } = &mut *app;
-                    if backup.poll(root, automatic) {
+                    if app.backup.poll() {
                         unsafe {
                             InvalidateRect(window, std::ptr::null(), 0);
                         }

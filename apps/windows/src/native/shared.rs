@@ -22,8 +22,6 @@ pub(super) struct Shared {
     pending: Option<Reply>,
     sync: Option<SyncJob>,
     next_poll: Instant,
-    next_sync: Instant,
-    enabled: bool,
 }
 
 impl Default for Shared {
@@ -40,8 +38,6 @@ impl Default for Shared {
             pending: None,
             sync: None,
             next_poll: Instant::now(),
-            next_sync: Instant::now(),
-            enabled: false,
         }
     }
 }
@@ -56,6 +52,13 @@ struct SyncJob {
     calls: mpsc::Receiver<SyncCall>,
     done: Reply,
     canceled: Arc<AtomicBool>,
+    direction: Transfer,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Transfer {
+    Upload,
+    Download,
 }
 impl Drop for SyncJob {
     fn drop(&mut self) {
@@ -106,7 +109,9 @@ fn transfer(
     root: &std::path::Path,
     send: &mpsc::Sender<SyncCall>,
     canceled: &AtomicBool,
+    direction: Transfer,
 ) -> CloudResult<Vec<u8>> {
+    let upload = matches!(direction, Transfer::Upload);
     let drive = drive::SavedDrive::connect(root)?.ok_or("Connect Google Drive before syncing.")?;
     let vault =
         String::from_utf8(ask(send, canceled, 33, "", vec![])?).map_err(|_| "Invalid vault ID.")?;
@@ -119,21 +124,27 @@ fn transfer(
         .into_iter()
         .map(|file| (file.name[prefix.len()..].to_owned(), file))
         .collect();
-    for id in &local {
-        if !remote.contains_key(id) {
-            let blob = ask(send, canceled, 35, id, vec![])?;
-            drive.put_record(&format!("{prefix}{id}"), &blob, false)?;
-        }
-    }
-    for (id, record) in &remote {
-        if !local.contains(id) {
-            let blob = drive.record(record, 1024)?;
-            if ask(send, canceled, 36, "", blob)? != id.as_bytes() {
-                return Err("Sync record ID did not match.");
+    if upload {
+        for id in &local {
+            if !remote.contains_key(id) {
+                let blob = ask(send, canceled, 35, id, vec![])?;
+                drive.put_record(&format!("{prefix}{id}"), &blob, false)?;
             }
         }
     }
-    ask(send, canceled, 44, "", vec![])?;
+    if !upload {
+        for (id, record) in &remote {
+            if !local.contains(id) {
+                let blob = drive.record(record, 1024)?;
+                if ask(send, canceled, 36, "", blob)? != id.as_bytes() {
+                    return Err("Sync record ID did not match.");
+                }
+            }
+        }
+    }
+    if !upload {
+        ask(send, canceled, 44, "", vec![])?;
+    }
     let wanted = lines(ask(send, canceled, 37, "", vec![])?)?;
     let existing: HashSet<_> = lines(ask(send, canceled, 40, "", vec![])?)?
         .into_iter()
@@ -145,10 +156,13 @@ fn transfer(
         }
     }
     for id in wanted {
-        if existing.contains(&id) {
+        if upload && existing.contains(&id) {
             let blob = ask(send, canceled, 38, &id, vec![])?;
             drive.put_record(&format!("{id}.vobj"), &blob, false)?;
-        } else if let Some(files) = photos.get(&id) {
+        } else if !upload
+            && !existing.contains(&id)
+            && let Some(files) = photos.get(&id)
+        {
             if files.len() != 1 {
                 return Err(
                     "Drive contains duplicate photo backups. Review the folder before syncing.",
@@ -158,7 +172,9 @@ fn transfer(
             ask(send, canceled, 41, &id, blob)?;
         }
     }
-    ask(send, canceled, 39, "", vec![])?;
+    if !upload {
+        ask(send, canceled, 39, "", vec![])?;
+    }
     Ok(Vec::new())
 }
 
@@ -184,18 +200,8 @@ impl App {
     pub(super) fn shared_busy(&self) -> bool {
         self.shared.sync.is_some()
     }
-    pub(super) fn restore_sync_setting(&mut self) -> Result<()> {
-        self.shared.enabled = self.store.sync_enabled()?;
-        self.shared.next_sync = Instant::now();
-        Ok(())
-    }
-
     pub(super) fn cancel_shared(&mut self) {
-        let enabled = self.shared.enabled;
-        self.shared = Shared {
-            enabled,
-            ..Shared::default()
-        };
+        self.shared = Shared::default();
     }
 
     pub(super) fn shared_command(&mut self, id: usize) -> Result<()> {
@@ -235,9 +241,7 @@ impl App {
             }
             57 => self.confirm_shared()?,
             58 => {
-                self.store.enable_sync()?;
-                self.shared.enabled = true;
-                self.start_shared_sync();
+                self.start_shared_transfer(Transfer::Download);
             }
             59 => {
                 self.cancel_shared();
@@ -344,11 +348,8 @@ impl App {
             self.store =
                 VaultSet::new(&self.root).accept_link(join, &approval, pin.as_bytes(), &factor)?;
             self.was_unlocked = true;
-            self.store.enable_sync()?;
-            self.shared.enabled = true;
-            self.shared.next_sync = Instant::now();
             self.shared.relay = None;
-            self.page(Screen::Link, "Vault linked. Sync will bring in the library. Your other vaults open with their own PINs.");
+            self.page(Screen::Link, "Vault linked. Use Upload backup or Sync from backup in Google Drive to transfer your library.");
         } else if let Some(offer) = self.shared.offer.take() {
             let request = self
                 .shared
@@ -356,7 +357,6 @@ impl App {
                 .take()
                 .ok_or(VaultError::InvalidFormat)?;
             let approval = offer.approve(&mut self.store, &request, pin.as_bytes(), &factor)?;
-            self.store.enable_sync()?;
             let name = format!(
                 "slate-link-{}-approval",
                 self.shared
@@ -376,7 +376,6 @@ impl App {
                 let _ = send.send(result);
             });
             self.shared.pending = Some(receive);
-            self.shared.enabled = true;
             self.page(Screen::Link, "Approving the new device…");
         }
         Ok(())
@@ -395,6 +394,7 @@ impl App {
                 let _ = call.reply.send(result);
             }
             if let Ok(result) = job.done.try_recv() {
+                let direction = job.direction;
                 self.shared.sync = None;
                 if result.is_err() && self.was_unlocked && self.store.resume_sync().is_err() {
                     self.lock();
@@ -402,7 +402,13 @@ impl App {
                 }
                 let message = result.map_or_else(
                     |error| error.to_owned(),
-                    |_| "Vault synced with Google Drive.".to_owned(),
+                    |_| {
+                        match direction {
+                            Transfer::Upload => "Library backup uploaded.",
+                            Transfer::Download => "Library synced from backup.",
+                        }
+                        .to_owned()
+                    },
                 );
                 if self.flow.screen.is_library() {
                     let _ = self.open_library(&message);
@@ -515,40 +521,34 @@ impl App {
                 let _ = send.send(result);
             });
             self.shared.pending = Some(reply);
-        } else if self.shared.enabled
-            && self.was_unlocked
-            && self.shared.relay.is_none()
-            && Instant::now() >= self.shared.next_sync
-            && matches!(
-                self.flow.screen,
-                Screen::Albums | Screen::Photos | Screen::Trash | Screen::Link | Screen::Settings
-            )
-            && !self.gallery.actions_open()
-            && !self.gallery.busy()
-        {
-            self.start_shared_sync();
         }
     }
 
-    fn start_shared_sync(&mut self) {
+    pub(super) fn start_shared_transfer(&mut self, direction: Transfer) {
         if self.shared.sync.is_some() || !self.was_unlocked {
             return;
         }
-        self.shared.next_sync = Instant::now() + Duration::from_secs(30);
         let (calls, receive) = mpsc::channel();
         let (send, done) = mpsc::channel();
         let canceled = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&canceled);
         let root = self.root.clone();
         thread::spawn(move || {
-            let _ = send.send(transfer(&root, &calls, &cancel));
+            let _ = send.send(transfer(&root, &calls, &cancel, direction));
         });
         self.shared.sync = Some(SyncJob {
             calls: receive,
             done,
             canceled,
+            direction,
         });
-        text(self.status, "Syncing shared vault…");
+        text(
+            self.status,
+            match direction {
+                Transfer::Upload => "Uploading library backup…",
+                Transfer::Download => "Syncing from backup…",
+            },
+        );
     }
 
     pub(super) fn paint_shared(&self, dc: HDC, area: RECT) {

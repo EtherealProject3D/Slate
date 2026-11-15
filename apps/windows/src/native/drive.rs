@@ -785,7 +785,6 @@ impl Drop for BackupWorker {
 pub(super) struct BackupCheck {
     inventory: Option<BackupInventory>,
     worker: Option<BackupWorker>,
-    checked_at: Option<Instant>,
 }
 
 impl BackupCheck {
@@ -807,7 +806,7 @@ impl BackupCheck {
         }
     }
 
-    pub(super) fn poll(&mut self, root: &Path, automatic: bool) -> bool {
+    pub(super) fn poll(&mut self) -> bool {
         if let Some(worker) = &self.worker {
             self.inventory = match worker.reply.try_recv() {
                 Ok(result) => result.ok().flatten(),
@@ -815,15 +814,6 @@ impl BackupCheck {
                 Err(mpsc::TryRecvError::Empty) => return false,
             };
             self.worker = None;
-            self.checked_at = Some(Instant::now());
-            return true;
-        }
-        if automatic
-            && self
-                .checked_at
-                .is_none_or(|time| time.elapsed() >= Duration::from_secs(300))
-        {
-            self.start(root);
             return true;
         }
         false

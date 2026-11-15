@@ -227,7 +227,7 @@ impl Flow {
             "Back to albums",
             "Auto-lock: 5 minutes",
             "Lock when minimized: On",
-            "Upload encrypted",
+            "Upload backup",
             "Export",
             "Delete",
             "Trash",
@@ -242,7 +242,7 @@ impl Flow {
             "Scan QR image…",
             "Check link",
             "Confirm link",
-            "Sync now",
+            "Sync from backup",
             "Back",
             "Connect pasted invitation",
         ];
@@ -383,7 +383,7 @@ impl App {
                 Recover => &[3, 9],
                 SaveRecovery => &[10],
                 Drive => match self.flow.connection {
-                    Connection::Idle if self.flow.drive_saved => &[11, 43, 49, 50, 12],
+                    Connection::Idle if self.flow.drive_saved => &[11, 43, 49, 50, 58, 12],
                     Connection::Idle => &[11, 12],
                     Connection::SigningIn(..) => &[12],
                     Connection::Review(_) => &[13, 12],
@@ -949,7 +949,6 @@ impl App {
         self.flow.attempts = 0;
         self.flow.retry_after = None;
         self.was_unlocked = true;
-        self.restore_sync_setting()?;
         self.store.vault.set_timeout(self.security.minutes);
         self.last_activity = Instant::now();
         if let Some(key) = recovery {
@@ -1224,6 +1223,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             43 => rect(x + 182, y, 156, 38),
             49 => rect(x + 350, y, 160, 38),
             50 => rect(x, y + 50, 200, 38),
+            58 => rect(x + 212, y + 50, 200, 38),
             12 => rect(area.right - 186, 23, 154, 38),
             _ => RECT::default(),
         };
@@ -1245,7 +1245,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             53 => rect(panel.left, panel.bottom + 12, 192, 38),
             54 => rect(panel.left + 204, panel.bottom + 12, 154, 38),
             55 => rect(panel.left + 370, panel.bottom + 12, 154, 38),
-            58 => rect(panel.left + 536, panel.bottom + 12, 120, 38),
+            58 => rect(panel.left + 536, panel.bottom + 12, 200, 38),
             4 => rect(panel.left, area.bottom - 62, 154, 42),
             _ => RECT::default(),
         };
@@ -1256,11 +1256,11 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             55 => rect(190, area.bottom - 104, 154, 38),
             56 => rect(356, area.bottom - 104, 132, 38),
             57 => rect(500, area.bottom - 104, 154, 38),
-            58 => rect(24, area.bottom - 56, 132, 38),
-            59 => rect(168, area.bottom - 56, 112, 38),
+            58 => rect(24, area.bottom - 56, 200, 38),
+            59 => rect(236, area.bottom - 56, 112, 38),
             60 => rect(24, 236, 300, 38),
-            14 => rect(292, area.bottom - 56, 154, 38),
-            4 => rect(458, area.bottom - 56, 112, 38),
+            14 => rect(360, area.bottom - 56, 154, 38),
+            4 => rect(526, area.bottom - 56, 112, 38),
             _ => RECT::default(),
         };
     }
@@ -1420,7 +1420,7 @@ mod tests {
         assert!(settings.bottom < area.bottom - 72 && area.bottom - 72 < lock.top);
 
         for (screen, ids) in [
-            (Screen::Drive, &[11, 43, 49, 50][..]),
+            (Screen::Drive, &[11, 43, 49, 50, 58][..]),
             (Screen::Settings, &[41, 42][..]),
         ] {
             let panel = preferences_panel(area, screen);

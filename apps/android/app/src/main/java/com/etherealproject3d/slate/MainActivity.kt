@@ -165,8 +165,6 @@ class MainActivity : ComponentActivity() {
     private var pendingJoinQr: String? = null
     private var linkFolder: String? = null
     private var nextLinkPoll = 0L
-    private var nextSync = 0L
-    private var syncEnabled = false
     private val neighborPreviews = mutableStateMapOf<String, DecodedPhoto>()
     private val neighborRequests = mutableMapOf<String, AtomicBoolean>()
     private var detailRequest: AtomicBoolean? = null
@@ -524,7 +522,6 @@ class MainActivity : ComponentActivity() {
                 val credential = pin.toByteArray()
                 try {
                     val result = native(if (receiver) 31 else 30, pass = credential, device = factor, data = raw)
-                    native(42)
                     result
                 }
                 finally { factor.fill(0); credential.fill(0) }
@@ -559,18 +556,15 @@ class MainActivity : ComponentActivity() {
                     driveReady = true
                 }
             }
-            syncEnabled = true
-            nextSync = 0
-            status = "Device linked. Sync is enabled for this vault."
+            status = "Device linked. Use Upload backup or Sync from backup to transfer your library."
         }
     }
 
-    private fun syncLibrary() {
+    private fun syncLibrary(upload: Boolean = false) {
         val folder = driveDestination?.folder ?: return
         if (!driveReady || !unlocked || busy || openedId != null || imports.pending.isNotEmpty()) return
-        status = "Syncing photos, albums, and Trash…"
+        status = if (upload) "Uploading library backup…" else "Syncing from backup…"
         driveOperation({ client, token ->
-            driveVaultCall(token) { native(42) }
             val vault = driveVaultCall(token) { native(33).toString(Charsets.UTF_8) }
             val prefix = "slate-sync-$vault-"
             val localChanges = driveVaultCall(token) { native(34).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }.toSet()
@@ -579,33 +573,33 @@ class MainActivity : ComponentActivity() {
                 check(copies.map { it.checksum }.distinct().size == 1) { "Conflicting Drive sync records." }
                 copies.first()
             }
-            for (id in localChanges - remoteChanges.keys) {
+            if (upload) for (id in localChanges - remoteChanges.keys) {
                 client.putRecord("${prefix}change-$id", driveVaultCall(token) { native(35, name = id) }, folder)
             }
-            for ((id, record) in remoteChanges) {
+            if (!upload) for ((id, record) in remoteChanges) {
                 if (id !in localChanges && Regex("[a-f0-9]{64}").matches(id)) {
                     val blob = client.record(record, 1024)
                     driveVaultCall(token) { check(native(36, data = blob).toString(Charsets.UTF_8) == id) }
                 }
             }
-            driveVaultCall(token) { native(44) }
+            if (!upload) driveVaultCall(token) { native(44) }
             val photoIds = driveVaultCall(token) { native(37).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }
             val inventory = client.backups(folder).groupBy { it.photoId }
             val local = driveVaultCall(token) { readLibrary().let { (it.photos + it.trash).toSet() } }
             for ((index, id) in photoIds.withIndex()) {
                 check(token == epoch.get()) { "Slate locked during sync." }
-                runOnUiThread { if (token == epoch.get()) status = "Syncing photo ${index + 1} of ${photoIds.size}…" }
-                if (id in local) {
+                runOnUiThread { if (token == epoch.get()) status = "${if (upload) "Uploading" else "Checking backup"} ${index + 1} of ${photoIds.size}…" }
+                if (upload && id in local) {
                     val blob = driveVaultCall(token) { native(38, name = id) }
                     client.upload(folder, id, blob, inventory[id].orEmpty())
-                } else {
+                } else if (!upload && id !in local) {
                     val copy = inventory[id]?.singleOrNull() ?: continue
                     val blob = client.download(copy)
                     driveVaultCall(token) { check(native(24, data = blob, name = id).first().toInt() in 0..1) { "Sync photo belongs to another vault." } }
                 }
             }
-            driveVaultCall(token) { native(39); readLibrary() }
-        }) { data -> applyLibrary(data); status = "Vault synced with Google Drive." }
+            driveVaultCall(token) { if (!upload) native(39); readLibrary() }
+        }) { data -> applyLibrary(data); status = if (upload) "Library backup uploaded." else "Library synced from backup." }
     }
 
     private fun readLibrary(purgeTrash: Boolean = false): LibraryData {
@@ -794,7 +788,6 @@ class MainActivity : ComponentActivity() {
             finishDriveConnection()
             val now = SystemClock.elapsedRealtime()
             if (now >= nextLinkPoll && linkRelay != null) { nextLinkPoll = now + 3000; pollLink() }
-            if (now >= nextSync && syncEnabled && linkRelay == null) { nextSync = now + 30_000; syncLibrary() }
             if (unlocked && !busy) {
                 val token = epoch.get()
                 worker.execute {
@@ -1005,7 +998,6 @@ class MainActivity : ComponentActivity() {
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = ::linkDevice, enabled = unlocked && driveReady && !busy && linkRelay == null) { Text("Link a device") }
                             OutlinedButton(onClick = ::scanDeviceLink, enabled = !busy && linkRelay == null) { Text("Connect existing vault") }
-                            OutlinedButton(onClick = { syncEnabled = true; nextSync = 0; syncLibrary() }, enabled = unlocked && driveReady && !busy && linkRelay == null) { Text("Sync now") }
                         }
                         linkQr?.let { qr ->
                             val image = remember(qr) {
@@ -1046,9 +1038,10 @@ class MainActivity : ComponentActivity() {
                             Text(if (account == null) "Connect Google Drive" else "Reconnect")
                         }
                         if (account != null) OutlinedButton(onClick = ::refreshDrive, enabled = !busy) { Text("Refresh") }
-                        if (driveReady) OutlinedButton(onClick = { backupPhotos(library.photos) }, enabled = !busy && library.photos.isNotEmpty()) {
-                            Text("Back up library")
+                        if (driveReady) OutlinedButton(onClick = { syncLibrary(upload = true) }, enabled = !busy) {
+                            Text("Upload backup")
                         }
+                        if (driveReady) OutlinedButton(onClick = { syncLibrary() }, enabled = !busy) { Text("Sync from backup") }
                     }
                 }
             }
@@ -1416,7 +1409,6 @@ class MainActivity : ComponentActivity() {
                 if (token != epoch.get()) { native(6); return@execute }
                 native(20, name = lockMinutes.toString())
                 val data = readLibrary(purgeTrash = true)
-                val automaticSync = native(43).first() == 1.toByte()
                 val output = result.toString(Charsets.UTF_8)
                 runOnUiThread {
                     if (token == epoch.get()) {
@@ -1425,8 +1417,6 @@ class MainActivity : ComponentActivity() {
                         savePinThrottle()
                         unlocked = true; lastTouch = SystemClock.elapsedRealtime(); applyLibrary(data); recoveryOutput = output; busy = false
                         status = "Vault unlocked. Photos stay encrypted on this device."
-                        syncEnabled = automaticSync
-                        if (automaticSync && driveDestination != null && !busy && imports.pending.isEmpty() && exportId == null) connectDrive()
                         finishExport()
                         importPendingPhoto()
                     }

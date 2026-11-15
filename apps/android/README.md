@@ -59,13 +59,14 @@ to it. Other PIN vaults remain accessible with their own PINs. The prior local
 ciphertext remains on disk for recovery. Create additional PIN vaults from
 **Settings → Create another vault**.
 
-Pairing enables sync for that vault. **Sync now** also enables sync for the
-unlocked vault. Slate checks every 30 seconds while unlocked and outside the
-photo viewer. Google may request consent again when access needs renewal.
-Photos, albums, moves, and Trash changes propagate through encrypted records.
+Transfers are manual. On the device where you made changes, open **Google Drive**
+and choose **Upload backup**. On the other device, choose **Sync from backup**.
+Google may request consent again when connecting to Drive.
+Photos, albums, moves, and Trash changes transfer through encrypted records.
 Permanent deletion wins over a stale restore from an offline device. Photos
 already uploaded to Drive remain encrypted backup objects after local deletion.
-Use **Sync now** to check progress before closing Slate.
+Wait for the transfer to finish before closing Slate. The separate **Restore
+from Drive** tools remain available for recovering individual backup objects.
 
 In Slate, open **Google Drive**, connect the account, and choose an accessible
 **Slate Vault** folder or create one. Unlock again if Android’s consent screen
