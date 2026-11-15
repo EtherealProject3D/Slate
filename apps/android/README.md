@@ -37,6 +37,36 @@ SHA-1 `C4:81:C5:B6:7A:5D:B8:15:58:C0:FF:4B:35:A8:82:C6:2F:64:B4:94`.
 If the OAuth consent screen is in Testing, add the Google account as a test user.
 Use the fingerprint of the installed build if signing it with a different key.
 
+### Link devices and sync a vault
+
+Install the shared-vault Windows build and Slate Tablet 0.2.0 on your devices.
+Connect both apps to the same Google account and Google Cloud project.
+On the device with the library you want to share, unlock that vault, open
+**Google Drive → Link a device**, and display the QR code. In Windows, the
+link controls are in **Settings**.
+
+On the receiving Android device, choose **Connect to an existing vault** at
+setup, or **Google Drive → Connect existing vault** if it already has a vault.
+Scan the QR and connect the same Google account. Compare the six-digit code
+on both devices. Approve on the source device with the vault PIN, then enter
+that same PIN on the receiving device. Invitations expire after five minutes.
+To connect a Windows receiver, use **Scan QR image** or paste the invitation
+copied from Android into the Windows link screen.
+
+If that PIN already opens a separate vault on the receiver, pairing copies
+its photos, albums, and Trash into the linked vault before switching the PIN
+to it. Other PIN vaults remain accessible with their own PINs. The prior local
+ciphertext remains on disk for recovery. Create additional PIN vaults from
+**Settings → Create another vault**.
+
+Pairing enables sync for that vault. **Sync now** also enables sync for the
+unlocked vault. Slate checks every 30 seconds while unlocked and outside the
+photo viewer. Google may request consent again when access needs renewal.
+Photos, albums, moves, and Trash changes propagate through encrypted records.
+Permanent deletion wins over a stale restore from an offline device. Photos
+already uploaded to Drive remain encrypted backup objects after local deletion.
+Use **Sync now** to check progress before closing Slate.
+
 In Slate, open **Google Drive**, connect the account, and choose an accessible
 **Slate Vault** folder or create one. Unlock again if Android’s consent screen
 backgrounds Slate. Drive receives only encrypted photo objects. **Restore all**

@@ -506,6 +506,7 @@ class MainActivity : ComponentActivity() {
         if (raw == null) return
         val folder = linkFolder
         driveOperation({ client, token ->
+            if (receiver) client.folder(folder ?: error("The device link has no Drive destination."))
             val packet = driveVaultCall(token) {
                 val factor = DeviceSecret(root).readOrCreate(true)
                 val credential = pin.toByteArray()
@@ -518,6 +519,13 @@ class MainActivity : ComponentActivity() {
             }
             if (!receiver) client.putRecord("slate-link-$relay-approval", packet)
             driveVaultCall(token) { native(33).toString(Charsets.UTF_8) }
+        }, failed = { error ->
+            linkPinPrompt = false
+            linkRelay = null
+            linkQr = null
+            linkApproval = null
+            linkRequest = null
+            status = "$error Start a new device invitation and scan again."
         }) {
             linkPinPrompt = false
             linkRelay = null
@@ -547,6 +555,7 @@ class MainActivity : ComponentActivity() {
     private fun syncLibrary() {
         val folder = driveDestination?.folder ?: return
         if (!driveReady || !unlocked || busy || openedId != null || imports.pending.isNotEmpty()) return
+        status = "Syncing photos, albums, and Trash…"
         driveOperation({ client, token ->
             driveVaultCall(token) { native(42) }
             val vault = driveVaultCall(token) { native(33).toString(Charsets.UTF_8) }
@@ -569,7 +578,9 @@ class MainActivity : ComponentActivity() {
             val photoIds = driveVaultCall(token) { native(37).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }
             val inventory = client.backups(folder).groupBy { it.photoId }
             val local = driveVaultCall(token) { readLibrary().let { (it.photos + it.trash).toSet() } }
-            for (id in photoIds) {
+            for ((index, id) in photoIds.withIndex()) {
+                check(token == epoch.get()) { "Slate locked during sync." }
+                runOnUiThread { if (token == epoch.get()) status = "Syncing photo ${index + 1} of ${photoIds.size}…" }
                 if (id in local) {
                     val blob = driveVaultCall(token) { native(38, name = id) }
                     client.upload(folder, id, blob, inventory[id].orEmpty())
@@ -757,6 +768,7 @@ class MainActivity : ComponentActivity() {
         linkRequest = null
         linkApproval = null
         linkPinPrompt = false
+        if (!externalFlow) { joining = false; pendingJoinQr = null }
         status = if (imports.pending.isEmpty()) "Vault locked." else pendingImportMessage()
         worker.execute { runCatching { native(6) } }
     }
@@ -974,7 +986,7 @@ class MainActivity : ComponentActivity() {
                 OutlinedCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Linked devices and sync", style = MaterialTheme.typography.titleLarge)
-                        Text("Use the same vault PIN on each paired device. Compare the six-digit code before approving.")
+                    Text("Use the same vault PIN on each paired device. Compare the six-digit code before approving. An existing vault with that PIN is copied into the linked library, including albums and Trash.")
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = ::linkDevice, enabled = unlocked && driveReady && !busy && linkRelay == null) { Text("Link a device") }
                             OutlinedButton(onClick = ::scanDeviceLink, enabled = !busy && linkRelay == null) { Text("Connect existing vault") }
@@ -990,6 +1002,15 @@ class MainActivity : ComponentActivity() {
                             }
                             DisposableEffect(image) { onDispose { image.eraseColor(0); image.recycle() } }
                             Image(image.asImageBitmap(), "Scan this Slate device link", Modifier.sizeIn(maxWidth = 300.dp, maxHeight = 300.dp).aspectRatio(1f))
+                            TextButton(onClick = {
+                                val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+                                val clip = android.content.ClipData.newPlainText("Slate device invitation", qr)
+                                if (android.os.Build.VERSION.SDK_INT >= 33) clip.description.extras = android.os.PersistableBundle().apply {
+                                    putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                }
+                                clipboard.setPrimaryClip(clip)
+                                status = "Invitation copied. On Windows, paste it into Link devices before it expires."
+                            }) { Text("Copy invitation for Windows") }
                         }
                         linkCode?.let { Text("Confirmation code · $it", style = MaterialTheme.typography.titleLarge) }
                         if (linkRelay != null) TextButton(onClick = {

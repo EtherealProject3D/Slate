@@ -1231,6 +1231,7 @@ impl App {
 
     pub(super) fn accepts_import(&self) -> bool {
         matches!(self.flow.screen, Screen::Albums | Screen::Photos)
+            && !self.shared_busy()
             && !self.gallery.busy()
             && !self.gallery.actions_open()
     }
@@ -1488,6 +1489,9 @@ impl App {
     }
 
     pub(super) fn navigation_key(&mut self, key: u16) -> Result<bool> {
+        if self.shared_busy() {
+            return Ok(true);
+        }
         if self.gallery.actions_open() {
             self.gallery_action_key(key)?;
             return Ok(true);

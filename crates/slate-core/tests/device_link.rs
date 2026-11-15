@@ -227,6 +227,45 @@ fn pairing_rejects_wrong_pin_tampering_and_another_receiver() {
     assert!(!destination.exists());
 }
 
+#[test]
+fn joining_with_an_existing_pin_migrates_photos_and_trash_before_switching() {
+    let root = TestRoot::new();
+    let (mut desktop, _) = VaultSet::new(root.0.join("desktop"))
+        .create_pin(PIN, &WINDOWS_FACTOR)
+        .unwrap();
+    let tablet = VaultSet::new(root.0.join("tablet"));
+    let (mut existing, _) = tablet.create_pin(PIN, &TABLET_FACTOR).unwrap();
+    let first = existing
+        .import("active.jpg", b"active tablet photo")
+        .unwrap();
+    let second = existing
+        .import("trash.jpg", b"trashed tablet photo")
+        .unwrap();
+    existing.add_album("Local album").unwrap();
+    existing
+        .move_to_named_album(&[first, second.clone()], "Local album")
+        .unwrap();
+    existing.trash_photo(&second).unwrap();
+    let mut paired = link(&mut desktop, &WINDOWS_FACTOR, &tablet, &TABLET_FACTOR);
+    assert_eq!(paired.list().unwrap().len(), 1);
+    assert_eq!(paired.recently_deleted().unwrap().len(), 1);
+    assert_eq!(paired.albums().unwrap().names(), &["Local album"]);
+    let active = paired.list().unwrap().remove(0);
+    assert_eq!(
+        &*paired.read(&active).unwrap().bytes,
+        b"active tablet photo"
+    );
+    assert_eq!(existing.list().unwrap().len(), 1);
+    let mut reopened = tablet.unlock_pin(PIN, &TABLET_FACTOR).unwrap();
+    assert_eq!(
+        reopened.vault.sync_id().unwrap(),
+        desktop.vault.sync_id().unwrap()
+    );
+    assert_eq!(reopened.list().unwrap(), vec![active]);
+    let (mut other, _) = tablet.create_pin(SECOND_PIN, &TABLET_FACTOR).unwrap();
+    assert!(other.list().unwrap().is_empty());
+}
+
 fn link(
     source: &mut LocalVault,
     source_factor: &[u8; 32],

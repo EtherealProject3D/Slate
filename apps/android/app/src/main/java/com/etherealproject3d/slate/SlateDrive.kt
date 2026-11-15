@@ -56,6 +56,13 @@ internal class SlateDrive(private val token: String) {
         return DriveFolder(id, folder.getString("name"))
     }
 
+    fun folder(id: String): DriveFolder {
+        require(driveId.matches(id))
+        val folder = json("$DRIVE_API/files/$id", mapOf("fields" to "id,name,mimeType,trashed"))
+        check(folder.getString("mimeType") == FOLDER_TYPE && !folder.optBoolean("trashed")) { "The linked vault’s Drive folder is unavailable." }
+        return DriveFolder(folder.getString("id"), folder.getString("name"))
+    }
+
     fun backups(folder: DriveFolder): List<DriveBackup> {
         require(driveId.matches(folder.id))
         return list("trashed = false and '${folder.id}' in parents", "id,name,md5Checksum,appProperties")

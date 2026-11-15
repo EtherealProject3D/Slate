@@ -73,7 +73,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 59],
+    buttons: [HWND; 60],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -244,6 +244,7 @@ impl Flow {
             "Confirm link",
             "Sync now",
             "Back",
+            "Connect pasted invitation",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -402,7 +403,7 @@ impl App {
                 Viewer => &[26, 6, 7, 22, 24, 23, 25],
                 Settings if pin => &[40, 41, 42, 53, 54, 55, 58, 4],
                 Settings => &[40, 41, 42, 4],
-                Link => &[54, 55, 56, 57, 58, 59, 14, 4],
+                Link => &[54, 55, 56, 57, 58, 59, 14, 4, 60],
             }
         };
         let navigation = if screen.sidebar() && !self.gallery.busy() {
@@ -615,7 +616,29 @@ impl App {
                 std::ptr::null_mut(),
                 SWP_NOZORDER,
             );
-            SendMessageW(self.flow.album_name, EM_SETLIMITTEXT, 120, 0);
+            SendMessageW(
+                self.flow.album_name,
+                EM_SETLIMITTEXT,
+                if screen == Link { 512 } else { 120 },
+                0,
+            );
+            if screen == Link {
+                text(self.flow.album_label, "Paste a device invitation");
+                layout::position(
+                    self.flow.album_label,
+                    layout::rect(24, 166, 300, 24),
+                    std::ptr::null_mut(),
+                    SWP_NOZORDER,
+                );
+                layout::position(
+                    self.flow.album_name,
+                    layout::rect(24, 192, 300, 32),
+                    std::ptr::null_mut(),
+                    SWP_NOZORDER,
+                );
+            } else {
+                text(self.flow.album_label, "Album name");
+            }
             SendMessageW(
                 self.flow.pass,
                 EM_SETLIMITTEXT,
@@ -643,8 +666,8 @@ impl App {
                 (self.flow.confirmation, confirm),
                 (self.flow.recovery_label, recovery),
                 (self.flow.recovery, recovery),
-                (self.flow.album_label, screen == NewAlbum),
-                (self.flow.album_name, screen == NewAlbum),
+                (self.flow.album_label, matches!(screen, NewAlbum | Link)),
+                (self.flow.album_name, matches!(screen, NewAlbum | Link)),
                 (self.flow.restore_list, screen == DriveRestore),
             ] {
                 ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
@@ -1226,6 +1249,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             57 => rect(500, area.bottom - 104, 154, 38),
             58 => rect(24, area.bottom - 56, 132, 38),
             59 => rect(168, area.bottom - 56, 112, 38),
+            60 => rect(24, 236, 300, 38),
             14 => rect(292, area.bottom - 56, 154, 38),
             4 => rect(458, area.bottom - 56, 112, 38),
             _ => RECT::default(),

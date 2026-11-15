@@ -15,10 +15,11 @@ Private Windows and Android photo vault. Product name **Slate**, private reposit
   build/lint and emulator JNI/Keystore integration test in GitHub Actions.
 
 **Development software, not audited or ready for irreplaceable media.** Cloud
-uploads and sync are disabled. Windows can authorize a Google account and save a
-Drive destination.
+uploads and shared-vault sync are available in the shared-vault development build.
+Windows and Android can authorize Google Drive. Device pairing and setup are
+described in [the Android guide](apps/android/README.md#link-devices-and-sync-a-vault).
 Video, export, persistent thumbnails, biometric unlock, recovery-kit export
-and multi-device use are not implemented. Keep original photos and independent backups.
+are not implemented. Keep original photos and independent backups.
 
 ## Try the milestone
 

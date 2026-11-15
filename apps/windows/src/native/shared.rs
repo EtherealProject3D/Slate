@@ -226,6 +226,10 @@ impl App {
                     self.page(Screen::Create, "Create a vault or connect an existing one.");
                 }
             }
+            60 => {
+                let text = input(self.flow.album_name);
+                self.accept_link_text(&text)?;
+            }
             _ => {}
         }
         Ok(())
@@ -249,7 +253,14 @@ impl App {
             .filter_map(|code| String::from_utf8(code.payload).ok())
             .find(|text| text.starts_with("slate-link-v1:"))
             .ok_or(VaultError::InvalidFormat)?;
-        let (qr, folder) = text.split_once('|').ok_or(VaultError::InvalidFormat)?;
+        self.accept_link_text(&text)
+    }
+
+    fn accept_link_text(&mut self, text: &str) -> Result<()> {
+        let (qr, folder) = text
+            .trim()
+            .split_once('|')
+            .ok_or(VaultError::InvalidFormat)?;
         if folder.is_empty()
             || folder.len() > 256
             || !folder
@@ -470,7 +481,11 @@ impl App {
             && self.was_unlocked
             && self.shared.relay.is_none()
             && Instant::now() >= self.shared.next_sync
-            && self.flow.screen != Screen::Viewer
+            && matches!(
+                self.flow.screen,
+                Screen::Albums | Screen::Photos | Screen::Trash | Screen::Link | Screen::Settings
+            )
+            && !self.gallery.actions_open()
             && !self.gallery.busy()
         {
             self.start_shared_sync();
@@ -503,7 +518,7 @@ impl App {
             let modules = qr.width() as i32;
             let unit = ((area.bottom - 290).min(300) / (modules + 8)).max(1);
             let side = (modules + 8) * unit;
-            let left = (area.right - side) / 2;
+            let left = area.right - side - 32;
             let top = 168;
             unsafe {
                 let white = CreateSolidBrush(0xffffff);

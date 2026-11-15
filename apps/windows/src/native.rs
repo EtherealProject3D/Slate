@@ -114,6 +114,14 @@ impl App {
         self.lock_pixels();
         self.clear_fields();
         match self.flow.screen {
+            Screen::Link => self.page(
+                if LocalVault::new(&self.root).exists() {
+                    Screen::Unlock
+                } else {
+                    Screen::Create
+                },
+                "Vault locked.",
+            ),
             screen
                 if screen.is_library()
                     || matches!(screen, Screen::Settings | Screen::DriveRestore) =>
@@ -136,7 +144,7 @@ impl App {
         }
         self.activity();
         match id {
-            54..=59 => self.shared_command(id)?,
+            54..=60 => self.shared_command(id)?,
             39 if self.flow.screen.is_library() => self.page(Screen::Settings, ""),
             40 if self.flow.screen == Screen::Settings => {
                 self.open_library("Choose an album to see its photos.")?;
@@ -153,7 +161,10 @@ impl App {
             1..=3 => self.authenticate(id)?,
             28..=38 => self.keypad(id)?,
             4 if self.flow.screen.is_library()
-                || matches!(self.flow.screen, Screen::Settings | Screen::DriveRestore) =>
+                || matches!(
+                    self.flow.screen,
+                    Screen::Settings | Screen::DriveRestore | Screen::Link
+                ) =>
             {
                 self.lock()
             }
@@ -426,6 +437,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 }
                 WM_CAPTURECHANGED => app.end_drag(),
                 WM_RBUTTONUP => {
+                    if app.shared_busy() {
+                        return 0;
+                    }
                     app.activity();
                     app.gallery_context_menu(l as i16 as i32, (l >> 16) as i16 as i32);
                     unsafe {
@@ -434,6 +448,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     return 0;
                 }
                 WM_LBUTTONUP => {
+                    if app.shared_busy() {
+                        return 0;
+                    }
                     app.end_drag();
                     let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
                     let result = if app.gallery.actions_open() {

@@ -213,6 +213,46 @@ impl LocalVault {
         Ok(copied)
     }
 
+    /// Bring an existing device library into a newly paired vault. Source
+    /// files remain available for recovery after the routing switch.
+    pub(crate) fn copy_library_from(&mut self, source: &mut Self) -> Result<()> {
+        let source_catalog = source.albums()?;
+        for name in source_catalog.names() {
+            self.add_album(name)?;
+        }
+        for (ids, trash) in [(source.list()?, false), (source.recently_deleted()?, true)] {
+            for id in ids {
+                let blob = source.sync_photo(&id)?;
+                let photo = source.vault.decrypt(&blob)?;
+                self.save_reencrypted_photo(&photo, &blob[8..40])?;
+                let target = self.reencrypted_id(&blob[8..40])?;
+                if let Some(album) = source_catalog
+                    .album_for(&id)
+                    .and_then(|row| source_catalog.names().get(row))
+                {
+                    self.move_to_named_album(std::slice::from_ref(&target), album)?;
+                }
+                if trash {
+                    self.trash_photo(&target)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reencrypted_id(&mut self, source_id: &[u8]) -> Result<String> {
+        let digest = Sha256::new()
+            .chain_update(b"slate-recovered-photo-v1")
+            .chain_update(self.vault.session()?.vault_id)
+            .chain_update(source_id)
+            .finalize();
+        Ok(hex(&digest[..16]))
+    }
+
+    pub(crate) fn redirect_to_paired(&self, slot: &str) -> Result<()> {
+        write_new(&self.root.join("vault.redirect"), slot.as_bytes())
+    }
+
     fn save_reencrypted_photo(&mut self, photo: &Photo, source_id: &[u8]) -> Result<bool> {
         let target_vault = self.vault.session()?.vault_id;
         let digest = Sha256::new()

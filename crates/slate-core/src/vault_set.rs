@@ -26,6 +26,7 @@ impl VaultSet {
     /// Route a PIN without changing the primary vault or its on-disk location.
     pub fn unlock_pin(&self, pin: &[u8], device: &[u8; 32]) -> Result<LocalVault> {
         UnlockKind::Pin.validate(pin)?;
+        let _guard = self.lock_index()?;
         self.matching_pin(&self.paths()?, pin, device)?
             .ok_or(VaultError::Authentication)
     }
@@ -92,6 +93,19 @@ impl VaultSet {
         device: &[u8; 32],
     ) -> Result<LocalVault> {
         let _guard = self.lock_index()?;
+        if let Some(mut previous) = self.matching_pin(&self.paths()?, pin, device)? {
+            // Staging is excluded from enumeration. The redirect publishes it
+            // only after every local photo and album has been copied.
+            let slot = format!("_{}", hex(&random::<16>()?));
+            let mut paired = LocalVault::new(self.root.join(SECONDARY).join(&slot));
+            join.accept(&mut paired, approval, pin, device)?;
+            if paired.vault.sync_id()? == previous.vault.sync_id()? {
+                return Ok(previous);
+            }
+            paired.copy_library_from(&mut previous)?;
+            previous.redirect_to_paired(&slot)?;
+            return Ok(paired);
+        }
         let mut store = self.empty_slot(pin, device)?;
         join.accept(&mut store, approval, pin, device)?;
         Ok(store)
@@ -151,7 +165,7 @@ impl VaultSet {
     fn paths(&self) -> Result<Vec<PathBuf>> {
         let mut result = Vec::new();
         if header_exists(&self.root)? {
-            result.push(self.root.clone());
+            result.push(self.resolve_route(&self.root)?);
         }
         let secondary = self.root.join(SECONDARY);
         if !secondary.try_exists()? {
@@ -173,11 +187,41 @@ impl VaultSet {
                 if result.len() >= MAX_VAULTS {
                     return Err(VaultError::VaultLimit);
                 }
-                result.push(entry.path());
+                result.push(self.resolve_route(&entry.path())?);
             }
         }
         result.sort_unstable();
+        result.dedup();
         Ok(result)
+    }
+
+    fn resolve_route(&self, path: &Path) -> Result<PathBuf> {
+        let mut current = path.to_owned();
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..32 {
+            if !visited.insert(current.clone()) {
+                return Err(VaultError::InvalidFormat);
+            }
+            let redirect = current.join("vault.redirect");
+            if !redirect.try_exists()? {
+                return Ok(current);
+            }
+            let bytes = read_bounded(&redirect, 33)?;
+            let slot = std::str::from_utf8(&bytes).map_err(|_| VaultError::InvalidFormat)?;
+            if slot.len() != 33
+                || !slot.starts_with('_')
+                || !slot.as_bytes()[1..]
+                    .iter()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+            {
+                return Err(VaultError::InvalidFormat);
+            }
+            current = self.root.join(SECONDARY).join(slot);
+            if !header_exists(&current)? {
+                return Err(VaultError::InvalidFormat);
+            }
+        }
+        Err(VaultError::InvalidFormat)
     }
 }
 
