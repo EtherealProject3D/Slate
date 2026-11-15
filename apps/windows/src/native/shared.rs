@@ -163,6 +163,21 @@ fn transfer(
 }
 
 impl App {
+    pub(super) fn shared_control_enabled(&self, id: usize) -> bool {
+        if self.shared_busy() {
+            return id == 4;
+        }
+        match id {
+            54 | 58 => self.was_unlocked && self.shared.pending.is_none(),
+            56 => self.shared.relay.is_some() && self.shared.pending.is_none(),
+            57 => {
+                self.shared.pending.is_none()
+                    && (self.shared.approval.is_some()
+                        || self.shared.offer.is_some() && self.shared.request.is_some())
+            }
+            _ => true,
+        }
+    }
     pub(super) fn has_pending_link(&self) -> bool {
         self.shared.join.is_some() || self.shared.offer.is_some()
     }
@@ -207,6 +222,10 @@ impl App {
                 self.shared.pending = Some(receive);
                 self.page(Screen::Link, "Preparing a five-minute device invitation…");
             }
+            55 if self.flow.screen != Screen::Link => self.page(
+                Screen::Link,
+                "Paste the invitation copied from Android below, or choose Scan QR image.",
+            ),
             55 => self.scan_link_image()?,
             56 => {
                 self.shared.next_poll = Instant::now();

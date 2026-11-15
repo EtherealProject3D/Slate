@@ -436,6 +436,14 @@ impl App {
             Link => "Link devices and sync",
         };
         text(self.title, heading);
+        text(
+            self.flow.buttons[54],
+            if screen == Link {
+                "Scan QR image…"
+            } else {
+                "Connect vault"
+            },
+        );
         if screen == Settings {
             text(self.flow.buttons[40], &self.security.timeout_label());
             text(
@@ -701,12 +709,13 @@ impl App {
                     && focus == self.flow.restore_list;
             for (position, id) in controls().filter(|id| visible(*id)).enumerate() {
                 let button = self.flow.buttons[id - 1];
-                let enabled = match id {
-                    20 => current_page > 0,
-                    21 => current_page + 1 < page_count,
-                    51 => SendMessageW(self.flow.restore_list, LB_GETSELCOUNT, 0, 0) > 0,
-                    _ => self.gallery.viewer_action_enabled(id, self.window),
-                };
+                let enabled = self.shared_control_enabled(id)
+                    && match id {
+                        20 => current_page > 0,
+                        21 => current_page + 1 < page_count,
+                        51 => SendMessageW(self.flow.restore_list, LB_GETSELCOUNT, 0, 0) > 0,
+                        _ => self.gallery.viewer_action_enabled(id, self.window),
+                    };
                 let appearance = match id {
                     8 if keypad => 2,
                     17 if screen == Albums => 1,
