@@ -39,7 +39,7 @@ Use the fingerprint of the installed build if signing it with a different key.
 
 ### Link devices and sync a vault
 
-Install the shared-vault Windows build and Slate Tablet 0.2.0 on your devices.
+Install the current shared-vault Windows and Android builds on your devices.
 Connect both apps to the same Google account and Google Cloud project.
 On the device with the library you want to share, unlock that vault, open
 **Google Drive → Link a device**, and display the QR code. In Windows, the
