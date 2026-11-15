@@ -580,7 +580,7 @@ impl App {
                 let panel = preferences_panel(area, screen);
                 (
                     layout::rect(32, 24, area.right - 248, 36),
-                    layout::rect(panel.left, panel.bottom + 16, panel.right - panel.left, 28),
+                    layout::rect(panel.left, panel.bottom + 64, panel.right - panel.left, 40),
                 )
             } else if screen.sidebar() {
                 (

@@ -461,6 +461,9 @@ impl App {
                     }
                 }
                 self.render();
+                unsafe {
+                    InvalidateRect(self.window, std::ptr::null(), 0);
+                }
             }
             return;
         }
