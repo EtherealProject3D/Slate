@@ -556,6 +556,9 @@ class MainActivity : ComponentActivity() {
             val scoped = client.vaultFolder(parent, driveVaultCall(token) { native(47).toString(Charsets.UTF_8) })
             Triple(data, scoped, client.backups(scoped))
         }, failed = { error ->
+            joining = false
+            pendingJoinQr = null
+            localLinkPin = ""
             linkPinPrompt = false
             linkRelay = null
             linkQr = null

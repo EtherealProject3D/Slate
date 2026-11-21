@@ -703,6 +703,16 @@ impl App {
                 if pin { 4 } else { 1024 },
                 0,
             );
+            SendMessageW(
+                self.flow.album_name,
+                EM_SETPASSWORDCHAR,
+                if screen == Link && self.receiving_link() {
+                    0x25cf
+                } else {
+                    0
+                },
+                0,
+            );
             SendMessageW(self.flow.confirmation, EM_SETLIMITTEXT, 4, 0);
             SendMessageW(self.flow.recovery, EM_SETLIMITTEXT, 64, 0);
             SendMessageW(

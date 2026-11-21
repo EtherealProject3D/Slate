@@ -431,7 +431,7 @@ impl App {
                 .approval
                 .take()
                 .ok_or(VaultError::InvalidFormat)?;
-            self.store = VaultSet::new(&self.root).connect_link(
+            let connected = VaultSet::new(&self.root).connect_link(
                 join,
                 &approval,
                 pin.as_bytes(),
@@ -441,7 +441,14 @@ impl App {
                     local_pin.as_bytes()
                 },
                 &factor,
-            )?;
+            );
+            self.store = match connected {
+                Ok(store) => store,
+                Err(error) => {
+                    self.cancel_shared();
+                    return Err(error);
+                }
+            };
             self.was_unlocked = true;
             self.shared.relay = None;
             self.page(Screen::Link, "Vault connected. Choose Download changes to fetch this vault. Other PIN vaults stay separate.");
