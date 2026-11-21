@@ -1043,7 +1043,8 @@ impl App {
             }
             (49, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
                 if let Ok(namespace) = self.store.cloud_namespace() {
-                    self.backup.start(&self.root, namespace);
+                    self.backup
+                        .start(&self.root, self.store.storage_root().to_owned(), namespace);
                 }
             }
             (43, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {

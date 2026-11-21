@@ -3,7 +3,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -819,7 +819,7 @@ impl BackupCheck {
         false
     }
 
-    pub(super) fn start(&mut self, root: &Path, namespace: String) {
+    pub(super) fn start(&mut self, root: &Path, storage: PathBuf, namespace: String) {
         if self.worker.is_some() {
             return;
         }
@@ -828,7 +828,7 @@ impl BackupCheck {
         let canceled = Arc::clone(&cancel);
         let root = root.to_owned();
         thread::spawn(move || {
-            let _ = send.send(check_backups(&root, &namespace, &canceled));
+            let _ = send.send(check_backups(&root, &storage, &namespace, &canceled));
         });
         self.worker = Some(BackupWorker { cancel, reply });
     }
@@ -836,6 +836,7 @@ impl BackupCheck {
 
 fn check_backups(
     root: &Path,
+    storage: &Path,
     namespace: &str,
     canceled: &AtomicBool,
 ) -> DriveResult<Option<BackupInventory>> {
@@ -852,7 +853,7 @@ fn check_backups(
             inventory
                 .entry(id.to_owned())
                 .and_modify(|status| *status = BackupStatus::Unverified)
-                .or_insert_with(|| backup_status(root, id, remote.md5_checksum.as_deref()));
+                .or_insert_with(|| backup_status(storage, id, remote.md5_checksum.as_deref()));
         }
     }
     Ok(Some(inventory))

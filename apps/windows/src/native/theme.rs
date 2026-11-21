@@ -481,6 +481,18 @@ fn draw_button(item: &DRAWITEMSTRUCT) {
     }
 }
 
+pub(super) fn backup_placeholder(dc: HDC, rect: RECT) {
+    let saved = unsafe { SaveDC(dc) };
+    if saved == 0 {
+        return;
+    }
+    let center = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+    nav_icon(dc, 0, center.0 - 10, center.1 - 10);
+    unsafe {
+        RestoreDC(dc, saved);
+    }
+}
+
 fn nav_icon(dc: HDC, id: u32, x: i32, y: i32) {
     let line = |points: &[(i32, i32)]| {
         let points: Vec<_> = points

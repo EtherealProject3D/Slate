@@ -411,7 +411,7 @@ impl App {
             };
             if state.hidden {
                 theme::card(dc, &picture, false, false);
-                theme::preference_text(dc, picture, "◇", true);
+                theme::backup_placeholder(dc, picture);
             } else if let Some(Some(preview)) = state.previews.get(slot) {
                 preview.paint(dc, picture, 1.0, (0, 0));
             } else {

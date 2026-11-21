@@ -53,6 +53,9 @@ class VaultIntegrationTest {
             } finally { source.recycle() }
             val photoId = call(fresh, 3, data = png, name = "sample.png").toString(Charsets.UTF_8)
             val backup = call(fresh, 23, name = photoId)
+            val namespace = call(fresh, 47).toString(Charsets.UTF_8)
+            assertTrue(Regex("[a-f0-9]{64}").matches(namespace))
+            assertArrayEquals(byteArrayOf(1), call(fresh, 48, data = backup, name = photoId))
             call(fresh, 6)
             call(fresh, CoreBridge.UNLOCK, pin, freshDevice)
             val decrypted = call(fresh, 5, name = photoId)
@@ -102,6 +105,8 @@ class VaultIntegrationTest {
 
             legacyDevice = DeviceSecret(legacy).readOrCreate(true)
             recovery = call(legacy, 0, legacyPass, legacyDevice)
+            assertNotEquals(namespace, call(legacy, 47).toString(Charsets.UTF_8))
+            assertArrayEquals(byteArrayOf(0), call(legacy, 48, data = backup, name = photoId))
             assertArrayEquals(byteArrayOf(2), call(legacy, 24, data = ciphertext, name = backedUpId))
             assertArrayEquals(byteArrayOf(1), call(legacy, 7))
             assertArrayEquals(byteArrayOf(1), call(legacy, CoreBridge.VAULT_KIND))

@@ -53,14 +53,13 @@ that same PIN on the receiving device. Invitations expire after five minutes.
 To connect a Windows receiver, use **Scan QR image** or paste the invitation
 copied from Android into the Windows link screen.
 
-If that PIN already opens a separate vault on the receiver, pairing copies
-its photos, albums, and Trash into the linked vault before switching the PIN
-to it. Other PIN vaults remain accessible with their own PINs. The prior local
-ciphertext remains on disk for recovery. Create additional PIN vaults from
-**Settings → Create another vault**.
+An invitation connects one specific vault. Enter its source PIN, then optionally
+choose a different unused PIN on the receiving device. Existing unrelated vaults
+are never combined because their PINs match. A PIN collision asks you to choose
+another device PIN. Create additional vaults from Settings → Create another vault.
 
 Transfers are manual. On the device where you made changes, open **Google Drive**
-and choose **Upload backup**. On the other device, choose **Sync from backup**.
+and choose **Upload changes**. On the other device, choose **Download changes**.
 
 In **Google Drive → Manage backups**, browse photo previews from the unlocked
 vault and tap previews to select cloud copies. **Delete from Drive** asks for

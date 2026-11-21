@@ -16,6 +16,10 @@ pub struct LocalVault {
     root: PathBuf,
 }
 impl LocalVault {
+    pub fn storage_root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             vault: Vault::default(),
