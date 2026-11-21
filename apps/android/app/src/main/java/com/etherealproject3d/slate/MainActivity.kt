@@ -547,6 +547,9 @@ class MainActivity : ComponentActivity() {
                 }
                 finally { factor.fill(0); credential.fill(0) }
             }
+            check(!receiver || !packet.contentEquals("PIN_CONFLICT".toByteArray())) {
+                "That device PIN already opens another vault. Choose an unused device PIN when connecting again."
+            }
             if (!receiver) client.putRecord("slate-link-$relay-approval", packet)
             val data = driveVaultCall(token) { readLibrary() }
             val parent = if (receiver) client.folder(folder ?: error("Missing vault destination.")) else driveDestination?.folder ?: error("Connect Google Drive first.")
@@ -1188,7 +1191,7 @@ class MainActivity : ComponentActivity() {
                     Text("Check that code $linkCode matches on both devices, then enter this vault’s PIN.")
                     if (joining) {
                         Text("This connects one vault. To add another, scan a fresh invitation from that vault.")
-                        OutlinedTextField(localLinkPin, { if (it.length <= 4 && it.all { digit -> digit in '0'..'9' }) localLinkPin = it }, label = { Text("Device PIN (optional)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), supportingText = { Text("Leave blank to use the source PIN. Choose an unused PIN to keep existing vaults separate.") })
+                        OutlinedTextField(localLinkPin, { if (it.length <= 4 && it.all { digit -> digit in '0'..'9' }) localLinkPin = it }, label = { Text("Device PIN (optional)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), visualTransformation = PasswordVisualTransformation(), supportingText = { Text("Leave blank to use the source PIN. Choose an unused PIN to keep existing vaults separate.") })
                     }
                     OutlinedTextField(pin, { if (it.length <= 4 && it.all { digit -> digit in '0'..'9' }) pin = it }, label = { Text("Source vault PIN") },
                         singleLine = true, visualTransformation = PasswordVisualTransformation(),

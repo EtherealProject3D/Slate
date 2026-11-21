@@ -316,7 +316,7 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                                     offer.approve(local, &raw, &pin, factor)?
                                 }
                                 (31, Some(Link::Join(join))) => {
-                                    *local = VaultSet::new(&path).connect_link(
+                                    match VaultSet::new(&path).connect_link(
                                         join,
                                         &raw,
                                         &pin,
@@ -326,8 +326,14 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                                             local_pin.as_bytes()
                                         },
                                         factor,
-                                    )?;
-                                    Vec::new()
+                                    ) {
+                                        Ok(paired) => {
+                                            *local = paired;
+                                            Vec::new()
+                                        }
+                                        Err(VaultError::DuplicatePin) => b"PIN_CONFLICT".to_vec(),
+                                        Err(error) => return Err(error),
+                                    }
                                 }
                                 _ => return Err(VaultError::InvalidFormat),
                             }
