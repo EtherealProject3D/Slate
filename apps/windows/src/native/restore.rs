@@ -47,13 +47,13 @@ struct Job {
 }
 
 impl Job {
-    fn start(root: PathBuf, request: Request) -> Self {
+    fn start(root: PathBuf, namespace: String, request: Request) -> Self {
         let restoring = matches!(request, Request::Restore(_));
         let canceled = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&canceled);
         let (send, events) = mpsc::sync_channel(1);
         thread::spawn(move || {
-            let result = transfer(&root, request, &worker_cancel, &send);
+            let result = transfer(&root, &namespace, request, &worker_cancel, &send);
             let _ = send.send(Event::Done(result));
         });
         Self {
@@ -84,15 +84,17 @@ impl Drop for Job {
 
 fn transfer(
     root: &std::path::Path,
+    namespace: &str,
     request: Request,
     canceled: &AtomicBool,
     events: &mpsc::SyncSender<Event>,
 ) -> std::result::Result<(), &'static str> {
-    let drive =
+    let mut drive =
         drive::SavedDrive::connect(root)?.ok_or("Connect Google Drive before restoring photos.")?;
     if canceled.load(Ordering::Relaxed) {
         return Ok(());
     }
+    drive.scope(namespace)?;
     let empty = HashSet::new();
     let excluded = match &request {
         Request::Scan(excluded) => excluded,
@@ -147,7 +149,11 @@ impl App {
             .chain(self.store.recently_deleted()?)
             .collect();
         self.clear_drive_restore();
-        self.drive_restore.job = Some(Job::start(self.root.clone(), Request::Scan(excluded)));
+        self.drive_restore.job = Some(Job::start(
+            self.root.clone(),
+            self.store.cloud_namespace()?,
+            Request::Scan(excluded),
+        ));
         self.page(
             Screen::DriveRestore,
             "Looking for encrypted backups in your saved Drive folder…",
@@ -185,7 +191,11 @@ impl App {
             );
             return Ok(());
         }
-        self.drive_restore.job = Some(Job::start(self.root.clone(), Request::Restore(selected)));
+        self.drive_restore.job = Some(Job::start(
+            self.root.clone(),
+            self.store.cloud_namespace()?,
+            Request::Restore(selected),
+        ));
         self.page(
             Screen::DriveRestore,
             "Preparing to restore selected photos…",

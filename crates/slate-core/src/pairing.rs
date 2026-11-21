@@ -187,15 +187,29 @@ impl PairingJoin {
         pin: &[u8],
         device: &[u8; 32],
     ) -> Result<()> {
+        self.accept_with_pin(destination, approval, pin, pin, device)
+    }
+
+    pub fn accept_with_pin(
+        self,
+        destination: &mut LocalVault,
+        approval: &[u8],
+        source_pin: &[u8],
+        local_pin: &[u8],
+        device: &[u8; 32],
+    ) -> Result<()> {
         self.invite.validate()?;
-        UnlockKind::Pin.validate(pin)?;
+        UnlockKind::Pin.validate(source_pin)?;
+        UnlockKind::Pin.validate(local_pin)?;
         if approval.len() != APPROVAL_LEN {
             return Err(VaultError::InvalidFormat);
         }
         let sender = approval[..32]
             .try_into()
             .map_err(|_| VaultError::InvalidFormat)?;
-        let key = self.invite.approval_key(&self.receiver, &sender, pin)?;
+        let key = self
+            .invite
+            .approval_key(&self.receiver, &sender, source_pin)?;
         let material = open(&key, &approval[32..], &self.invite.aad(APPROVAL))?;
         let prefix = &material[..40];
         if &prefix[..8] != PIN_MAGIC {
@@ -206,7 +220,7 @@ impl PairingJoin {
                 .try_into()
                 .map_err(|_| VaultError::InvalidFormat)?,
         );
-        let password = pass_key(pin, device, &prefix[24..40])?;
+        let password = pass_key(local_pin, device, &prefix[24..40])?;
         let slot = seal(&password, &master[..], &slot_aad(prefix, b"password"))?;
         let header = [prefix, &slot, &material[40..112]].concat();
         let vault = Vault::with_master(&header, master)?;

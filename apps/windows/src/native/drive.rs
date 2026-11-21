@@ -819,7 +819,7 @@ impl BackupCheck {
         false
     }
 
-    pub(super) fn start(&mut self, root: &Path) {
+    pub(super) fn start(&mut self, root: &Path, namespace: String) {
         if self.worker.is_some() {
             return;
         }
@@ -828,16 +828,21 @@ impl BackupCheck {
         let canceled = Arc::clone(&cancel);
         let root = root.to_owned();
         thread::spawn(move || {
-            let _ = send.send(check_backups(&root, &canceled));
+            let _ = send.send(check_backups(&root, &namespace, &canceled));
         });
         self.worker = Some(BackupWorker { cancel, reply });
     }
 }
 
-fn check_backups(root: &Path, canceled: &AtomicBool) -> DriveResult<Option<BackupInventory>> {
-    let Some(drive) = SavedDrive::connect(root)? else {
+fn check_backups(
+    root: &Path,
+    namespace: &str,
+    canceled: &AtomicBool,
+) -> DriveResult<Option<BackupInventory>> {
+    let Some(mut drive) = SavedDrive::connect(root)? else {
         return Ok(None);
     };
+    drive.scope(namespace)?;
     let mut inventory = HashMap::new();
     for remote in drive.list(canceled)? {
         if canceled.load(Ordering::Relaxed) {
@@ -876,6 +881,32 @@ pub(super) struct SavedDrive {
 }
 
 impl SavedDrive {
+    pub(super) fn scope(&mut self, namespace: &str) -> DriveResult<()> {
+        if namespace.len() != 64 || !namespace.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(REQUEST_FAILED);
+        }
+        let found: Folders = decode(self.session.agent.get(format!("{DRIVE}/files"))
+            .header("Authorization", format!("Bearer {}", self.session.token.access_token))
+            .query("q", format!("trashed = false and '{}' in parents and mimeType = '{FOLDER_TYPE}' and name = '{namespace}'", self.folder_id))
+            .query("fields", "files(id,name),nextPageToken,incompleteSearch").call())?;
+        if found.incomplete_search || found.next_page_token.is_some() || found.files.len() > 1 {
+            return Err("Duplicate vault folders found. Review Drive before continuing.");
+        }
+        let folder = if let Some(folder) = found.files.into_iter().next() {
+            folder
+        } else {
+            decode(self.session.agent.post(format!("{DRIVE}/files"))
+                .header("Authorization", format!("Bearer {}", self.session.token.access_token))
+                .query("fields", "id,name")
+                .send_json(serde_json::json!({"name":namespace,"mimeType":FOLDER_TYPE,"parents":[self.folder_id]})))?
+        };
+        if !valid_drive_id(&folder.id) {
+            return Err(REQUEST_FAILED);
+        }
+        self.folder_id = folder.id;
+        Ok(())
+    }
+
     pub(super) fn records(&self, prefix: &str, root: bool) -> DriveResult<Vec<SyncFile>> {
         if !prefix
             .bytes()

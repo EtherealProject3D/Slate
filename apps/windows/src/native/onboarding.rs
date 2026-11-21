@@ -74,7 +74,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 68],
+    buttons: [HWND; 70],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -228,7 +228,7 @@ impl Flow {
             "Back to albums",
             "Auto-lock: 5 minutes",
             "Lock when minimized: On",
-            "Upload backup",
+            "Upload changes",
             "Export",
             "Delete",
             "Trash",
@@ -239,13 +239,13 @@ impl Flow {
             "Restore selected",
             "Back to Google Drive",
             "Create another vault",
-            "Link a device",
+            "Add another device",
             "Scan QR image…",
             "Check link",
             "Confirm link",
-            "Sync from backup",
+            "Download changes",
             "Back",
-            "Connect pasted invitation",
+            "Connect existing vault",
             "Manage backups",
             "Refresh",
             "Delete from Drive",
@@ -254,6 +254,8 @@ impl Flow {
             "Next page",
             "Back to Google Drive",
             "Cancel",
+            "List view",
+            "Hide thumbnails",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -393,7 +395,9 @@ impl App {
                 Recover => &[3, 9],
                 SaveRecovery => &[10],
                 Drive => match self.flow.connection {
-                    Connection::Idle if self.flow.drive_saved => &[11, 43, 49, 50, 58, 61, 12],
+                    Connection::Idle if self.flow.drive_saved => {
+                        &[11, 43, 49, 50, 58, 61, 54, 55, 12]
+                    }
                     Connection::Idle => &[11, 12],
                     Connection::SigningIn(..) => &[12],
                     Connection::Review(_) => &[13, 12],
@@ -449,11 +453,27 @@ impl App {
         };
         text(self.title, heading);
         text(
+            self.flow.buttons[68],
+            if self.backup_view_list() {
+                "Grid view"
+            } else {
+                "List view"
+            },
+        );
+        text(
+            self.flow.buttons[69],
+            if self.backup_view_hidden() {
+                "Show thumbnails"
+            } else {
+                "Hide thumbnails"
+            },
+        );
+        text(
             self.flow.buttons[54],
             if screen == Link {
                 "Scan QR image…"
             } else {
-                "Connect vault"
+                "Connect existing vault"
             },
         );
         if screen == Settings {
@@ -586,7 +606,12 @@ impl App {
             } else if matches!(screen, DriveRestore | DriveManage) {
                 (
                     layout::rect(32, 24, area.right - 284, 36),
-                    layout::rect(32, 81, area.right - 64, 54),
+                    layout::rect(
+                        32,
+                        81,
+                        area.right - 64,
+                        if screen == DriveManage { 26 } else { 54 },
+                    ),
                 )
             } else if screen == Settings {
                 let panel = preferences_panel(area, screen);
@@ -639,11 +664,24 @@ impl App {
             SendMessageW(
                 self.flow.album_name,
                 EM_SETLIMITTEXT,
-                if screen == Link { 512 } else { 120 },
+                if screen == Link && self.receiving_link() {
+                    4
+                } else if screen == Link {
+                    512
+                } else {
+                    120
+                },
                 0,
             );
             if screen == Link {
-                text(self.flow.album_label, "Paste a device invitation");
+                text(
+                    self.flow.album_label,
+                    if self.receiving_link() {
+                        "Device PIN (blank = source PIN)"
+                    } else {
+                        "Paste a device invitation"
+                    },
+                );
                 layout::position(
                     self.flow.album_label,
                     layout::rect(24, 166, 300, 24),
@@ -837,7 +875,12 @@ impl App {
             };
             theme::preference_heading(dc, line(panel.top + 15, 30), heading);
             if matches!(self.flow.connection, Connection::Idle) && self.flow.drive_saved {
-                theme::album_label(dc, line(panel.bottom - 48, 28), self.backup.summary(), true);
+                theme::album_label(
+                    dc,
+                    line(panel.bottom - 48, 28),
+                    &self.vault_backup_summary(),
+                    true,
+                );
             }
         } else {
             theme::preference_heading(dc, line(panel.top + 12, 28), "Vault lock");
@@ -999,7 +1042,9 @@ impl App {
                 self.drive_page();
             }
             (49, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
-                self.backup.start(&self.root);
+                if let Ok(namespace) = self.store.cloud_namespace() {
+                    self.backup.start(&self.root, namespace);
+                }
             }
             (43, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
                 self.flow.upload_requested = true;
@@ -1031,6 +1076,7 @@ impl App {
     }
 
     pub(super) fn drive_page(&mut self) {
+        self.refresh_vault_identity();
         let saved = drive::saved_destination(&self.root);
         self.flow.drive_saved = matches!(saved, Ok(Some(_)));
         let message = match saved {
@@ -1203,7 +1249,7 @@ fn preferences_panel(area: RECT, screen: Screen) -> RECT {
         32,
         104,
         (area.right - 64).min(824),
-        if screen == Screen::Drive { 280 } else { 204 },
+        if screen == Screen::Drive { 360 } else { 204 },
     )
 }
 
@@ -1241,6 +1287,8 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             50 => rect(x, y + 50, 200, 38),
             58 => rect(x + 212, y + 50, 200, 38),
             61 => rect(x + 424, y + 50, 164, 38),
+            54 => rect(x, y + 100, 200, 38),
+            55 => rect(x + 212, y + 100, 220, 38),
             12 => rect(area.right - 186, 23, 154, 38),
             _ => RECT::default(),
         };
@@ -1256,6 +1304,8 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
     if screen == Screen::DriveManage {
         return match id {
             67 => rect(area.right - 246, 23, 214, 38),
+            69 => rect(area.right - 326, 110, 126, 34),
+            70 => rect(area.right - 190, 110, 158, 34),
             62 | 68 => rect(32, area.bottom - 62, 140, 42),
             63 | 64 => rect(area.right - 230, area.bottom - 62, 198, 42),
             65 => rect(184, area.bottom - 62, 126, 42),

@@ -5,6 +5,11 @@ use crate::*;
 impl LocalVault {
     pub fn replication_command(&mut self, op: u32, name: &str, data: &[u8]) -> Result<Vec<u8>> {
         match op {
+            47 => Ok(self.cloud_namespace()?.into_bytes()),
+            48 => Ok(vec![u8::from(
+                self.read_encrypted_backup(name, data).is_ok(),
+            )]),
+
             44 => {
                 self.begin_sync_apply()?;
                 Ok(Vec::new())
@@ -41,5 +46,14 @@ impl LocalVault {
             41 => Ok(vec![u8::from(self.restore_encrypted_object(name, data)?)]),
             _ => Err(VaultError::InvalidFormat),
         }
+    }
+}
+
+impl LocalVault {
+    /// Stable, non-descriptive folder name shared only by devices of this vault.
+    pub fn cloud_namespace(&mut self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let id = self.vault.sync_id()?;
+        Ok(hex(&Sha256::digest(format!("slate-cloud-folder-v1:{id}"))))
     }
 }

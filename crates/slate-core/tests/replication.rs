@@ -178,3 +178,95 @@ fn interruption_after_download_keeps_a_remote_trashed_photo_in_trash() {
         Some(slate_core::sync::PhotoState::Trash)
     );
 }
+
+#[test]
+fn manual_transfer_of_two_vaults_reflects_moves_without_cross_vault_resurrection() {
+    fn transfer(relay: &mut Relay, vault: &mut LocalVault, upload: bool) {
+        vault.capture_sync_changes().unwrap();
+        if upload {
+            for id in vault.sync_entries().unwrap() {
+                relay
+                    .changes
+                    .insert(id.clone(), vault.sync_envelope(&id).unwrap());
+            }
+            let existing: BTreeSet<_> = vault
+                .list()
+                .unwrap()
+                .into_iter()
+                .chain(vault.recently_deleted().unwrap())
+                .collect();
+            for id in vault.sync_photo_ids().unwrap() {
+                if existing.contains(&id) {
+                    relay
+                        .photos
+                        .insert(id.clone(), vault.sync_photo(&id).unwrap());
+                }
+            }
+        } else {
+            for blob in relay.changes.values() {
+                vault.receive_sync_change(blob).unwrap();
+            }
+            vault.begin_sync_apply().unwrap();
+            let existing: BTreeSet<_> = vault
+                .list()
+                .unwrap()
+                .into_iter()
+                .chain(vault.recently_deleted().unwrap())
+                .collect();
+            for id in vault.sync_photo_ids().unwrap() {
+                if !existing.contains(&id)
+                    && let Some(blob) = relay.photos.get(&id)
+                {
+                    vault.restore_encrypted_object(&id, blob).unwrap();
+                }
+            }
+            vault.finish_sync().unwrap();
+        }
+    }
+    fn connect(source: &mut LocalVault, pin: &[u8], tablet: &VaultSet) -> LocalVault {
+        let offer = PairingOffer::new().unwrap();
+        let join = PairingJoin::from_qr(&offer.qr_text()).unwrap();
+        let approval = offer
+            .approve(source, &join.request().unwrap(), pin, &[1; 32])
+            .unwrap();
+        tablet
+            .connect_link(join, &approval, pin, pin, &[2; 32])
+            .unwrap()
+    }
+    let root = Root::new();
+    let windows = VaultSet::new(root.0.join("windows"));
+    let tablet = VaultSet::new(root.0.join("tablet"));
+    let (mut a, _) = windows.create_pin(b"1234", &[1; 32]).unwrap();
+    let (mut b, _) = windows.create_pin(b"3456", &[1; 32]).unwrap();
+    let id = a.import("move.png", b"synthetic moved pixels").unwrap();
+    let mut tablet_a = connect(&mut a, b"1234", &tablet);
+    let mut relay_a = Relay::default();
+    let mut relay_b = Relay::default();
+    transfer(&mut relay_a, &mut a, true);
+    transfer(&mut relay_a, &mut tablet_a, false);
+    assert_eq!(tablet_a.list().unwrap(), vec![id.clone()]);
+    b.copy_photos_from(&mut a).unwrap();
+    a.trash_photo(&id).unwrap();
+    a.permanently_delete_trashed(&id).unwrap();
+    transfer(&mut relay_a, &mut a, true);
+    transfer(&mut relay_b, &mut b, true);
+    transfer(&mut relay_a, &mut tablet_a, false);
+    assert!(tablet_a.list().unwrap().is_empty());
+    assert!(tablet_a.recently_deleted().unwrap().is_empty());
+    let mut tablet_b = connect(&mut b, b"3456", &tablet);
+    transfer(&mut relay_b, &mut tablet_b, false);
+    assert_eq!(tablet_b.list().unwrap().len(), 1);
+    let copied = &tablet_b.list().unwrap()[0];
+    assert_eq!(
+        &*tablet_b.read(copied).unwrap().bytes,
+        b"synthetic moved pixels"
+    );
+    assert_eq!(
+        b.cloud_namespace().unwrap(),
+        tablet_b.cloud_namespace().unwrap()
+    );
+    assert_ne!(
+        a.cloud_namespace().unwrap(),
+        tablet_b.cloud_namespace().unwrap()
+    );
+}

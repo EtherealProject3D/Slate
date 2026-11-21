@@ -108,3 +108,28 @@ built on different machines or CI runners can use different debug keys. Keep the
 old installation if you cannot sign the update with its key. Uninstalling or
 clearing app storage deletes the encrypted files, and a recovery key alone
 cannot restore them.
+
+
+## Vault folders and manual transfers (0.3.0)
+
+Each vault has a stable, opaque 64-character subfolder under the connected Slate
+Vault parent. Subfolder names contain no PINs or friendly vault labels. Linked
+Windows and Android devices derive the same name from the shared vault identity.
+The unlocked Drive page shows a short vault identity so you can match devices.
+
+To add a second vault, unlock it on Windows, open Google Drive, and select Add
+another device. On the tablet select Connect existing vault, scan that vault's
+invitation, compare the code, and enter the source PIN. The optional device PIN
+must be unused by another vault. Pairing no longer combines unrelated vaults
+because their PINs happen to match. Repeat the invitation for each vault.
+
+Choose Upload changes on the source and Download changes on the other device.
+Transfers remain manual. After moving photos from A to B, upload both vaults,
+then download each on the tablet. A reflects removals and B receives the photos.
+The first transfer copies authenticated legacy root backups and matching change
+records into the vault subfolder, verifies writes, and retains the originals.
+Only the active vault's subfolder is used for new backups and Manage backups.
+
+Manage backups supports grid/list views, thumbnail sizing, and Hide thumbnails.
+Hidden previews use neutral placeholders and are not downloaded for display.
+Windows fits the number of visible items to the window, with wheel/page browsing.

@@ -111,6 +111,38 @@ impl VaultSet {
         Ok(store)
     }
 
+    /// Connect without merging an unrelated vault that happens to use this PIN.
+    pub fn connect_link(
+        &self,
+        join: PairingJoin,
+        approval: &[u8],
+        source_pin: &[u8],
+        local_pin: &[u8],
+        device: &[u8; 32],
+    ) -> Result<LocalVault> {
+        let _guard = self.lock_index()?;
+        if let Some(mut existing) = self.matching_pin(&self.paths()?, local_pin, device)? {
+            let staging = self
+                .root
+                .join(SECONDARY)
+                .join(format!("_{}", hex(&random::<16>()?)));
+            let mut candidate = LocalVault::new(&staging);
+            let result =
+                join.accept_with_pin(&mut candidate, approval, source_pin, local_pin, device);
+            let same = result.is_ok() && candidate.vault.sync_id()? == existing.vault.sync_id()?;
+            let _ = fs::remove_dir_all(&staging);
+            result?;
+            return if same {
+                Ok(existing)
+            } else {
+                Err(VaultError::DuplicatePin)
+            };
+        }
+        let mut store = self.empty_slot(local_pin, device)?;
+        join.accept_with_pin(&mut store, approval, source_pin, local_pin, device)?;
+        Ok(store)
+    }
+
     fn matching_pin(
         &self,
         paths: &[PathBuf],

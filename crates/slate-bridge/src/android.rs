@@ -301,6 +301,11 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                         30 | 31 => {
                             let raw = bytes(&env, &data, 1024)?;
                             let pin = bytes(&env, &pass, 4)?;
+                            let local_pin: String = env
+                                .get_string(&name)
+                                .map_err(|_| VaultError::InvalidFormat)?
+                                .into();
+                            let local_pin = Zeroizing::new(local_pin);
                             let factor = bytes(&env, &device, 32)?;
                             let factor = factor
                                 .as_slice()
@@ -311,8 +316,17 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                                     offer.approve(local, &raw, &pin, factor)?
                                 }
                                 (31, Some(Link::Join(join))) => {
-                                    *local = VaultSet::new(&path)
-                                        .accept_link(join, &raw, &pin, factor)?;
+                                    *local = VaultSet::new(&path).connect_link(
+                                        join,
+                                        &raw,
+                                        &pin,
+                                        if local_pin.is_empty() {
+                                            &pin
+                                        } else {
+                                            local_pin.as_bytes()
+                                        },
+                                        factor,
+                                    )?;
                                     Vec::new()
                                 }
                                 _ => return Err(VaultError::InvalidFormat),
@@ -330,7 +344,7 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                         _ => unreachable!(),
                     }
                 }
-                35..=45 => {
+                35..=45 | 47..=48 => {
                     let id: String = env
                         .get_string(&name)
                         .map_err(|_| VaultError::InvalidFormat)?

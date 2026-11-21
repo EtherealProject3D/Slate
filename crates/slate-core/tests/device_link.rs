@@ -285,3 +285,73 @@ fn link(
         .accept_link(join, &approval, PIN, destination_factor)
         .unwrap()
 }
+
+#[test]
+fn separate_vault_connection_uses_opaque_names_and_never_merges_a_pin_collision() {
+    let root = TestRoot::new();
+    let windows = VaultSet::new(root.0.join("windows"));
+    let tablet = VaultSet::new(root.0.join("tablet"));
+    let (mut source, _) = windows.create_pin(PIN, &WINDOWS_FACTOR).unwrap();
+    let (mut private, _) = tablet.create_pin(PIN, &TABLET_FACTOR).unwrap();
+    let local = private.import("private.png", b"private pixels").unwrap();
+    let invite = || {
+        let offer = PairingOffer::new().unwrap();
+        let join = PairingJoin::from_qr(&offer.qr_text()).unwrap();
+        (offer, join)
+    };
+    let (offer, join) = invite();
+    let approval = offer
+        .approve(&mut source, &join.request().unwrap(), PIN, &WINDOWS_FACTOR)
+        .unwrap();
+    assert!(matches!(
+        tablet.connect_link(join, &approval, PIN, PIN, &TABLET_FACTOR),
+        Err(VaultError::DuplicatePin)
+    ));
+    assert_eq!(
+        tablet
+            .unlock_pin(PIN, &TABLET_FACTOR)
+            .unwrap()
+            .list()
+            .unwrap(),
+        vec![local.clone()]
+    );
+    let (offer, join) = invite();
+    let approval = offer
+        .approve(&mut source, &join.request().unwrap(), PIN, &WINDOWS_FACTOR)
+        .unwrap();
+    let mut linked = tablet
+        .connect_link(join, &approval, PIN, SECOND_PIN, &TABLET_FACTOR)
+        .unwrap();
+    assert_eq!(
+        source.cloud_namespace().unwrap(),
+        linked.cloud_namespace().unwrap()
+    );
+    assert_ne!(
+        private.cloud_namespace().unwrap(),
+        linked.cloud_namespace().unwrap()
+    );
+    let namespace = linked.cloud_namespace().unwrap();
+    assert_eq!(namespace.len(), 64);
+    assert!(namespace.bytes().all(|c| c.is_ascii_hexdigit()));
+    assert!(linked.list().unwrap().is_empty());
+    assert_eq!(
+        tablet
+            .unlock_pin(PIN, &TABLET_FACTOR)
+            .unwrap()
+            .list()
+            .unwrap(),
+        vec![local]
+    );
+    let (offer, join) = invite();
+    let approval = offer
+        .approve(&mut source, &join.request().unwrap(), PIN, &WINDOWS_FACTOR)
+        .unwrap();
+    assert_eq!(
+        tablet
+            .connect_link(join, &approval, PIN, SECOND_PIN, &TABLET_FACTOR)
+            .unwrap()
+            .cloud_namespace()
+            .unwrap(),
+        namespace
+    );
+}

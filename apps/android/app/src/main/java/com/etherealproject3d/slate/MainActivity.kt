@@ -99,6 +99,7 @@ private data class LibraryData(
     val trash: List<String> = emptyList(),
     val albums: List<String> = emptyList(),
     val membership: Map<String, Int> = emptyMap(),
+    val identity: String = "",
 )
 
 private enum class LibraryAction { NewAlbum, DeleteAlbum, Move, Delete, Restore, DeleteForever, Export, PhotoMenu }
@@ -149,6 +150,12 @@ class MainActivity : ComponentActivity() {
     private var driveFolders by mutableStateOf(emptyList<DriveFolder>())
     private var driveBackups by mutableStateOf(emptyList<DriveBackup>())
     private var driveReady by mutableStateOf(false)
+    private var driveVaultFolder by mutableStateOf<DriveFolder?>(null)
+    private var vaultLabel by mutableStateOf("")
+    private var backupListView by mutableStateOf(false)
+    private var backupHidden by mutableStateOf(false)
+    private var backupTileSize by mutableStateOf(160f)
+    private var localLinkPin by mutableStateOf("")
     private var managingBackups by mutableStateOf(false)
     private var selectedBackups by mutableStateOf(emptySet<String>())
     private var confirmBackupDelete by mutableStateOf(false)
@@ -280,13 +287,16 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshDrive() {
         val saved = driveDestination
-        driveOperation({ client, _ ->
+        driveOperation({ client, token ->
             val account = client.account()
             val folders = client.folders()
             val folder = saved?.takeIf { it.account.id == account.id }?.folder
                 ?.let { savedFolder -> folders.firstOrNull { it.id == savedFolder.id } }
-            Triple(account, folders, folder?.let { client.backups(it) })
-        }) { (account, folders, backups) ->
+            val scoped = if (unlocked && folder != null) client.vaultFolder(folder, driveVaultCall(token) { native(47).toString(Charsets.UTF_8) }) else null
+            Pair(Triple(account, folders, scoped?.let { client.backups(it) }), scoped)
+        }) { (result, scoped) ->
+            val (account, folders, backups) = result
+            driveVaultFolder = scoped
             driveAccount = account
             driveFolders = folders
             driveReady = backups != null
@@ -302,10 +312,12 @@ class MainActivity : ComponentActivity() {
 
     private fun chooseDriveFolder(folder: DriveFolder?) {
         val account = driveAccount ?: return
-        driveOperation({ client, _ ->
+        driveOperation({ client, token ->
             val destination = folder ?: client.createFolder()
-            destination to client.backups(destination)
-        }) { (destination, backups) ->
+            val scoped = client.vaultFolder(destination, driveVaultCall(token) { native(47).toString(Charsets.UTF_8) })
+            Triple(destination, client.backups(scoped), scoped)
+        }) { (destination, backups, scoped) ->
+            driveVaultFolder = scoped
             driveDestination = DriveDestination(account, destination)
             getPreferences(MODE_PRIVATE).edit().putString("driveAccountId", account.id).putString("driveAccountLabel", account.label)
                 .putString("driveFolderId", destination.id).putString("driveFolderName", destination.name).apply()
@@ -317,7 +329,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun backupPhotos(photoIds: List<String>) {
-        val folder = driveDestination?.folder ?: return
+        val folder = driveVaultFolder ?: return
         if (!driveReady || photoIds.isEmpty()) return
         driveOperation({ client, token ->
             val backups = client.backups(folder).groupBy { it.photoId }.toMutableMap()
@@ -530,13 +542,16 @@ class MainActivity : ComponentActivity() {
                 val factor = DeviceSecret(root).readOrCreate(true)
                 val credential = pin.toByteArray()
                 try {
-                    val result = native(if (receiver) 31 else 30, pass = credential, device = factor, data = raw)
+                    val result = native(if (receiver) 31 else 30, pass = credential, device = factor, data = raw, name = if (receiver) localLinkPin else "")
                     result
                 }
                 finally { factor.fill(0); credential.fill(0) }
             }
             if (!receiver) client.putRecord("slate-link-$relay-approval", packet)
-            driveVaultCall(token) { native(33).toString(Charsets.UTF_8) }
+            val data = driveVaultCall(token) { readLibrary() }
+            val parent = if (receiver) client.folder(folder ?: error("Missing vault destination.")) else driveDestination?.folder ?: error("Connect Google Drive first.")
+            val scoped = client.vaultFolder(parent, driveVaultCall(token) { native(47).toString(Charsets.UTF_8) })
+            Triple(data, scoped, client.backups(scoped))
         }, failed = { error ->
             linkPinPrompt = false
             linkRelay = null
@@ -544,7 +559,7 @@ class MainActivity : ComponentActivity() {
             linkApproval = null
             linkRequest = null
             status = "$error Start a new device invitation and scan again."
-        }) {
+        }) { (data, scoped, backups) ->
             linkPinPrompt = false
             linkRelay = null
             linkQr = null
@@ -555,7 +570,6 @@ class MainActivity : ComponentActivity() {
                 kind = VaultKind.Pin
                 unlocked = true
                 lastTouch = SystemClock.elapsedRealtime()
-                libraryOperation("Device linked. Your existing vaults are available with their own PINs.") { }
                 val account = driveAccount
                 if (folder != null && account != null) {
                     val destination = DriveFolder(folder, "Slate Vault")
@@ -565,17 +579,36 @@ class MainActivity : ComponentActivity() {
                     driveReady = true
                 }
             }
-            status = "Device linked. Use Upload backup or Sync from backup to transfer your library."
+            applyLibrary(data)
+            driveVaultFolder = scoped
+            driveBackups = backups
+            driveReady = true
+            localLinkPin = ""
+            status = "Vault connected. Tap Download changes to get its photos. Other PIN vaults stay separate."
         }
     }
 
     private fun syncLibrary(upload: Boolean = false) {
-        val folder = driveDestination?.folder ?: return
+        val parent = driveDestination?.folder ?: return
         if (!driveReady || !unlocked || busy || openedId != null || imports.pending.isNotEmpty()) return
         status = if (upload) "Uploading library backup…" else "Syncing from backup…"
         driveOperation({ client, token ->
             val vault = driveVaultCall(token) { native(33).toString(Charsets.UTF_8) }
             val prefix = "slate-sync-$vault-"
+            val namespace = driveVaultCall(token) { native(47).toString(Charsets.UTF_8) }
+            val folder = client.vaultFolder(parent, namespace)
+            if (client.records("slate-migration-v1", folder).none { it.name == "slate-migration-v1" }) {
+                for (record in client.records("slate-", parent).filter { it.name.startsWith("${prefix}change-") }) {
+                    client.putRecord(record.name, client.record(record, 1024), folder)
+                }
+                for (backup in client.backups(parent)) {
+                    val bytes = client.download(backup)
+                    if (driveVaultCall(token) { native(48, name = backup.photoId, data = bytes).firstOrNull() == 1.toByte() }) {
+                        client.putRecord("${backup.photoId}.vobj", bytes, folder)
+                    }
+                }
+                client.putRecord("slate-migration-v1", "complete".toByteArray(), folder)
+            }
             val localChanges = driveVaultCall(token) { native(34).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }.toSet()
             val remote = client.records(prefix, folder)
             val remoteChanges = remote.filter { it.name.startsWith("${prefix}change-") }.groupBy { it.name.removePrefix("${prefix}change-") }.mapValues { (_, copies) ->
@@ -608,7 +641,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
             driveVaultCall(token) { if (!upload) native(39); readLibrary() }
-        }) { data -> applyLibrary(data); status = if (upload) "Library backup uploaded." else "Library synced from backup." }
+        }) { data ->
+            applyLibrary(data)
+            val stamp = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date())
+            getPreferences(MODE_PRIVATE).edit().putString("$vaultLabel-${if (upload) "upload" else "download"}", stamp).apply()
+            status = if (upload) "This vault’s changes were uploaded." else "This vault’s changes were downloaded."
+            refreshDrive()
+        }
     }
 
     private fun readLibrary(purgeTrash: Boolean = false): LibraryData {
@@ -625,10 +664,15 @@ class MainActivity : ComponentActivity() {
                 if (fields.size == 3 && fields[0] == "P") membership[fields[1]] = fields[2].toInt()
             }
         } finally { raw.fill(0) }
-        return LibraryData(photos, trash, albums, membership)
+        val identity = native(33).toString(Charsets.UTF_8)
+        return LibraryData(photos, trash, albums, membership, identity)
     }
 
     private fun applyLibrary(data: LibraryData) {
+        if (data.identity.isNotEmpty()) {
+            if (vaultLabel != data.identity.take(8)) { driveBackups = emptyList(); driveVaultFolder = null; driveReady = false }
+            vaultLabel = data.identity.take(8)
+        }
         library = data
         ids = when (page) {
             LibraryPage.Trash -> data.trash
@@ -640,6 +684,7 @@ class MainActivity : ComponentActivity() {
     private fun navigate(target: LibraryPage) {
         if (busy || joining) return
         page = target
+        if (target == LibraryPage.Drive && driveClient != null) refreshDrive()
         managingBackups = false
         selectedBackups = emptySet()
         backupPreviewEpoch.incrementAndGet()
@@ -775,6 +820,9 @@ class MainActivity : ComponentActivity() {
         pass = ""; confirmation = ""; recovering = false; addingVault = false; recoveryInput = ""; recoveryOutput = ""
         ids = emptyList(); library = LibraryData(); selected = emptySet(); selecting = false; action = null; actionIds = emptyList()
         clearPhoto(); busy = false
+        localLinkPin = ""
+        vaultLabel = ""
+        driveVaultFolder = null
         runCatching { driveClient?.cancel() }
         driveClient = null
         driveAccount = null
@@ -816,6 +864,11 @@ class MainActivity : ComponentActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        getPreferences(MODE_PRIVATE).let { prefs ->
+            backupListView = prefs.getBoolean("backupList", false)
+            backupHidden = prefs.getBoolean("backupHidden", false)
+            backupTileSize = prefs.getFloat("backupTileSize", 160f).coerceIn(112f, 280f)
+        }
         root = File(noBackupFilesDir, "vault")
         if (!imports.initialized) {
             imports.initialized = true
@@ -1010,10 +1063,10 @@ class MainActivity : ComponentActivity() {
             if (driveClient != null) {
                 OutlinedCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Linked devices and sync", style = MaterialTheme.typography.titleLarge)
-                    Text("Use the same vault PIN on each paired device. Compare the six-digit code before approving. An existing vault with that PIN is copied into the linked library, including albums and Trash.")
+                        Text("Connect this vault to another device", style = MaterialTheme.typography.titleLarge)
+                    Text("Open the vault you want to share, then Add another device. On the new device choose Connect existing vault and scan its QR. Compare the six-digit code. You can choose an unused device PIN without changing the source PIN or combining vaults.")
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = ::linkDevice, enabled = unlocked && driveReady && !busy && linkRelay == null) { Text("Link a device") }
+                            OutlinedButton(onClick = ::linkDevice, enabled = unlocked && driveReady && !busy && linkRelay == null) { Text("Add another device") }
                             OutlinedButton(onClick = ::scanDeviceLink, enabled = !busy && linkRelay == null) { Text("Connect existing vault") }
                         }
                         linkQr?.let { qr ->
@@ -1047,7 +1100,10 @@ class MainActivity : ComponentActivity() {
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(account?.label ?: "Connect Google Drive", style = MaterialTheme.typography.titleLarge)
-                    Text("Slate uploads encrypted photos. Restoring requires the vault that encrypted them.")
+                    Text("Vault $vaultLabel · Private backup subfolder")
+                    Text("Upload changes here, then Download changes on your other device. Transfers happen only when you choose.")
+                    val savedTimes = getPreferences(MODE_PRIVATE)
+                    Text("Last upload: ${savedTimes.getString("$vaultLabel-upload", "Never on this device")}\nLast download: ${savedTimes.getString("$vaultLabel-download", "Never on this device")}")
                     driveConnectionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (saved != null) Text("Saved destination · ${saved.account.label} / ${saved.folder.name}")
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1056,9 +1112,9 @@ class MainActivity : ComponentActivity() {
                         }
                         if (account != null) OutlinedButton(onClick = ::refreshDrive, enabled = !busy) { Text("Refresh") }
                         if (driveReady) OutlinedButton(onClick = { syncLibrary(upload = true) }, enabled = !busy) {
-                            Text("Upload backup")
+                            Text("Upload changes")
                         }
-                        if (driveReady) OutlinedButton(onClick = { syncLibrary() }, enabled = !busy) { Text("Sync from backup") }
+                        if (driveReady) OutlinedButton(onClick = { syncLibrary() }, enabled = !busy) { Text("Download changes") }
                         if (driveReady) OutlinedButton(onClick = {
                             selectedBackups = emptySet()
                             managingBackups = true
@@ -1130,11 +1186,15 @@ class MainActivity : ComponentActivity() {
             AlertDialog(onDismissRequest = { linkPinPrompt = false }, title = { Text(if (joining) "Open linked vault" else "Approve new device") },
                 text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Check that code $linkCode matches on both devices, then enter this vault’s PIN.")
-                    OutlinedTextField(pin, { if (it.length <= 4 && it.all { digit -> digit in '0'..'9' }) pin = it }, label = { Text("Vault PIN") },
+                    if (joining) {
+                        Text("This connects one vault. To add another, scan a fresh invitation from that vault.")
+                        OutlinedTextField(localLinkPin, { if (it.length <= 4 && it.all { digit -> digit in '0'..'9' }) localLinkPin = it }, label = { Text("Device PIN (optional)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), supportingText = { Text("Leave blank to use the source PIN. Choose an unused PIN to keep existing vaults separate.") })
+                    }
+                    OutlinedTextField(pin, { if (it.length <= 4 && it.all { digit -> digit in '0'..'9' }) pin = it }, label = { Text("Source vault PIN") },
                         singleLine = true, visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
                 } }, confirmButton = {
-                    TextButton(enabled = pin.length == 4 && !busy, onClick = { val credential = pin; pin = ""; confirmLink(credential) }) { Text("Confirm") }
+                    TextButton(enabled = pin.length == 4 && (!joining || localLinkPin.isEmpty() || localLinkPin.length == 4) && !busy, onClick = { val credential = pin; pin = ""; confirmLink(credential) }) { Text("Confirm") }
                 }, dismissButton = { TextButton(onClick = { linkPinPrompt = false }) { Text("Cancel") } })
         }
     }
@@ -1155,8 +1215,16 @@ class MainActivity : ComponentActivity() {
                 Text("Delete from Drive (${selectedBackups.size})")
             }
         }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { backupListView = !backupListView; saveBackupView() }) { Text(if (backupListView) "Grid view" else "List view") }
+            OutlinedButton(onClick = { backupHidden = !backupHidden; backupPreviewEpoch.incrementAndGet(); backupPreviewVersion++; saveBackupView() }, enabled = !busy) { Text(if (backupHidden) "Show thumbnails" else "Hide thumbnails") }
+        }
+        if (!backupListView) {
+            Text("Thumbnail size")
+            Slider(value = backupTileSize, onValueChange = { backupTileSize = it }, valueRange = 112f..280f, onValueChangeFinished = ::saveBackupView)
+        }
         if (driveBackups.isEmpty()) Text("This folder has no photo backups.")
-        LazyVerticalGrid(columns = GridCells.Adaptive(128.dp), modifier = Modifier.weight(1f),
+        LazyVerticalGrid(columns = if (backupListView) GridCells.Fixed(1) else GridCells.Adaptive(backupTileSize.dp), modifier = Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             itemsIndexed(driveBackups, key = { _, backup -> backup.fileId }) { index, backup ->
                 key(backupPreviewVersion) { BackupPreview(backup, index + 1) }
@@ -1180,12 +1248,12 @@ class MainActivity : ComponentActivity() {
     private fun BackupPreview(backup: DriveBackup, number: Int) {
         var preview by remember(backup) { mutableStateOf<DecodedPhoto?>(null) }
         var loaded by remember(backup) { mutableStateOf(false) }
-        DisposableEffect(backup) {
+        DisposableEffect(backup, backupHidden) {
             val disposed = AtomicBoolean(false)
             val token = epoch.get()
             val generation = backupPreviewEpoch.get()
             val client = driveClient
-            driveWorker.execute {
+            if (!backupHidden) driveWorker.execute {
                 if (client == null || disposed.get() || token != epoch.get() || generation != backupPreviewEpoch.get()) return@execute
                 val image = runCatching {
                     val cipher = client.download(backup)
@@ -1202,24 +1270,35 @@ class MainActivity : ComponentActivity() {
             }
             onDispose { disposed.set(true); preview?.let(::retirePhoto) }
         }
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            OutlinedCard(onClick = {
-                selectedBackups = if (backup.fileId in selectedBackups) selectedBackups - backup.fileId else selectedBackups + backup.fileId
-            }, enabled = !busy && preview != null, modifier = Modifier.aspectRatio(1f)) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    preview?.let { Image(it.bitmap.asImageBitmap(), "Backup $number", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
-                        ?: Text(if (loaded) "Preview unavailable for this vault" else "Loading preview…", Modifier.padding(10.dp))
-                    if (backup.fileId in selectedBackups) Surface(Modifier.align(Alignment.TopEnd).padding(8.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                        Text("✓", Modifier.padding(6.dp))
+        val selectable = !busy && (backupHidden || preview != null)
+        OutlinedCard(onClick = {
+            selectedBackups = if (backup.fileId in selectedBackups) selectedBackups - backup.fileId else selectedBackups + backup.fileId
+        }, enabled = selectable, modifier = Modifier.fillMaxWidth()) {
+            if (backupListView) {
+                Row(Modifier.padding(8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                        if (backupHidden) Text("◇") else preview?.let { Image(it.bitmap.asImageBitmap(), "Backup $number", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } ?: Text("…")
                     }
+                    Text("${if (backup.fileId in selectedBackups) "✓ " else ""}Backup $number · ${backup.photoId.take(8)}")
                 }
+            } else {
+                Box(Modifier.fillMaxWidth().aspectRatio(1f), contentAlignment = Alignment.Center) {
+                    if (backupHidden) Text("◇", style = MaterialTheme.typography.headlineLarge)
+                    else preview?.let { Image(it.bitmap.asImageBitmap(), "Backup $number", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+                        ?: Text(if (loaded) "Preview unavailable for this vault" else "Loading preview…", Modifier.padding(10.dp))
+                    if (backup.fileId in selectedBackups) Surface(Modifier.align(Alignment.TopEnd).padding(8.dp), color = MaterialTheme.colorScheme.primaryContainer) { Text("✓", Modifier.padding(6.dp)) }
+                }
+                Text("Backup $number · ${backup.photoId.take(8)}", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
             }
-            Text("Backup $number · ${backup.photoId.take(8)}", style = MaterialTheme.typography.bodySmall)
         }
     }
 
+    private fun saveBackupView() {
+        getPreferences(MODE_PRIVATE).edit().putBoolean("backupList", backupListView).putBoolean("backupHidden", backupHidden).putFloat("backupTileSize", backupTileSize).apply()
+    }
+
     private fun deleteSelectedBackups() {
-        val folder = driveDestination?.folder ?: return
+        val folder = driveVaultFolder ?: return
         val selected = driveBackups.filter { it.fileId in selectedBackups }
         backupPreviewEpoch.incrementAndGet()
         driveOperation({ client, token ->

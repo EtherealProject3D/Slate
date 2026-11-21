@@ -22,6 +22,8 @@ pub(super) struct Shared {
     pending: Option<Reply>,
     sync: Option<SyncJob>,
     next_poll: Instant,
+    namespace: Option<String>,
+    label: String,
 }
 
 impl Default for Shared {
@@ -38,6 +40,8 @@ impl Default for Shared {
             pending: None,
             sync: None,
             next_poll: Instant::now(),
+            namespace: None,
+            label: String::new(),
         }
     }
 }
@@ -112,10 +116,40 @@ fn transfer(
     direction: Transfer,
 ) -> CloudResult<Vec<u8>> {
     let upload = matches!(direction, Transfer::Upload);
-    let drive = drive::SavedDrive::connect(root)?.ok_or("Connect Google Drive before syncing.")?;
+    let mut drive =
+        drive::SavedDrive::connect(root)?.ok_or("Connect Google Drive before syncing.")?;
     let vault =
         String::from_utf8(ask(send, canceled, 33, "", vec![])?).map_err(|_| "Invalid vault ID.")?;
     let prefix = format!("slate-sync-{vault}-change-");
+    let namespace = String::from_utf8(ask(send, canceled, 47, "", vec![])?)
+        .map_err(|_| "Invalid vault folder.")?;
+    let legacy = drive.records("", false)?;
+    drive.scope(&namespace)?;
+    if !drive
+        .records("slate-migration-v1", false)?
+        .iter()
+        .any(|file| file.name == "slate-migration-v1")
+    {
+        for file in legacy {
+            if canceled.load(Ordering::Relaxed) {
+                return Err("Transfer canceled.");
+            }
+            if file.name.starts_with(&prefix) {
+                let blob = drive.record(&file, 1024)?;
+                drive.put_record(&file.name, &blob, false)?;
+            } else if let Some(id) = file.name.strip_suffix(".vobj") {
+                if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let blob = drive.record(&file, slate_core::MAX_ENVELOPE)?;
+                if ask(send, canceled, 48, id, blob.clone())? == [1] {
+                    drive.put_record(&file.name, &blob, false)?;
+                }
+            }
+        }
+        drive.put_record("slate-migration-v1", b"complete", false)?;
+    }
+
     let local: HashSet<_> = lines(ask(send, canceled, 34, "", vec![])?)?
         .into_iter()
         .collect();
@@ -185,6 +219,7 @@ impl App {
         }
         match id {
             54 | 58 => self.was_unlocked && self.shared.pending.is_none(),
+            60 => !self.receiving_link(),
             56 => self.shared.relay.is_some() && self.shared.pending.is_none(),
             57 => {
                 self.shared.pending.is_none()
@@ -194,6 +229,56 @@ impl App {
             _ => true,
         }
     }
+    pub(super) fn refresh_vault_identity(&mut self) {
+        self.shared.namespace = self.store.cloud_namespace().ok();
+        self.shared.label = self
+            .store
+            .vault
+            .sync_id()
+            .map(|id| format!("Vault {}", &id[..8]))
+            .unwrap_or_default();
+    }
+    pub(super) fn vault_backup_summary(&self) -> String {
+        let Some(namespace) = &self.shared.namespace else {
+            return "Unlock a vault to view its backup status.".into();
+        };
+        let age = |direction| {
+            let path = self.root.join(format!("backup-{namespace}-{direction}"));
+            let seconds = fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok());
+            seconds.map_or_else(
+                || "Never here".to_owned(),
+                |seconds| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let minutes = now.saturating_sub(seconds) / 60;
+                    if minutes == 0 {
+                        "Just now".into()
+                    } else if minutes < 60 {
+                        format!("{minutes}m ago")
+                    } else if minutes < 1440 {
+                        format!("{}h ago", minutes / 60)
+                    } else {
+                        format!("{}d ago", minutes / 1440)
+                    }
+                },
+            )
+        };
+        format!(
+            "{} · Upload: {} · Download: {} · {}",
+            self.shared.label,
+            age("upload"),
+            age("download"),
+            self.backup.summary()
+        )
+    }
+    pub(super) fn receiving_link(&self) -> bool {
+        self.shared.join.is_some()
+    }
+
     pub(super) fn has_pending_link(&self) -> bool {
         self.shared.join.is_some() || self.shared.offer.is_some()
     }
@@ -337,6 +422,7 @@ impl App {
 
     fn confirm_shared(&mut self) -> Result<()> {
         let pin = input(self.flow.pass);
+        let local_pin = input(self.flow.album_name);
         text(self.flow.pass, "");
         let factor = self.device(true, false)?;
         if let Some(join) = self.shared.join.take() {
@@ -345,11 +431,20 @@ impl App {
                 .approval
                 .take()
                 .ok_or(VaultError::InvalidFormat)?;
-            self.store =
-                VaultSet::new(&self.root).accept_link(join, &approval, pin.as_bytes(), &factor)?;
+            self.store = VaultSet::new(&self.root).connect_link(
+                join,
+                &approval,
+                pin.as_bytes(),
+                if local_pin.is_empty() {
+                    pin.as_bytes()
+                } else {
+                    local_pin.as_bytes()
+                },
+                &factor,
+            )?;
             self.was_unlocked = true;
             self.shared.relay = None;
-            self.page(Screen::Link, "Vault linked. Use Upload backup or Sync from backup in Google Drive to transfer your library.");
+            self.page(Screen::Link, "Vault connected. Choose Download changes to fetch this vault. Other PIN vaults stay separate.");
         } else if let Some(offer) = self.shared.offer.take() {
             let request = self
                 .shared
@@ -395,6 +490,25 @@ impl App {
             }
             if let Ok(result) = job.done.try_recv() {
                 let direction = job.direction;
+                if result.is_ok()
+                    && let Some(namespace) = &self.shared.namespace
+                {
+                    let seconds = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let _ = fs::write(
+                        self.root.join(format!(
+                            "backup-{namespace}-{}",
+                            if matches!(direction, Transfer::Upload) {
+                                "upload"
+                            } else {
+                                "download"
+                            }
+                        )),
+                        seconds.to_string(),
+                    );
+                }
                 self.shared.sync = None;
                 if result.is_err() && self.was_unlocked && self.store.resume_sync().is_err() {
                     self.lock();
@@ -525,13 +639,14 @@ impl App {
     }
 
     pub(super) fn start_shared_transfer(&mut self, direction: Transfer) {
-        if self.shared.sync.is_some() || !self.was_unlocked {
+        if self.shared.sync.is_some() || self.shared.pending.is_some() || !self.was_unlocked {
             return;
         }
         let (calls, receive) = mpsc::channel();
         let (send, done) = mpsc::channel();
         let canceled = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&canceled);
+        self.refresh_vault_identity();
         let root = self.root.clone();
         thread::spawn(move || {
             let _ = send.send(transfer(&root, &calls, &cancel, direction));

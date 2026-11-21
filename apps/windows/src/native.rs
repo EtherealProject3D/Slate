@@ -149,7 +149,7 @@ impl App {
         }
         self.activity();
         match id {
-            61..=68 => self.manage_command(id)?,
+            61..=70 => self.manage_command(id)?,
             43 if self.flow.screen == Screen::Drive && self.flow.drive_restore_available() => {
                 self.start_shared_transfer(shared::Transfer::Upload)
             }
@@ -340,6 +340,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     app.dismiss_context_menu();
                     app.render();
                     app.resize_viewer();
+                    app.resize_managed_backups();
                     unsafe {
                         InvalidateRect(window, std::ptr::null(), 0);
                     }
@@ -475,6 +476,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     unsafe {
                         InvalidateRect(window, std::ptr::null(), 1);
                     }
+                    return 0;
+                }
+                WM_MOUSEWHEEL if app.manage_wheel((w >> 16) as i16) => {
+                    app.activity();
                     return 0;
                 }
                 WM_MOUSEWHEEL

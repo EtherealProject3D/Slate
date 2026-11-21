@@ -63,6 +63,18 @@ internal class SlateDrive(private val token: String) {
         return DriveFolder(folder.getString("id"), folder.getString("name"))
     }
 
+    fun vaultFolder(parent: DriveFolder, namespace: String): DriveFolder {
+        require(Regex("[a-f0-9]{64}").matches(namespace) && driveId.matches(parent.id))
+        val matches = list("trashed = false and '${parent.id}' in parents and mimeType = '$FOLDER_TYPE' and name = '$namespace'", "id,name")
+        check(matches.size <= 1) { "Duplicate vault folders found. Review Drive before continuing." }
+        if (matches.isNotEmpty()) return DriveFolder(matches[0].getString("id"), namespace)
+        val metadata = JSONObject().put("name", namespace).put("mimeType", FOLDER_TYPE).put("parents", JSONArray().put(parent.id))
+        val created = postJson("$DRIVE_API/files", mapOf("fields" to "id,name"), metadata)
+        val id = created.getString("id")
+        check(driveId.matches(id))
+        return DriveFolder(id, namespace)
+    }
+
     fun backups(folder: DriveFolder): List<DriveBackup> {
         require(driveId.matches(folder.id))
         return list("trashed = false and '${folder.id}' in parents", "id,name,md5Checksum,appProperties")
