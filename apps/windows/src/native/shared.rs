@@ -423,6 +423,7 @@ impl App {
     fn confirm_shared(&mut self) -> Result<()> {
         let pin = input(self.flow.pass);
         let local_pin = input(self.flow.album_name);
+        text(self.flow.album_name, "");
         text(self.flow.pass, "");
         let factor = self.device(true, false)?;
         if let Some(join) = self.shared.join.take() {
