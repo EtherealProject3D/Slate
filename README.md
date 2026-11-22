@@ -33,7 +33,7 @@ Android build/install instructions are in [apps/android/README.md](apps/android/
 3. On Windows, choose **Connect Google Drive** or **Continue locally**.
 4. On Windows, open **All Photos**, **Main Album**, or create an album with
    **New album**. Use **+ Add photos** to select up to 128 JPEG/PNG images
-   in a batch (20 MiB, 8192 pixels per side, and 32 million pixels per image).
+   in a batch (20 MiB, 16,384 pixels per side, and 50 MP per image, including 8192 × 6144).
 5. Click a thumbnail to open the viewer. Press **Left/Right** to browse,
    scroll or press **+/−** to zoom, and drag a zoomed photo to pan.
    **F11** toggles fullscreen. **Esc** exits fullscreen or returns to the gallery.

@@ -1927,9 +1927,8 @@ class MainActivity : ComponentActivity() {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
                 check(bounds.outMimeType in listOf("image/jpeg", "image/png")) { "Choose a readable JPEG or PNG photo." }
-                check(bounds.outWidth in 1..8192 && bounds.outHeight in 1..8192 &&
-                    bounds.outWidth.toLong() * bounds.outHeight <= 32_000_000) {
-                    "Photo dimensions exceed Slate’s Android limit of 32 megapixels or 8,192 pixels per side."
+                check(supportedPhotoDimensions(bounds.outWidth, bounds.outHeight)) {
+                    "Photo dimensions exceed Slate’s limit of 50 megapixels or 16,384 pixels per side."
                 }
                 if (token != epoch.get()) return@execute
                 vaultOperation = true
@@ -2140,11 +2139,14 @@ internal class DecodedPhoto(val bitmap: Bitmap, val width: Int, val height: Int)
     }
 }
 
+// Include the common 8192 × 6144 camera resolution marketed as 50 MP.
+internal fun supportedPhotoDimensions(width: Int, height: Int): Boolean =
+    width in 1..16384 && height in 1..16384 && width.toLong() * height <= 50_331_648L
+
 internal fun decodePhoto(bytes: ByteArray, maxSide: Int): DecodedPhoto? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-    if (bounds.outWidth !in 1..8192 || bounds.outHeight !in 1..8192 ||
-        bounds.outWidth.toLong() * bounds.outHeight > 32_000_000) return null
+    if (!supportedPhotoDimensions(bounds.outWidth, bounds.outHeight)) return null
 
     val options = BitmapFactory.Options().apply {
         inMutable = true

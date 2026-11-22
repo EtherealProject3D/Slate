@@ -14,6 +14,12 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class VaultIntegrationTest {
     @Test fun pinCreationAndPassphraseRecovery() {
+        assertTrue(supportedPhotoDimensions(8192, 6144))
+        assertTrue(supportedPhotoDimensions(10000, 5000))
+        assertFalse(supportedPhotoDimensions(8192, 8192))
+        assertFalse(supportedPhotoDimensions(16385, 1))
+        assertFalse(supportedPhotoDimensions(0, 5000))
+
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         if (InstrumentationRegistry.getArguments().getString("slateNoScreenLock") == "true") {
             assertFalse(context.getSystemService(KeyguardManager::class.java)!!.isDeviceSecure)

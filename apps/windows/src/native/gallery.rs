@@ -14,7 +14,9 @@ const ALBUM_PAGE: usize = 6;
 pub(super) const MAX_BATCH: usize = 128;
 const MAX_ZOOM: f64 = 10.0;
 const ZOOM_PRESETS: [f64; 4] = [1.0, 2.0, 3.0, 4.0];
-const MAX_IMAGE_EDGE: u32 = 8192;
+const MAX_IMAGE_EDGE: u32 = 16384;
+// Include the common 8192 × 6144 camera resolution marketed as 50 MP.
+const MAX_IMAGE_PIXELS: u64 = 50_331_648;
 
 #[derive(Clone, Copy, Default)]
 enum Album {
@@ -162,14 +164,14 @@ fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
         .map_err(|_| VaultError::InvalidFormat)?;
     if width > MAX_IMAGE_EDGE
         || height > MAX_IMAGE_EDGE
-        || u64::from(width) * u64::from(height) > 32_000_000
+        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
     {
         return Err(VaultError::TooLarge);
     }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_EDGE);
     limits.max_image_height = Some(MAX_IMAGE_EDGE);
-    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
     reader.decode().map_err(|_| VaultError::InvalidFormat)
 }
@@ -2270,6 +2272,23 @@ mod tests {
             drag: None,
             pressed_on_photo: false,
         }
+    }
+
+    #[test]
+    fn fifty_megapixel_jpeg_decodes_within_the_allocation_budget() {
+        let photo = image::GrayImage::new(8192, 6144);
+        let mut encoded = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 70)
+            .encode_image(&image::DynamicImage::ImageLuma8(photo))
+            .unwrap();
+        assert!(encoded.len() < 20 * 1024 * 1024);
+        let decoded = decode(&encoded).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (8192, 6144));
+        drop(decoded);
+        // Change the JPEG frame to advertise a 64 MP image: reject it before decoding.
+        let frame = encoded.windows(2).position(|b| b == [0xff, 0xc0]).unwrap();
+        encoded[frame + 5..frame + 7].copy_from_slice(&8192u16.to_be_bytes());
+        assert!(matches!(decode(&encoded), Err(VaultError::TooLarge)));
     }
 
     #[test]
