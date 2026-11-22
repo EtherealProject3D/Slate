@@ -100,6 +100,24 @@ fn ask(
     }
 }
 
+fn progress(
+    send: &mpsc::Sender<SyncCall>,
+    canceled: &AtomicBool,
+    message: String,
+) -> CloudResult<()> {
+    if canceled.load(Ordering::Relaxed) {
+        return Err("Transfer canceled.");
+    }
+    let (reply, _) = mpsc::sync_channel(1);
+    send.send(SyncCall {
+        op: 0,
+        name: message,
+        bytes: vec![],
+        reply,
+    })
+    .map_err(|_| "Transfer canceled.")
+}
+
 fn lines(raw: Vec<u8>) -> CloudResult<Vec<String>> {
     let text = String::from_utf8(raw).map_err(|_| "Invalid vault sync response.")?;
     Ok(text
@@ -116,6 +134,7 @@ fn transfer(
     direction: Transfer,
 ) -> CloudResult<Vec<u8>> {
     let upload = matches!(direction, Transfer::Upload);
+    progress(send, canceled, "Connecting to Google Drive…".into())?;
     let mut drive =
         drive::SavedDrive::connect(root)?.ok_or("Connect Google Drive before syncing.")?;
     let vault =
@@ -123,14 +142,26 @@ fn transfer(
     let prefix = format!("slate-sync-{vault}-change-");
     let namespace = String::from_utf8(ask(send, canceled, 47, "", vec![])?)
         .map_err(|_| "Invalid vault folder.")?;
+    progress(send, canceled, "Reading the existing backup folder…".into())?;
     let legacy = drive.records("", false)?;
+    progress(
+        send,
+        canceled,
+        "Opening this vault’s private backup folder…".into(),
+    )?;
     drive.scope(&namespace)?;
     if !drive
         .records("slate-migration-v1", false)?
         .iter()
         .any(|file| file.name == "slate-migration-v1")
     {
-        for file in legacy {
+        let total = legacy.len();
+        for (index, file) in legacy.into_iter().enumerate() {
+            progress(
+                send,
+                canceled,
+                format!("Migrating old backups: checking {} of {total}…", index + 1),
+            )?;
             if canceled.load(Ordering::Relaxed) {
                 return Err("Transfer canceled.");
             }
@@ -150,6 +181,11 @@ fn transfer(
         drive.put_record("slate-migration-v1", b"complete", false)?;
     }
 
+    progress(
+        send,
+        canceled,
+        "Comparing this vault’s library changes…".into(),
+    )?;
     let local: HashSet<_> = lines(ask(send, canceled, 34, "", vec![])?)?
         .into_iter()
         .collect();
@@ -159,7 +195,16 @@ fn transfer(
         .map(|file| (file.name[prefix.len()..].to_owned(), file))
         .collect();
     if upload {
-        for id in &local {
+        for (index, id) in local.iter().enumerate() {
+            progress(
+                send,
+                canceled,
+                format!(
+                    "Checking library records: {} of {}…",
+                    index + 1,
+                    local.len()
+                ),
+            )?;
             if !remote.contains_key(id) {
                 let blob = ask(send, canceled, 35, id, vec![])?;
                 drive.put_record(&format!("{prefix}{id}"), &blob, false)?;
@@ -167,7 +212,16 @@ fn transfer(
         }
     }
     if !upload {
-        for (id, record) in &remote {
+        for (index, (id, record)) in remote.iter().enumerate() {
+            progress(
+                send,
+                canceled,
+                format!(
+                    "Downloading library changes: {} of {}…",
+                    index + 1,
+                    remote.len()
+                ),
+            )?;
             if !local.contains(id) {
                 let blob = drive.record(record, 1024)?;
                 if ask(send, canceled, 36, "", blob)? != id.as_bytes() {
@@ -189,7 +243,21 @@ fn transfer(
             photos.entry(id.to_owned()).or_default().push(file);
         }
     }
-    for id in wanted {
+    let total = wanted.len();
+    for (index, id) in wanted.into_iter().enumerate() {
+        progress(
+            send,
+            canceled,
+            format!(
+                "{} photo {} of {total}…",
+                if upload {
+                    "Uploading/checking"
+                } else {
+                    "Downloading/checking"
+                },
+                index + 1
+            ),
+        )?;
         if upload && existing.contains(&id) {
             let blob = ask(send, canceled, 38, &id, vec![])?;
             drive.put_record(&format!("{id}.vobj"), &blob, false)?;
@@ -215,7 +283,7 @@ fn transfer(
 impl App {
     pub(super) fn shared_control_enabled(&self, id: usize) -> bool {
         if self.shared_busy() {
-            return id == 4;
+            return id == 4 || id == 12 && self.flow.screen == Screen::Drive;
         }
         match id {
             54 | 58 => self.was_unlocked && self.shared.pending.is_none(),
@@ -488,9 +556,18 @@ impl App {
         if let Some(job) = &self.shared.sync {
             while let Ok(call) = job.calls.try_recv() {
                 let result = if self.was_unlocked && self.store.vault.is_unlocked() {
-                    self.store
-                        .replication_command(call.op, &call.name, &call.bytes)
-                        .map_err(|_| "Could not authenticate or apply the shared vault changes.")
+                    self.last_activity = Instant::now();
+                    self.store.vault.touch();
+                    if call.op == 0 {
+                        text(self.status, &call.name);
+                        Ok(Vec::new())
+                    } else {
+                        self.store
+                            .replication_command(call.op, &call.name, &call.bytes)
+                            .map_err(
+                                |_| "Could not authenticate or apply the shared vault changes.",
+                            )
+                    }
                 } else {
                     Err("Unlock Slate to sync.")
                 };
@@ -536,6 +613,10 @@ impl App {
                     let _ = self.open_library(&message);
                 } else {
                     text(self.status, &message);
+                }
+                self.render();
+                unsafe {
+                    InvalidateRect(self.window, std::ptr::null(), 1);
                 }
             }
             return;
@@ -650,6 +731,10 @@ impl App {
         if self.shared.sync.is_some() || self.shared.pending.is_some() || !self.was_unlocked {
             return;
         }
+        if !self.store.vault.is_unlocked() {
+            self.lock();
+            return;
+        }
         let (calls, receive) = mpsc::channel();
         let (send, done) = mpsc::channel();
         let canceled = Arc::new(AtomicBool::new(false));
@@ -672,6 +757,10 @@ impl App {
                 Transfer::Download => "Syncing from backup…",
             },
         );
+        self.render();
+        unsafe {
+            InvalidateRect(self.window, std::ptr::null(), 1);
+        }
     }
 
     pub(super) fn paint_shared(&self, dc: HDC, area: RECT) {

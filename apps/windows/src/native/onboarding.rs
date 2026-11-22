@@ -498,7 +498,9 @@ impl App {
             );
             text(
                 self.flow.buttons[11],
-                if matches!(self.flow.connection, Connection::Idle) {
+                if self.shared_busy() {
+                    "Cancel transfer"
+                } else if matches!(self.flow.connection, Connection::Idle) {
                     if self.flow.drive_saved {
                         "Back to albums"
                     } else {

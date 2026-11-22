@@ -112,10 +112,15 @@ impl App {
         Ok(secret)
     }
     fn lock(&mut self) {
+        let transfer_stopped = self.shared_busy();
         let interrupted = self.cancel_import();
         self.lock_pixels();
         self.clear_fields();
         match self.flow.screen {
+            Screen::Drive if transfer_stopped => self.page(
+                Screen::Unlock,
+                "Vault locked. The backup transfer stopped. Unlock to try again.",
+            ),
             Screen::Link => self.page(
                 if LocalVault::new(&self.root).exists() {
                     Screen::Unlock
@@ -144,11 +149,20 @@ impl App {
         }
     }
     fn command(&mut self, id: usize, window: HWND) -> Result<()> {
-        if self.shared_busy() && id != 4 {
+        if self.shared_busy() && id != 4 && !(id == 12 && self.flow.screen == Screen::Drive) {
             return Ok(());
         }
         self.activity();
         match id {
+            12 if self.shared_busy() && self.flow.screen == Screen::Drive => {
+                self.cancel_shared();
+                self.store.resume_sync()?;
+                self.drive_page();
+                text(
+                    self.status,
+                    "Transfer stopped. Completed backups are kept. You can retry when ready.",
+                );
+            }
             61..=70 => self.manage_command(id)?,
             43 if self.flow.screen == Screen::Drive && self.flow.drive_restore_available() => {
                 self.start_shared_transfer(shared::Transfer::Upload)
