@@ -32,6 +32,8 @@ internal class SlateDrive(private val token: String) {
         active?.disconnect()
     }
 
+    fun freshConnection() = SlateDrive(token)
+
     fun account(): DriveAccount {
         val user = json("$DRIVE_API/about", mapOf("fields" to "user(permissionId,emailAddress,displayName)")).getJSONObject("user")
         val id = user.getString("permissionId")

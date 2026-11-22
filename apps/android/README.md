@@ -161,3 +161,14 @@ controls. Thumbnail size is adjustable. Windows uses mouse-wheel row scrolling
 instead of next/previous-page controls and reuses in-memory thumbnails while
 scrolling. Hidden thumbnails use neutral placeholders and are not decoded for
 display. Settings persist locally, separately for the gallery and backup manager.
+
+
+## Transfer recovery (0.4.1)
+
+Library transfers show folder discovery, compatibility checks, cloud records,
+photo counts, and finalization. These stages refresh the active session while
+foreground work continues. Cancel transfer stops network work, finishes safe
+interruption recovery, and keeps authorization available for a manual retry
+without locking. Already downloaded photos are retained. First-download setup
+is cleared only after the download actually starts; a temporary viewer/import
+conflict leaves the handoff queued for retry.

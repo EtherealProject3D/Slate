@@ -160,6 +160,8 @@ class MainActivity : ComponentActivity() {
     private var vaultApprovalRequests by mutableStateOf<List<VaultApprovalRequest>>(emptyList())
     private var vaultInitialBackupRequest by mutableStateOf<VaultApprovalRequest?>(null)
     private var nextVaultApprovalPoll = 0L
+    private var libraryTransfer by mutableStateOf(false)
+    private var cancelLibraryTransfer by mutableStateOf(false)
     private var driveNeedsSignIn by mutableStateOf(false)
     private var driveVaultFolder by mutableStateOf<DriveFolder?>(null)
     private var vaultLabel by mutableStateOf("")
@@ -465,6 +467,17 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 if (token != epoch.get()) return@runOnUiThread
                 busy = false
+                if (libraryTransfer) {
+                    libraryTransfer = false
+                    if (cancelLibraryTransfer) {
+                        cancelLibraryTransfer = false
+                        driveClient = client.freshConnection()
+                        repaired?.let(::applyLibrary)
+                        if (!repairFinished) { lock(); status = "Unlock Slate to finish applying the interrupted sync."; return@runOnUiThread }
+                        status = "Transfer canceled. Tap Download changes to resume; photos already downloaded are kept."
+                        return@runOnUiThread
+                    }
+                }
                 if (!repairFinished) { lock(); status = "Unlock Slate to finish applying the interrupted sync."; return@runOnUiThread }
                 repaired?.let(::applyLibrary)
                 result.onSuccess(completed).onFailure {
@@ -623,17 +636,23 @@ class MainActivity : ComponentActivity() {
     private fun syncLibrary(upload: Boolean = false) {
         val parent = driveDestination?.folder ?: return
         if (!driveReady || !unlocked || busy || openedId != null || imports.pending.isNotEmpty()) return
-        status = if (upload) "Uploading library backup…" else "Syncing from backup…"
+        libraryTransfer = true
+        cancelLibraryTransfer = false
+        status = "Opening this vault’s backup…"
         driveOperation({ client, token ->
             val vault = driveVaultCall(token) { native(33).toString(Charsets.UTF_8) }
             val prefix = "slate-sync-$vault-"
             val namespace = driveVaultCall(token) { native(47).toString(Charsets.UTF_8) }
+            transferProgress(token, "Finding this vault’s backup folder…")
             val folder = client.vaultFolder(parent, namespace)
+            transferProgress(token, "Checking backup compatibility…")
             if (client.records("slate-migration-v1", folder).none { it.name == "slate-migration-v1" }) {
+                transferProgress(token, "Checking older backup records…")
                 for (record in client.records("slate-", parent).filter { it.name.startsWith("${prefix}change-") }) {
                     client.putRecord(record.name, client.record(record, 1024), folder)
                 }
-                for (backup in client.backups(parent)) {
+                for ((index, backup) in client.backups(parent).withIndex()) {
+                    transferProgress(token, "Checking older photo backup ${index + 1}…")
                     val bytes = client.download(backup)
                     if (driveVaultCall(token) { native(48, name = backup.photoId, data = bytes).firstOrNull() == 1.toByte() }) {
                         client.putRecord("${backup.photoId}.vobj", bytes, folder)
@@ -641,7 +660,9 @@ class MainActivity : ComponentActivity() {
                 }
                 client.putRecord("slate-migration-v1", "complete".toByteArray(), folder)
             }
+            transferProgress(token, "Reading this device’s library…")
             val localChanges = driveVaultCall(token) { native(34).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }.toSet()
+            transferProgress(token, "Reading cloud library records…")
             val remote = client.records(prefix, folder)
             val remoteChanges = remote.filter { it.name.startsWith("${prefix}change-") }.groupBy { it.name.removePrefix("${prefix}change-") }.mapValues { (_, copies) ->
                 check(copies.map { it.checksum }.distinct().size == 1) { "Conflicting Drive sync records." }
@@ -650,19 +671,25 @@ class MainActivity : ComponentActivity() {
             if (upload) for (id in localChanges - remoteChanges.keys) {
                 client.putRecord("${prefix}change-$id", driveVaultCall(token) { native(35, name = id) }, folder)
             }
-            if (!upload) for ((id, record) in remoteChanges) {
+            if (!upload) for ((index, entry) in remoteChanges.entries.withIndex()) {
+                val (id, record) = entry
+                transferProgress(token, "Reading library change ${index + 1} of ${remoteChanges.size}…")
                 if (id !in localChanges && Regex("[a-f0-9]{64}").matches(id)) {
                     val blob = client.record(record, 1024)
                     driveVaultCall(token) { check(native(36, data = blob).toString(Charsets.UTF_8) == id) }
                 }
             }
-            if (!upload) driveVaultCall(token) { native(44) }
+            if (!upload) {
+                transferProgress(token, "Preparing the downloaded library…")
+                driveVaultCall(token) { native(44) }
+            }
             val photoIds = driveVaultCall(token) { native(37).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }
+            transferProgress(token, "Listing backed-up photos…")
             val inventory = client.backups(folder).groupBy { it.photoId }
             val local = driveVaultCall(token) { readLibrary().let { (it.photos + it.trash).toSet() } }
             for ((index, id) in photoIds.withIndex()) {
                 check(token == epoch.get()) { "Slate locked during sync." }
-                runOnUiThread { if (token == epoch.get()) status = "${if (upload) "Uploading" else "Checking backup"} ${index + 1} of ${photoIds.size}…" }
+                transferProgress(token, "${if (upload) "Uploading" else "Downloading"} photo ${index + 1} of ${photoIds.size}…")
                 if (upload && id in local) {
                     val blob = driveVaultCall(token) { native(38, name = id) }
                     client.upload(folder, id, blob, inventory[id].orEmpty())
@@ -672,6 +699,7 @@ class MainActivity : ComponentActivity() {
                     driveVaultCall(token) { check(native(24, data = blob, name = id).first().toInt() in 0..1) { "Sync photo belongs to another vault." } }
                 }
             }
+            transferProgress(token, "Finishing the library update…")
             driveVaultCall(token) { if (!upload) native(39); readLibrary() }
         }) { data ->
             applyLibrary(data)
@@ -680,6 +708,25 @@ class MainActivity : ComponentActivity() {
             status = if (upload) "This vault’s changes were uploaded." else "This vault’s changes were downloaded."
             refreshDrive()
         }
+    }
+
+    private fun transferProgress(token: Long, message: String) {
+        check(token == epoch.get()) { "Slate locked during the transfer." }
+        check(!cancelLibraryTransfer) { "Transfer canceled." }
+        runOnUiThread {
+            if (token == epoch.get() && libraryTransfer && !cancelLibraryTransfer) {
+                lastTouch = SystemClock.elapsedRealtime()
+                status = message
+            }
+        }
+        driveVaultCall(token) { native(68) }
+    }
+
+    private fun cancelTransfer() {
+        if (!libraryTransfer || cancelLibraryTransfer) return
+        cancelLibraryTransfer = true
+        status = "Canceling transfer…"
+        driveClient?.cancel()
     }
 
     private fun readLibrary(purgeTrash: Boolean = false): LibraryData {
@@ -852,6 +899,7 @@ class MainActivity : ComponentActivity() {
         pass = ""; confirmation = ""; recovering = false; addingVault = false; recoveryInput = ""; recoveryOutput = ""
         ids = emptyList(); library = LibraryData(); selected = emptySet(); selecting = false; action = null; actionIds = emptyList()
         clearPhoto(); busy = false
+        libraryTransfer = false; cancelLibraryTransfer = false
         localLinkPin = ""
         vaultWizard = null; vaultWizardPin = ""; vaultApprovalRequests = emptyList(); vaultInitialBackupRequest = null
         vaultLabel = ""
@@ -1174,6 +1222,11 @@ class MainActivity : ComponentActivity() {
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Backups", style = MaterialTheme.typography.titleLarge)
+                    if (libraryTransfer) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text(status)
+                        OutlinedButton(onClick = ::cancelTransfer, enabled = !cancelLibraryTransfer) { Text(if (cancelLibraryTransfer) "Canceling…" else "Cancel transfer") }
+                    }
                     Text(if (unlocked) "Vault $vaultLabel · Private backup subfolder" else "Create or connect a vault to use backups.")
                     Text("Upload changes here, then Download changes on your other device. Transfers happen only when you choose.")
                     val savedTimes = getPreferences(MODE_PRIVATE)
@@ -1331,7 +1384,11 @@ class MainActivity : ComponentActivity() {
             val name = "slate-ready-${request.host}-${request.id}"
             client.records(name).any { it.name == name }
         }) { ready ->
-            if (ready) { vaultWizard = null; vaultInitialBackupRequest = null; syncLibrary() }
+            if (ready) {
+                syncLibrary()
+                if (libraryTransfer) { vaultWizard = null; vaultInitialBackupRequest = null }
+                else status = "Backup ready. Finish the current photo action; the first download will retry automatically."
+            }
         }
     }
     private fun deleteDeviceVault() {
