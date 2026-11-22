@@ -143,6 +143,94 @@ impl VaultSet {
         Ok(store)
     }
 
+    pub(crate) fn accept_connected(
+        &self,
+        material: &[u8],
+        pin: &[u8],
+        factor: &[u8; 32],
+    ) -> Result<LocalVault> {
+        let _guard = self.lock_index()?;
+        if material.len() != 144 {
+            return Err(VaultError::InvalidFormat);
+        }
+        if let Some(mut existing) = self.matching_pin(&self.paths()?, pin, factor)? {
+            return if existing.vault.sync_id()? == hex(&material[8..24]) {
+                Ok(existing)
+            } else {
+                Err(VaultError::DuplicatePin)
+            };
+        }
+        let mut destination = self.empty_slot(pin, factor)?;
+        crate::device_connect::install_material(&mut destination, material, pin, factor)?;
+        Ok(destination)
+    }
+
+    /// Remove only the authenticated current vault; retain shared device/Drive settings.
+    pub fn remove_current(&self, current: &mut LocalVault) -> Result<()> {
+        if !current.vault.is_unlocked() {
+            return Err(VaultError::Locked);
+        }
+        let _guard = self.lock_index()?;
+        let target = current.storage_root().to_owned();
+        if !self.paths()?.contains(&target) {
+            return Err(VaultError::InvalidFormat);
+        }
+        let mut roots = vec![target.clone()];
+        if header_exists(&self.root)? && self.resolve_route(&self.root)? == target {
+            roots.push(self.root.clone());
+        }
+        let secondary = self.root.join(SECONDARY);
+        if secondary.try_exists()? {
+            for entry in fs::read_dir(&secondary)? {
+                let path = entry?.path();
+                if path.is_dir() && header_exists(&path)? && self.resolve_route(&path)? == target {
+                    roots.push(path);
+                }
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        current.vault.lock();
+        for root in roots {
+            if root == self.root {
+                for entry in fs::read_dir(&root)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    let owned = name.ends_with(".vobj")
+                        || matches!(
+                            name,
+                            "vault.header"
+                                | "vault.redirect"
+                                | "albums.vcat"
+                                | "sync-enabled"
+                                | "sync-snapshot"
+                                | "sync-device"
+                                | "sync-applying"
+                        );
+                    if owned && entry.file_type()?.is_file() {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+                for directory in ["recently-deleted", "sync-journal"] {
+                    let directory = root.join(directory);
+                    if directory.try_exists()? {
+                        fs::remove_dir_all(directory)?;
+                    }
+                }
+            } else if root.parent() == Some(secondary.as_path())
+                && !fs::symlink_metadata(&root)?.file_type().is_symlink()
+            {
+                fs::remove_dir_all(root)?;
+            } else {
+                return Err(VaultError::InvalidFormat);
+            }
+        }
+        Ok(())
+    }
+
     fn matching_pin(
         &self,
         paths: &[PathBuf],

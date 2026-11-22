@@ -23,6 +23,11 @@ pub(super) enum Screen {
     Drive,
     DriveRestore,
     DriveManage,
+    VaultOptions,
+    VaultPin,
+    VaultWaiting,
+    VaultDelete,
+    DeviceApprove,
     Albums,
     Photos,
     Trash,
@@ -74,7 +79,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 70],
+    buttons: [HWND; 81],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -256,6 +261,17 @@ impl Flow {
             "Cancel",
             "List view",
             "Hide thumbnails",
+            "Create new vault",
+            "Delete current vault",
+            "New empty vault",
+            "Vault from backup",
+            "Delete from this device",
+            "Change account",
+            "Back",
+            "Approve device",
+            "Connect vault",
+            "List view",
+            "Hide thumbnails",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -348,6 +364,15 @@ impl App {
             (Screen::NewAlbum, VK_ESCAPE) => Some(17),
             (Screen::DriveRestore, VK_ESCAPE) => Some(52),
             (Screen::DriveManage, VK_ESCAPE) => Some(67),
+            (
+                Screen::VaultOptions
+                | Screen::VaultPin
+                | Screen::VaultWaiting
+                | Screen::VaultDelete
+                | Screen::DeviceApprove,
+                VK_ESCAPE,
+            ) => Some(77),
+            (Screen::VaultPin, VK_RETURN) => Some(79),
             _ => None,
         }
     }
@@ -377,9 +402,9 @@ impl App {
     pub(super) fn render(&self) {
         use Screen::*;
         let screen = self.flow.screen;
-        let pin = self.flow.kind == UnlockKind::Pin;
+        let pin = self.flow.kind == UnlockKind::Pin || screen == VaultPin;
         let keypad = self.pin_pad_visible();
-        let credential = matches!(screen, Create | Unlock | Recover | Link) && !keypad;
+        let credential = matches!(screen, Create | Unlock | Recover | Link | VaultPin) && !keypad;
         let confirm = pin && matches!(screen, Create | Recover);
         let recovery = matches!(screen, Recover | SaveRecovery);
         let buttons: &[usize] = if self.gallery.fullscreen() {
@@ -396,9 +421,13 @@ impl App {
                 SaveRecovery => &[10],
                 Drive => match self.flow.connection {
                     Connection::Idle if self.flow.drive_saved => {
-                        &[11, 43, 49, 50, 58, 61, 54, 55, 12]
+                        if self.vault_ui.connected {
+                            &[43, 49, 50, 58, 61, 71, 72, 76, 12]
+                        } else {
+                            &[11, 71, 72, 12]
+                        }
                     }
-                    Connection::Idle => &[11, 12],
+                    Connection::Idle => &[11, 71, 72, 12],
                     Connection::SigningIn(..) => &[12],
                     Connection::Review(_) => &[13, 12],
                     Connection::Saving(_) => &[],
@@ -406,6 +435,11 @@ impl App {
                 DriveRestore if self.drive_restore.busy() => &[52, 4],
                 DriveRestore => &[52, 51, 4],
                 DriveManage => self.manage_buttons(),
+                VaultOptions => &[73, 74, 77],
+                VaultPin => &[79, 77],
+                VaultWaiting => &[77],
+                VaultDelete => &[75, 77],
+                DeviceApprove => &[78, 77],
                 Albums => &[15, 5, 20, 21],
                 NewAlbum => &[16],
                 Photos if self.gallery.has_selection() => &[18, 19, 44, 45, 20, 21],
@@ -422,7 +456,11 @@ impl App {
             }
         };
         let navigation = if screen.sidebar() && !self.gallery.busy() {
-            LIBRARY_NAV
+            if matches!(screen, Photos | Trash | Albums) {
+                &[17, 27, 46, 14, 39, 4, 80, 81]
+            } else {
+                LIBRARY_NAV
+            }
         } else {
             &[]
         };
@@ -431,8 +469,7 @@ impl App {
         let bulk = matches!(screen, Photos | Trash) && self.gallery.has_selection();
         let (current_page, page_count) = self.gallery.pages(screen);
         let visible = |id: usize| {
-            (buttons.contains(&id) || navigation.contains(&id))
-                && (!matches!(id, 20 | 21) || page_count > 1)
+            (buttons.contains(&id) || navigation.contains(&id)) && !matches!(id, 20 | 21)
         };
         let heading = match screen {
             Create => "Create a vault",
@@ -442,6 +479,11 @@ impl App {
             Drive => "Google Drive",
             DriveRestore => "Restore from Google Drive",
             DriveManage => "Manage backups",
+            VaultOptions => "Create new vault",
+            VaultPin => "Connect vault from backup",
+            VaultWaiting => "Waiting for Windows approval",
+            VaultDelete => "Delete current vault?",
+            DeviceApprove => "Approve new device",
             Albums => "Albums",
             Photos => self.gallery.album_name(),
             Trash => "Trash",
@@ -452,6 +494,22 @@ impl App {
             Link => "Link devices and sync",
         };
         text(self.title, heading);
+        text(
+            self.flow.buttons[79],
+            if self.gallery_view.list {
+                "Grid view"
+            } else {
+                "List view"
+            },
+        );
+        text(
+            self.flow.buttons[80],
+            if self.gallery_view.hidden {
+                "Show thumbnails"
+            } else {
+                "Hide thumbnails"
+            },
+        );
         text(
             self.flow.buttons[68],
             if self.backup_view_list() {
@@ -490,8 +548,8 @@ impl App {
         if screen == Drive {
             text(
                 self.flow.buttons[10],
-                if self.flow.drive_saved {
-                    "Reconnect Drive"
+                if self.vault_ui.connection == "Needs sign-in" {
+                    "Sign in to Google"
                 } else {
                     "Connect Google Drive"
                 },
@@ -595,15 +653,17 @@ impl App {
                     layout::rect(area.right / 2 - 60, 18, 120, 24),
                 )
             } else if screen == Drive {
-                let panel = preferences_panel(area, screen);
                 (
                     layout::rect(32, 24, area.right - 248, 36),
-                    layout::rect(
-                        panel.left + 22,
-                        panel.top + 62,
-                        panel.right - panel.left - 44,
-                        54,
-                    ),
+                    layout::rect(32, 476, area.right - 64, 48),
+                )
+            } else if matches!(
+                screen,
+                VaultOptions | VaultPin | VaultWaiting | VaultDelete | DeviceApprove
+            ) {
+                (
+                    layout::rect(24, 24, area.right - 240, 36),
+                    layout::rect(24, 78, area.right - 48, 84),
                 )
             } else if matches!(screen, DriveRestore | DriveManage) {
                 (
@@ -645,7 +705,18 @@ impl App {
             theme::center_static(self.status, keypad || screen == Viewer);
             for label in [self.title, self.status, self.flow.album_label] {
                 let canvas = screen.sidebar()
-                    || matches!(screen, Settings | DriveRestore | DriveManage)
+                    || matches!(
+                        screen,
+                        Settings
+                            | DriveRestore
+                            | DriveManage
+                            | Drive
+                            | VaultOptions
+                            | VaultPin
+                            | VaultWaiting
+                            | VaultDelete
+                            | DeviceApprove
+                    )
                     || screen == Drive && label == self.title;
                 SetWindowLongPtrW(label, GWLP_USERDATA, isize::from(canvas));
             }
@@ -699,6 +770,18 @@ impl App {
             } else {
                 text(self.flow.album_label, "Album name");
             }
+            layout::position(
+                self.flow.prompt,
+                layout::rect(24, if screen == VaultPin { 176 } else { 98 }, 500, 24),
+                std::ptr::null_mut(),
+                SWP_NOZORDER,
+            );
+            layout::position(
+                self.flow.pass,
+                layout::rect(24, if screen == VaultPin { 202 } else { 119 }, 380, 32),
+                std::ptr::null_mut(),
+                SWP_NOZORDER,
+            );
             SendMessageW(
                 self.flow.pass,
                 EM_SETLIMITTEXT,
@@ -772,6 +855,7 @@ impl App {
             for (position, id) in controls().filter(|id| visible(*id)).enumerate() {
                 let button = self.flow.buttons[id - 1];
                 let enabled = self.shared_control_enabled(id)
+                    && self.vault_ui_enabled(id)
                     && self.manage_enabled(id)
                     && match id {
                         20 => current_page > 0,
@@ -834,6 +918,15 @@ impl App {
         } else if screen == Screen::Link {
             theme::paint_background(dc, dirty, None);
             self.paint_shared(dc, area);
+        } else if matches!(
+            screen,
+            Screen::VaultOptions
+                | Screen::VaultPin
+                | Screen::VaultWaiting
+                | Screen::VaultDelete
+                | Screen::DeviceApprove
+        ) {
+            theme::paint_background(dc, dirty, None);
         } else if screen == Screen::DriveManage {
             theme::paint_background(dc, dirty, None);
             self.paint_managed_backups(dc, area);
@@ -877,23 +970,37 @@ impl App {
         );
         theme::card(dc, &panel, false, false);
         if screen == Screen::Drive {
-            let heading = match self.flow.connection {
-                Connection::Idle if self.flow.drive_saved => "Saved backup destination",
-                Connection::Idle => "Connect a backup destination",
-                Connection::SigningIn(..) => "Connecting to Google Drive",
-                Connection::Review(_) => "Review backup destination",
-                Connection::Saving(_) if self.flow.upload_requested => "Uploading encrypted photos",
-                Connection::Saving(_) => "Saving your destination",
-            };
-            theme::preference_heading(dc, line(panel.top + 15, 30), heading);
-            if matches!(self.flow.connection, Connection::Idle) && self.flow.drive_saved {
-                theme::album_label(
-                    dc,
-                    line(panel.bottom - 48, 28),
-                    &self.vault_backup_summary(),
-                    true,
-                );
+            let width = (area.right - 64).min(824);
+            theme::paint_background(dc, &panel, None);
+            let connection = layout::rect(32, 104, width, 80);
+            let vaults = layout::rect(32, 196, width, 100);
+            let backups = layout::rect(32, 308, width, 154);
+            for card in [&connection, &vaults, &backups] {
+                theme::card(dc, card, false, false);
             }
+            theme::preference_heading(
+                dc,
+                layout::rect(48, 116, width - 250, 30),
+                self.connection_label(),
+            );
+            theme::preference_text(
+                dc,
+                layout::rect(48, 148, width - 250, 26),
+                self.connection_account(),
+                true,
+            );
+            theme::preference_heading(
+                dc,
+                layout::rect(48, 208, width - 32, 28),
+                "Vault management",
+            );
+            theme::preference_heading(dc, layout::rect(48, 320, width - 32, 28), "Backups");
+            theme::preference_text(
+                dc,
+                layout::rect(48, 440, width - 32, 22),
+                &self.vault_backup_summary(),
+                true,
+            );
         } else {
             theme::preference_heading(dc, line(panel.top + 12, 28), "Vault lock");
             theme::preference_divider(dc, line(panel.top + 53, 1));
@@ -915,6 +1022,16 @@ impl App {
         }
     }
 
+    pub(super) fn begin_empty_vault(&mut self) {
+        self.lock_pixels();
+        self.clear_fields();
+        self.flow.kind = UnlockKind::Pin;
+        self.flow.additional_vault = true;
+        self.page(
+            Screen::Create,
+            "Choose and confirm a PIN for the new empty vault.",
+        );
+    }
     pub(super) fn begin_additional_vault(&mut self) {
         if self.flow.kind == UnlockKind::Pin && self.store.vault.is_unlocked() {
             self.lock_pixels();
@@ -982,7 +1099,9 @@ impl App {
             }
             1 => Some(self.store.create_with(kind, pass.as_bytes(), &device)?),
             2 => {
-                let unlocked = if kind == UnlockKind::Pin {
+                let unlocked = if kind == UnlockKind::Pin
+                    || UnlockKind::Pin.validate(pass.as_bytes()).is_ok()
+                {
                     vaults
                         .unlock_pin(pass.as_bytes(), &device)
                         .map(|store| self.store = store)
@@ -1101,6 +1220,7 @@ impl App {
             Err(message) => message.into(),
         };
         self.page(Screen::Drive, &message);
+        self.check_google_connection();
     }
 
     fn leave_drive(&mut self, message: &str) {
@@ -1262,7 +1382,7 @@ fn preferences_panel(area: RECT, screen: Screen) -> RECT {
         32,
         104,
         (area.right - 64).min(824),
-        if screen == Screen::Drive { 360 } else { 204 },
+        if screen == Screen::Drive { 358 } else { 204 },
     )
 }
 
@@ -1290,19 +1410,35 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
         );
     }
     if screen == Screen::Drive {
-        let panel = preferences_panel(area, screen);
-        let x = panel.left + 22;
-        let y = panel.top + 128;
+        let width = (area.right - 64).min(824);
         return match id {
-            11 | 13 => rect(x, y, 170, 38),
-            43 => rect(x + 182, y, 156, 38),
-            49 => rect(x + 350, y, 160, 38),
-            50 => rect(x, y + 50, 200, 38),
-            58 => rect(x + 212, y + 50, 200, 38),
-            61 => rect(x + 424, y + 50, 164, 38),
-            54 => rect(x, y + 100, 200, 38),
-            55 => rect(x + 212, y + 100, 220, 38),
-            12 => rect(area.right - 186, 23, 154, 38),
+            11 | 13 | 76 => rect(32 + width - 220, 134, 200, 36),
+            71 => rect(54, 244, 212, 38),
+            72 => rect(278, 244, 212, 38),
+            43 => rect(54, 354, 190, 38),
+            58 => rect(256, 354, 190, 38),
+            61 => rect(458, 354, 190, 38),
+            49 => rect(54, 398, 212, 34),
+            50 => rect(278, 398, 190, 34),
+            12 => rect(area.right - 218, 23, 186, 38),
+            _ => RECT::default(),
+        };
+    }
+    if matches!(
+        screen,
+        Screen::VaultOptions
+            | Screen::VaultPin
+            | Screen::VaultWaiting
+            | Screen::VaultDelete
+            | Screen::DeviceApprove
+    ) {
+        return match id {
+            77 => rect(area.right - 210, 23, 186, 38),
+            73 => rect(24, 190, 242, 44),
+            74 => rect(278, 190, 242, 44),
+            75 => rect(24, 190, 250, 44),
+            78 => rect(24, 220, 242, 44),
+            79 => rect(24, 260, 242, 44),
             _ => RECT::default(),
         };
     }
@@ -1369,6 +1505,8 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
     }
     if screen.sidebar() {
         return match id {
+            80 => rect(area.right - 326, 108, 126, 34),
+            81 => rect(area.right - 190, 108, 164, 34),
             17 => rect(10, 24, layout::RAIL - 20, 44),
             27 => rect(10, 73, layout::RAIL - 20, 44),
             46 => rect(10, 122, layout::RAIL - 20, 44),
@@ -1510,7 +1648,7 @@ mod tests {
         assert!(settings.bottom < area.bottom - 72 && area.bottom - 72 < lock.top);
 
         for (screen, ids) in [
-            (Screen::Drive, &[11, 43, 49, 50, 58][..]),
+            (Screen::Drive, &[11, 13, 76, 71, 72, 43, 49, 58, 61][..]),
             (Screen::Settings, &[41, 42][..]),
         ] {
             let panel = preferences_panel(area, screen);

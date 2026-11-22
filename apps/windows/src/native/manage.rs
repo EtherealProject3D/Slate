@@ -10,17 +10,28 @@ pub(super) struct Manage {
     entries: Vec<(String, drive::RemoteBackup)>,
     previews: Vec<Option<gallery::Picture>>,
     selected: HashSet<String>,
+    cache: std::collections::HashMap<String, gallery::Picture>,
+    cache_order: std::collections::VecDeque<String>,
     page: usize,
     size: i32,
     list: bool,
     hidden: bool,
     capacity: usize,
+    wheel_delta: i32,
+    columns: usize,
     confirming: bool,
     notice: String,
     job: Option<Job>,
 }
 enum Request {
-    Page(usize, usize, bool),
+    Page(
+        usize,
+        usize,
+        usize,
+        bool,
+        Option<Vec<(String, drive::RemoteBackup)>>,
+        HashSet<String>,
+    ),
     Delete(Vec<(String, drive::RemoteBackup)>),
 }
 enum Event {
@@ -73,15 +84,24 @@ fn transfer(
     }
     drive.scope(namespace)?;
     match request {
-        Request::Page(requested, capacity, hidden) => {
-            let entries: Vec<_> = drive
-                .backups(&HashSet::new(), cancel)?
-                .into_iter()
-                .collect();
-            let page = requested.min(entries.len().saturating_sub(1) / capacity);
+        Request::Page(requested, capacity, columns, hidden, cached, skip) => {
+            let entries: Vec<_> = if let Some(cached) = cached {
+                cached
+            } else {
+                drive
+                    .backups(&HashSet::new(), cancel)?
+                    .into_iter()
+                    .collect()
+            };
+            let page = requested.min(
+                entries
+                    .len()
+                    .div_ceil(columns)
+                    .saturating_sub(capacity.div_ceil(columns)),
+            );
             let visible: Vec<_> = entries
                 .iter()
-                .skip(page * capacity)
+                .skip(page * columns)
                 .take(capacity)
                 .cloned()
                 .collect();
@@ -94,6 +114,9 @@ fn transfer(
             for (slot, (id, backup)) in visible.into_iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(());
+                }
+                if skip.contains(&id) {
+                    continue;
                 }
                 if send
                     .send(Event::Preview(slot, id, drive.download(&backup)))
@@ -177,7 +200,36 @@ impl App {
         if self.flow.screen != Screen::DriveManage {
             return false;
         }
-        let _ = self.manage_command(if delta > 0 { 65 } else { 66 });
+        if self.managed_backups.confirming
+            || self
+                .managed_backups
+                .job
+                .as_ref()
+                .is_some_and(|job| job.deleting)
+        {
+            return true;
+        }
+        self.managed_backups.wheel_delta += i32::from(delta);
+        let rows = self.managed_backups.wheel_delta / 120;
+        self.managed_backups.wheel_delta %= 120;
+        let max = self
+            .managed_backups
+            .entries
+            .len()
+            .div_ceil(self.managed_backups.columns.max(1))
+            .saturating_sub(
+                self.managed_backups
+                    .capacity
+                    .div_ceil(self.managed_backups.columns.max(1)),
+            );
+        let next = self
+            .managed_backups
+            .page
+            .saturating_add_signed(-(rows as isize))
+            .min(max);
+        if next != self.managed_backups.page {
+            self.load_backup_page(next);
+        }
         true
     }
     pub(super) fn backup_view_list(&self) -> bool {
@@ -195,7 +247,30 @@ impl App {
             return;
         };
         self.managed_backups.confirming = false;
-        self.managed_backups.previews.clear();
+        if self.managed_backups.hidden {
+            self.managed_backups.previews.clear();
+            self.managed_backups.cache.clear();
+            self.managed_backups.cache_order.clear();
+        } else {
+            let first = self.managed_backups.page * self.managed_backups.columns;
+            let old = std::mem::take(&mut self.managed_backups.previews);
+            for (slot, preview) in old.into_iter().enumerate() {
+                if let Some(preview) = preview
+                    && let Some((id, _)) = self.managed_backups.entries.get(first + slot)
+                {
+                    self.managed_backups.cache_order.retain(|key| key != id);
+                    self.managed_backups.cache_order.push_back(id.clone());
+                    self.managed_backups.cache.insert(id.clone(), preview);
+                }
+            }
+            while self.managed_backups.cache.len() > 96 {
+                if let Some(id) = self.managed_backups.cache_order.pop_front() {
+                    self.managed_backups.cache.remove(&id);
+                } else {
+                    break;
+                }
+            }
+        }
         let area = layout::bounds(self.window);
         self.managed_backups.capacity = tiles(
             area,
@@ -203,13 +278,45 @@ impl App {
             self.managed_backups.list,
         )
         .len();
+        self.managed_backups.columns = if self.managed_backups.list {
+            1
+        } else {
+            ((area.right - 64 + 12) / (self.managed_backups.size.max(128) + 12)).max(1) as usize
+        };
+        self.managed_backups.page = page;
+        let mut skip = HashSet::new();
+        let first = page * self.managed_backups.columns;
+        self.managed_backups.previews = self
+            .managed_backups
+            .entries
+            .iter()
+            .skip(first)
+            .take(self.managed_backups.capacity)
+            .map(|(id, _)| {
+                let image = self.managed_backups.cache.remove(id);
+                if image.is_some() {
+                    skip.insert(id.clone());
+                }
+                image
+            })
+            .collect();
+        self.managed_backups
+            .previews
+            .resize_with(self.managed_backups.capacity, || None);
         self.managed_backups.job = Some(Job::start(
             self.root.clone(),
             namespace,
             Request::Page(
                 page,
                 self.managed_backups.capacity,
+                self.managed_backups.columns,
                 self.managed_backups.hidden,
+                if self.managed_backups.entries.is_empty() {
+                    None
+                } else {
+                    Some(self.managed_backups.entries.clone())
+                },
+                skip,
             ),
         ));
         self.page(Screen::DriveManage, "Loading photo previews from Drive…");
@@ -240,7 +347,7 @@ impl App {
             return Ok(());
         }
         if let Some(job) = &self.managed_backups.job
-            && (job.deleting || !matches!(id, 69 | 70))
+            && (job.deleting || !matches!(id, 65 | 66 | 69 | 70))
         {
             return Ok(());
         }
@@ -255,7 +362,10 @@ impl App {
                 self.save_backup_view();
                 self.load_backup_page(self.managed_backups.page);
             }
-            62 => self.load_backup_page(self.managed_backups.page),
+            62 => {
+                self.managed_backups.entries.clear();
+                self.load_backup_page(0);
+            }
             63 if !self.managed_backups.selected.is_empty() => {
                 self.managed_backups.confirming = true;
                 self.page(Screen::DriveManage, &format!("Move {} selected cloud copies to Google Drive Trash? Device photos stay in Slate. Upload backup can upload them again.", self.managed_backups.selected.len()));
@@ -282,8 +392,17 @@ impl App {
             65 if self.managed_backups.page > 0 => {
                 self.load_backup_page(self.managed_backups.page - 1)
             }
-            66 if (self.managed_backups.page + 1) * self.managed_backups.capacity
-                < self.managed_backups.entries.len() =>
+            66 if self.managed_backups.page
+                < self
+                    .managed_backups
+                    .entries
+                    .len()
+                    .div_ceil(self.managed_backups.columns.max(1))
+                    .saturating_sub(
+                        self.managed_backups
+                            .capacity
+                            .div_ceil(self.managed_backups.columns.max(1)),
+                    ) =>
             {
                 self.load_backup_page(self.managed_backups.page + 1)
             }
@@ -304,7 +423,7 @@ impl App {
         } else if self.managed_backups.confirming {
             &[64, 68]
         } else {
-            &[62, 63, 65, 66, 67, 69, 70]
+            &[62, 63, 67, 69, 70]
         }
     }
     pub(super) fn manage_enabled(&self, id: usize) -> bool {
@@ -319,7 +438,13 @@ impl App {
         }
     }
     pub(super) fn click_managed_backup(&mut self, x: i32, y: i32) -> Result<()> {
-        if self.managed_backups.job.is_some() || self.managed_backups.confirming {
+        if self
+            .managed_backups
+            .job
+            .as_ref()
+            .is_some_and(|job| job.deleting)
+            || self.managed_backups.confirming
+        {
             return Ok(());
         }
         let track = slider(layout::bounds(self.window));
@@ -357,7 +482,7 @@ impl App {
         let Some((id, _)) = self
             .managed_backups
             .entries
-            .get(self.managed_backups.page * self.managed_backups.capacity + slot)
+            .get(self.managed_backups.page * self.managed_backups.columns + slot)
         else {
             return Ok(());
         };
@@ -394,7 +519,7 @@ impl App {
             false,
         );
         for (slot, rect) in tiles(area, state.size, state.list).into_iter().enumerate() {
-            let Some((id, _)) = state.entries.get(state.page * state.capacity + slot) else {
+            let Some((id, _)) = state.entries.get(state.page * state.columns + slot) else {
                 continue;
             };
             let selected = state.selected.contains(id);
@@ -470,10 +595,12 @@ impl App {
                 self.managed_backups
                     .selected
                     .retain(|id| entries.iter().any(|(entry, _)| entry == id));
+                if self.managed_backups.entries != entries || self.managed_backups.page != page {
+                    self.managed_backups.previews =
+                        (0..self.managed_backups.capacity).map(|_| None).collect();
+                }
                 self.managed_backups.entries = entries;
                 self.managed_backups.page = page;
-                self.managed_backups.previews =
-                    (0..self.managed_backups.capacity).map(|_| None).collect();
             }
             Event::Preview(slot, id, result) => {
                 let preview = match result {
@@ -532,12 +659,18 @@ impl App {
                 let message = match result {
                     Err(error) => error.to_owned(),
                     Ok(()) => format!(
-                        "Page {} of {} · {} selected. Click previews to select cloud copies.",
+                        "Scroll position {} of {} · {} selected. Use the mouse wheel to browse.",
                         self.managed_backups.page + 1,
                         self.managed_backups
                             .entries
                             .len()
-                            .div_ceil(self.managed_backups.capacity.max(1))
+                            .div_ceil(self.managed_backups.columns.max(1))
+                            .saturating_sub(
+                                self.managed_backups
+                                    .capacity
+                                    .div_ceil(self.managed_backups.columns.max(1))
+                            )
+                            .saturating_add(1)
                             .max(1),
                         self.managed_backups.selected.len()
                     ),

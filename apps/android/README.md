@@ -132,3 +132,32 @@ Only the active vault's subfolder is used for new backups and Manage backups.
 Manage backups supports grid/list views, thumbnail sizing, and Hide thumbnails.
 Hidden previews use neutral placeholders and are not downloaded for display.
 Windows fits the number of visible items to the window, with wheel/page browsing.
+
+
+## Vault management and connection status (0.4.0)
+
+Google Drive separates Vault management from Backups. Create new vault offers a
+new empty vault or a vault from backup. Delete current vault removes only the
+unlocked vault from this device after confirmation, preserving other vaults,
+shared connection settings, and all Drive copies.
+
+To connect a Windows vault on a tablet, keep Slate open and unlocked in Google
+Drive on Windows. On the tablet choose Create new vault → Create vault from
+backup and enter that vault's Windows PIN. Compare the displayed six-digit code
+and approve on Windows. Windows selects the vault matching the encrypted PIN
+request, connects the tablet, prepares its backup, and signals the tablet to
+perform its first download. Later upload/download transfers stay manual. Keep
+both apps open during setup. PINs and PIN verifiers are never published for
+discovery; requests are encrypted to the Windows device and approval keys are
+bound to that request's receiver key.
+
+Connection status distinguishes Connected, Not connected, and Needs sign-in.
+Saved authorization is reused where supported; expiration or revoked consent
+still requires sign-in. Vault selection and backup-folder readiness are separate
+from Google account connection status.
+
+Main albums, photos, Trash, and Manage backups have grid/list and Hide thumbnails
+controls. Thumbnail size is adjustable. Windows uses mouse-wheel row scrolling
+instead of next/previous-page controls and reuses in-memory thumbnails while
+scrolling. Hidden thumbnails use neutral placeholders and are not decoded for
+display. Settings persist locally, separately for the gallery and backup manager.

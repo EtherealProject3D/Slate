@@ -32,6 +32,7 @@ mod restore;
 mod security;
 mod shared;
 mod theme;
+mod vault_ui;
 
 use onboarding::{Flow, Screen};
 
@@ -46,6 +47,7 @@ struct App {
     window: HWND,
     flow: Flow,
     gallery: gallery::Gallery,
+    gallery_view: gallery::ViewPreferences,
     backup: drive::BackupCheck,
     drive_restore: restore::Restore,
     managed_backups: manage::Manage,
@@ -53,6 +55,7 @@ struct App {
     security: security::Preferences,
     last_activity: Instant,
     shared: shared::Shared,
+    vault_ui: vault_ui::VaultUi,
 }
 fn wide(s: &str) -> Zeroizing<Vec<u16>> {
     Zeroizing::new(s.encode_utf16().chain(Some(0)).collect())
@@ -133,7 +136,14 @@ impl App {
                 if screen.is_library()
                     || matches!(
                         screen,
-                        Screen::Settings | Screen::DriveRestore | Screen::DriveManage
+                        Screen::Settings
+                            | Screen::DriveRestore
+                            | Screen::DriveManage
+                            | Screen::VaultOptions
+                            | Screen::VaultPin
+                            | Screen::VaultWaiting
+                            | Screen::VaultDelete
+                            | Screen::DeviceApprove
                     ) =>
             {
                 self.page(
@@ -154,6 +164,8 @@ impl App {
         }
         self.activity();
         match id {
+            80..=81 => self.photo_view_command(id),
+            71..=79 => self.vault_ui_command(id)?,
             12 if self.shared_busy() && self.flow.screen == Screen::Drive => {
                 self.cancel_shared();
                 self.store.resume_sync()?;
@@ -186,7 +198,15 @@ impl App {
             4 if self.flow.screen.is_library()
                 || matches!(
                     self.flow.screen,
-                    Screen::Settings | Screen::DriveRestore | Screen::DriveManage | Screen::Link
+                    Screen::Settings
+                        | Screen::DriveRestore
+                        | Screen::DriveManage
+                        | Screen::VaultOptions
+                        | Screen::VaultPin
+                        | Screen::VaultWaiting
+                        | Screen::VaultDelete
+                        | Screen::DeviceApprove
+                        | Screen::Link
                 ) =>
             {
                 self.lock()
@@ -214,6 +234,7 @@ impl App {
     }
     fn lock_pixels(&mut self) {
         self.cancel_shared();
+        self.vault_ui.clear_private();
         self.store.vault.lock();
         self.end_drag();
         self.gallery.leave_fullscreen(self.window);
@@ -355,6 +376,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     app.render();
                     app.resize_viewer();
                     app.resize_managed_backups();
+                    app.resize_photo_grid();
                     unsafe {
                         InvalidateRect(window, std::ptr::null(), 0);
                     }
@@ -413,6 +435,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     app.poll_drive_restore();
                     app.poll_managed_backups();
                     app.poll_shared();
+                    app.poll_vault_ui();
                     if app.backup.poll() {
                         unsafe {
                             InvalidateRect(window, std::ptr::null(), 0);
@@ -476,7 +499,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     app.end_drag();
                     let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
-                    let result = if app.flow.screen == Screen::DriveManage {
+                    let result = if app.click_photo_view_slider(x, y) {
+                        Ok(())
+                    } else if app.flow.screen == Screen::DriveManage {
                         app.click_managed_backup(x, y)
                     } else if app.gallery.actions_open() {
                         app.activity();
@@ -651,7 +676,14 @@ pub fn run() {
         };
         let security = security::Preferences::load(&root);
         let store = LocalVault::new(&root);
-        let (kind, message) = match store.unlock_kind() {
+        let initial_kind = if store.unlock_kind().ok().flatten() == Some(UnlockKind::Passphrase) {
+            store.unlock_kind()
+        } else if VaultSet::new(&root).has_pin_vault().unwrap_or(false) {
+            Ok(Some(UnlockKind::Pin))
+        } else {
+            store.unlock_kind()
+        };
+        let (kind, message) = match initial_kind {
             Ok(Some(kind)) => (Some(kind), "Unlock Slate to see your photos."),
             Ok(None) => (None, "Set up your private photo vault."),
             Err(_) => (
@@ -687,19 +719,21 @@ pub fn run() {
         text(status, message);
         let app = Box::new(RefCell::new(App {
             store,
-            root,
+            root: root.clone(),
             status,
             title,
             body_font,
             window,
             flow,
             gallery: gallery::Gallery::default(),
+            gallery_view: gallery::ViewPreferences::load(&root),
             backup: drive::BackupCheck::default(),
             drive_restore: restore::Restore::default(),
             managed_backups: manage::Manage::default(),
             was_unlocked: false,
             security,
             shared: shared::Shared::default(),
+            vault_ui: vault_ui::VaultUi::default(),
             last_activity: Instant::now(),
         }));
         app.borrow().render();

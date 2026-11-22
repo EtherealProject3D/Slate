@@ -15,6 +15,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 static STORE: OnceLock<Mutex<Option<(PathBuf, LocalVault)>>> = OnceLock::new();
+static CONNECT: OnceLock<Mutex<Vec<slate_core::device_connect::ApprovalJoin>>> = OnceLock::new();
 static LINK: OnceLock<Mutex<Option<Link>>> = OnceLock::new();
 enum Link {
     Offer(PairingOffer),
@@ -22,6 +23,11 @@ enum Link {
 }
 
 fn close_session() {
+    if let Some(connect) = CONNECT.get()
+        && let Ok(mut state) = connect.lock()
+    {
+        state.clear();
+    }
     if let Some(lock) = STORE.get() {
         // A panic may poison the mutex. Recover its guard to clear keys anyway;
         // subsequent commands still fail closed on the poisoned store.
@@ -139,6 +145,11 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                     local.read(&id)?.bytes.to_vec()
                 }
                 6 => {
+                    CONNECT
+                        .get_or_init(|| Mutex::new(Vec::new()))
+                        .lock()
+                        .map_err(|_| VaultError::Locked)?
+                        .clear();
                     local.vault.lock();
                     *LINK
                         .get_or_init(|| Mutex::new(None))
@@ -148,9 +159,9 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                 }
                 7 => vec![u8::from(local.vault.is_unlocked())],
                 8 => vec![match LocalVault::new(&path).unlock_kind()? {
-                    None => 0,
                     Some(UnlockKind::Passphrase) => 1,
-                    Some(UnlockKind::Pin) => 2,
+                    _ if VaultSet::new(&path).has_pin_vault()? => 2,
+                    _ => 0,
                 }],
                 11 => {
                     let catalog = local.albums()?;
@@ -370,6 +381,96 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                         Err(e) => return Err(e),
                     }
                 }
+                61 => {
+                    let pin = bytes(&env, &pass, 4)?;
+                    let raw: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    if raw.len() > 8 * 65 {
+                        return Err(VaultError::InvalidFormat);
+                    }
+                    let mut state = CONNECT
+                        .get_or_init(|| Mutex::new(Vec::new()))
+                        .lock()
+                        .map_err(|_| VaultError::Locked)?;
+                    state.clear();
+                    let mut output = String::new();
+                    for descriptor in raw.lines() {
+                        let descriptor = parse_descriptor(descriptor)?;
+                        let join =
+                            slate_core::device_connect::ApprovalJoin::new(&descriptor, &pin)?;
+                        writeln!(
+                            output,
+                            "{} {} {} {}",
+                            join.host_id(),
+                            join.id(),
+                            join.confirmation_code()?,
+                            slate_core::hex(join.request())
+                        )
+                        .map_err(|_| VaultError::InvalidFormat)?;
+                        state.push(join);
+                    }
+                    if state.is_empty() {
+                        return Err(VaultError::InvalidFormat);
+                    }
+                    output.into_bytes()
+                }
+                62 => {
+                    let selector: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    let factor = bytes(&env, &device, 32)?;
+                    let factor = factor
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| VaultError::InvalidFormat)?;
+                    let approval = bytes(&env, &data, 1024)?;
+                    let mut state = CONNECT
+                        .get_or_init(|| Mutex::new(Vec::new()))
+                        .lock()
+                        .map_err(|_| VaultError::Locked)?;
+                    let index = state
+                        .iter()
+                        .position(|j| format!("{} {}", j.host_id(), j.id()) == selector)
+                        .ok_or(VaultError::InvalidFormat)?;
+                    let join = state.remove(index);
+                    match join.accept(&VaultSet::new(&path), &approval, factor) {
+                        Ok((paired, parent)) => {
+                            *local = paired;
+                            state.clear();
+                            parent.into_bytes()
+                        }
+                        Err(VaultError::DuplicatePin) => b"PIN_CONFLICT".to_vec(),
+                        Err(error) => return Err(error),
+                    }
+                }
+                63 => {
+                    CONNECT
+                        .get_or_init(|| Mutex::new(Vec::new()))
+                        .lock()
+                        .map_err(|_| VaultError::Locked)?
+                        .clear();
+                    Vec::new()
+                }
+                68 => {
+                    let active = local.vault.is_unlocked();
+                    if active {
+                        local.vault.touch();
+                    }
+                    vec![u8::from(active)]
+                }
+                64 => {
+                    CONNECT
+                        .get_or_init(|| Mutex::new(Vec::new()))
+                        .lock()
+                        .map_err(|_| VaultError::Locked)?
+                        .clear();
+                    VaultSet::new(&path).remove_current(local)?;
+                    *local = LocalVault::new(&path);
+                    Vec::new()
+                }
                 _ => return Err(VaultError::InvalidFormat),
             };
             Ok(Zeroizing::new(output))
@@ -407,4 +508,19 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
             std::ptr::null_mut()
         }
     }
+}
+
+fn parse_descriptor(raw: &str) -> slate_core::Result<[u8; 32]> {
+    if raw.len() != 64 {
+        return Err(VaultError::InvalidFormat);
+    }
+    let mut bytes = [0; 32];
+    for (byte, pair) in bytes.iter_mut().zip(raw.as_bytes().as_chunks::<2>().0) {
+        *byte = u8::from_str_radix(
+            std::str::from_utf8(pair).map_err(|_| VaultError::InvalidFormat)?,
+            16,
+        )
+        .map_err(|_| VaultError::InvalidFormat)?;
+    }
+    Ok(bytes)
 }

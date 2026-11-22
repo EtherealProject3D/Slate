@@ -5,7 +5,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -296,9 +296,11 @@ fn callback(stream: &mut TcpStream, state: &str) -> Option<DriveResult<Zeroizing
     result
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Token {
     access_token: String,
+    #[serde(default = "token_lifetime")]
+    expires_in: u64,
     #[serde(default)]
     scope: String,
     #[serde(default)]
@@ -319,14 +321,14 @@ struct About {
     user: Account,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Account {
     email_address: String,
     permission_id: String,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct Folder {
     id: String,
     name: String,
@@ -341,7 +343,59 @@ struct Folders {
     incomplete_search: bool,
 }
 
+fn token_lifetime() -> u64 {
+    3600
+}
+struct CachedSession {
+    session: Pending,
+    expires: Instant,
+}
+static CONNECTION_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLock::new();
+fn cached_session(root: &Path, account: &str, folder: &str) -> Option<Pending> {
+    let mut cache = CONNECTION_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()?;
+    let entry = cache.get(root)?;
+    if entry.expires <= Instant::now()
+        || entry.session.user.permission_id != account
+        || entry.session.folder.as_ref().is_none_or(|f| f.id != folder)
+    {
+        cache.remove(root);
+        return None;
+    }
+    Some(entry.session.clone())
+}
+fn cache_session(root: &Path, session: &Pending) {
+    if let Ok(mut cache) = CONNECTION_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        if cache.len() >= 8 {
+            cache.clear();
+        }
+        cache.insert(
+            root.to_owned(),
+            CachedSession {
+                session: session.clone(),
+                expires: Instant::now()
+                    + Duration::from_secs(session.token.expires_in.saturating_sub(60).min(3300)),
+            },
+        );
+    }
+}
+fn clear_connection_cache() {
+    if let Some(cache) = CONNECTION_CACHE.get()
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.clear();
+    }
+}
+
 fn request_error(error: ureq::Error) -> &'static str {
+    if matches!(error, ureq::Error::StatusCode(401)) {
+        clear_connection_cache();
+    }
     match error {
         ureq::Error::StatusCode(401) => {
             "Google Drive access expired. Reconnect Google Drive and try again."
@@ -481,13 +535,18 @@ pub(super) fn refresh(root: &Path, client: Client) -> DriveResult<Pending> {
         ("grant_type", "refresh_token"),
         ("refresh_token", &saved.token),
     ]));
-    let token: Token = decode(
-        agent
-            .post(TOKEN)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .send(form.as_str()),
-    )
-    .map_err(|_| "Google authorization expired or was revoked. Reconnect Google Drive.")?;
+    let response = agent
+        .post(TOKEN)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(form.as_str());
+    let response = match response {
+        Err(ureq::Error::StatusCode(400 | 401)) => {
+            return Err("Google authorization expired or was revoked. Sign in to Google again.");
+        }
+        Err(error) => return Err(request_error(error)),
+        Ok(response) => response,
+    };
+    let token: Token = decode(Ok(response))?;
     if token.access_token.is_empty() {
         return Err("Google returned an empty access token. Reconnect Google Drive.");
     }
@@ -510,6 +569,7 @@ pub(super) fn refresh(root: &Path, client: Client) -> DriveResult<Pending> {
     })
 }
 
+#[derive(Clone)]
 pub(super) struct Pending {
     agent: Agent,
     token: Token,
@@ -537,6 +597,7 @@ impl Pending {
         root: &Path,
         objects: &[(String, Vec<u8>)],
     ) -> DriveResult<String> {
+        clear_connection_cache();
         if find_folder(&self.agent, &self.token)? != self.folder {
             return Err("The Drive destination changed. Connect again to review it.");
         }
@@ -919,6 +980,24 @@ pub(super) struct SavedDrive {
 }
 
 impl SavedDrive {
+    pub(super) fn check_connection(&self) -> DriveResult<()> {
+        let about: About = decode(
+            self.session
+                .agent
+                .get(format!("{DRIVE}/about"))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .query("fields", "user(emailAddress,permissionId)")
+                .call(),
+        )?;
+        if about.user.permission_id != self.session.user.permission_id {
+            return Err("The Google account changed. Sign in again.");
+        }
+        Ok(())
+    }
+
     pub(super) fn scope(&mut self, namespace: &str) -> DriveResult<()> {
         if namespace.len() != 64 || !namespace.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(REQUEST_FAILED);
@@ -1113,7 +1192,17 @@ impl SavedDrive {
         };
         let client =
             Client::load_saved(root)?.ok_or("Reconnect Google Drive to access your backups.")?;
-        let session = refresh(root, client)?;
+        let cached = cached_session(
+            root,
+            &destination.account.permission_id,
+            &destination.folder.id,
+        );
+        let fresh = cached.is_none();
+        let session = if let Some(cached) = cached {
+            cached
+        } else {
+            refresh(root, client)?
+        };
         if session.user.permission_id != destination.account.permission_id
             || session
                 .folder
@@ -1124,6 +1213,9 @@ impl SavedDrive {
             return Err(
                 "The saved Drive destination changed. Review the connection and try again.",
             );
+        }
+        if fresh {
+            cache_session(root, &session);
         }
         Ok(Some(Self {
             session,
@@ -1356,6 +1448,36 @@ fn backup_status(root: &Path, id: &str, checksum: Option<&str>) -> BackupStatus 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_google_access_is_bound_to_account_folder_and_expiration() {
+        let root = Path::new("synthetic-connection-cache");
+        let mut session = Pending {
+            agent: Agent::new_with_defaults(),
+            token: Token {
+                access_token: "synthetic-token".into(),
+                expires_in: 3600,
+                scope: SCOPE.into(),
+                refresh_token: None,
+            },
+            user: Account {
+                email_address: "fixture@example.test".into(),
+                permission_id: "account-a".into(),
+            },
+            folder: Some(Folder {
+                id: "folder-a".into(),
+                name: FOLDER.into(),
+            }),
+        };
+        cache_session(root, &session);
+        assert!(cached_session(root, "account-a", "folder-a").is_some());
+        assert!(cached_session(root, "account-b", "folder-a").is_none());
+        cache_session(root, &session);
+        assert!(cached_session(root, "account-a", "folder-b").is_none());
+        session.token.expires_in = 0;
+        cache_session(root, &session);
+        assert!(cached_session(root, "account-a", "folder-a").is_none());
+    }
 
     #[test]
     fn backup_scan_accepts_subfolders_and_skips_non_binary_items() {

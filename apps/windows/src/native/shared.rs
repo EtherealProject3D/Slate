@@ -21,6 +21,7 @@ pub(super) struct Shared {
     code: Option<String>,
     pending: Option<Reply>,
     sync: Option<SyncJob>,
+    pub(super) setup_store: Option<LocalVault>,
     next_poll: Instant,
     namespace: Option<String>,
     label: String,
@@ -39,6 +40,7 @@ impl Default for Shared {
             code: None,
             pending: None,
             sync: None,
+            setup_store: None,
             next_poll: Instant::now(),
             namespace: None,
             label: String::new(),
@@ -57,6 +59,7 @@ struct SyncJob {
     done: Reply,
     canceled: Arc<AtomicBool>,
     direction: Transfer,
+    namespace: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -132,11 +135,24 @@ fn transfer(
     send: &mpsc::Sender<SyncCall>,
     canceled: &AtomicBool,
     direction: Transfer,
+    approval: Option<(String, Vec<u8>)>,
+    parent: String,
 ) -> CloudResult<Vec<u8>> {
     let upload = matches!(direction, Transfer::Upload);
     progress(send, canceled, "Connecting to Google Drive…".into())?;
     let mut drive =
         drive::SavedDrive::connect(root)?.ok_or("Connect Google Drive before syncing.")?;
+    if !parent.is_empty() && drive.folder_id() != parent {
+        drive.use_folder(root, &parent)?;
+    }
+    if let Some((name, packet)) = &approval
+        && drive
+            .records(name, true)?
+            .iter()
+            .all(|file| file.name != *name)
+    {
+        drive.put_record(name, packet, true)?;
+    }
     let vault =
         String::from_utf8(ask(send, canceled, 33, "", vec![])?).map_err(|_| "Invalid vault ID.")?;
     let prefix = format!("slate-sync-{vault}-change-");
@@ -276,6 +292,13 @@ fn transfer(
     }
     if !upload {
         ask(send, canceled, 39, "", vec![])?;
+    }
+    if let Some((name, _)) = approval {
+        drive.put_record(
+            &name.replacen("slate-approval-", "slate-ready-", 1),
+            b"complete",
+            true,
+        )?;
     }
     Ok(Vec::new())
 }
@@ -562,21 +585,21 @@ impl App {
                         text(self.status, &call.name);
                         Ok(Vec::new())
                     } else {
-                        self.store
+                        let store = self.shared.setup_store.as_mut().unwrap_or(&mut self.store);
+                        store.vault.touch();
+                        store
                             .replication_command(call.op, &call.name, &call.bytes)
-                            .map_err(
-                                |_| "Could not authenticate or apply the shared vault changes.",
-                            )
+                            .map_err(|_| "Could not authenticate or apply the vault changes.")
                     }
                 } else {
-                    Err("Unlock Slate to sync.")
+                    Err("Unlock Slate to transfer backups.")
                 };
                 let _ = call.reply.send(result);
             }
             if let Ok(result) = job.done.try_recv() {
                 let direction = job.direction;
                 if result.is_ok()
-                    && let Some(namespace) = &self.shared.namespace
+                    && let Some(namespace) = &job.namespace
                 {
                     let seconds = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -595,6 +618,7 @@ impl App {
                     );
                 }
                 self.shared.sync = None;
+                let device_setup = self.shared.setup_store.take().is_some();
                 if result.is_err() && self.was_unlocked && self.store.resume_sync().is_err() {
                     self.lock();
                     return;
@@ -602,6 +626,9 @@ impl App {
                 let message = result.map_or_else(
                     |error| error.to_owned(),
                     |_| {
+                        if device_setup {
+                            return "New device approved. Its vault backup is ready.".into();
+                        }
                         match direction {
                             Transfer::Upload => "Library backup uploaded.",
                             Transfer::Download => "Library synced from backup.",
@@ -728,6 +755,13 @@ impl App {
     }
 
     pub(super) fn start_shared_transfer(&mut self, direction: Transfer) {
+        self.start_shared_transfer_for_device(direction, None);
+    }
+    pub(super) fn start_shared_transfer_for_device(
+        &mut self,
+        direction: Transfer,
+        approval: Option<(String, Vec<u8>)>,
+    ) {
         if self.shared.sync.is_some() || self.shared.pending.is_some() || !self.was_unlocked {
             return;
         }
@@ -741,10 +775,19 @@ impl App {
         let cancel = Arc::clone(&canceled);
         self.refresh_vault_identity();
         let root = self.root.clone();
+        let parent = self.vault_ui.parent.clone();
         thread::spawn(move || {
-            let _ = send.send(transfer(&root, &calls, &cancel, direction));
+            let _ = send.send(transfer(
+                &root, &calls, &cancel, direction, approval, parent,
+            ));
         });
+        let namespace = if let Some(store) = &mut self.shared.setup_store {
+            store.cloud_namespace().ok()
+        } else {
+            self.store.cloud_namespace().ok()
+        };
         self.shared.sync = Some(SyncJob {
+            namespace,
             calls: receive,
             done,
             canceled,
