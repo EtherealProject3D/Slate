@@ -341,8 +341,34 @@ struct Folders {
     incomplete_search: bool,
 }
 
+fn request_error(error: ureq::Error) -> &'static str {
+    match error {
+        ureq::Error::StatusCode(401) => {
+            "Google Drive access expired. Reconnect Google Drive and try again."
+        }
+        ureq::Error::StatusCode(403) => {
+            "Google Drive denied access. Check the selected account, file permissions, or available storage."
+        }
+        ureq::Error::StatusCode(404) => {
+            "The selected Drive folder or backup is unavailable. Reconnect or refresh the backup list."
+        }
+        ureq::Error::StatusCode(429) => {
+            "Google Drive is limiting requests. Wait a moment and try again."
+        }
+        ureq::Error::StatusCode(400) => {
+            "Google Drive rejected a request (HTTP 400). Please report which Slate action failed."
+        }
+        _ => "Could not reach Google Drive. Check your connection and try again.",
+    }
+}
 fn decode<T: DeserializeOwned>(response: Result<Response<Body>, ureq::Error>) -> DriveResult<T> {
-    let mut response = response.map_err(|_| REQUEST_FAILED)?;
+    decode_limited(response, 64 * 1024)
+}
+fn decode_limited<T: DeserializeOwned>(
+    response: Result<Response<Body>, ureq::Error>,
+    limit: u64,
+) -> DriveResult<T> {
+    let mut response = response.map_err(request_error)?;
     if !response.status().is_success() {
         return Err(REQUEST_FAILED);
     }
@@ -350,11 +376,15 @@ fn decode<T: DeserializeOwned>(response: Result<Response<Body>, ureq::Error>) ->
         response
             .body_mut()
             .with_config()
-            .limit(64 * 1024)
+            .limit(limit)
             .read_to_vec()
-            .map_err(|_| REQUEST_FAILED)?,
+            .map_err(
+                |_| "Google Drive returned incomplete or oversized file details. Try again.",
+            )?,
     );
-    serde_json::from_slice(&bytes).map_err(|_| REQUEST_FAILED)
+    serde_json::from_slice(&bytes).map_err(
+        |_| "Slate could not read the Drive file details. Please report which action failed.",
+    )
 }
 
 fn find_folder(agent: &Agent, token: &Token) -> DriveResult<Option<Folder>> {
@@ -863,8 +893,15 @@ fn check_backups(
 pub(super) struct SyncFile {
     pub(super) id: String,
     pub(super) name: String,
-    #[serde(rename = "md5Checksum")]
+    #[serde(rename = "md5Checksum", default)]
     md5_checksum: String,
+}
+
+fn sync_file_candidate(file: &SyncFile, prefix: &str) -> bool {
+    valid_drive_id(&file.id)
+        && file.name.starts_with(prefix)
+        && file.md5_checksum.len() == 32
+        && file.md5_checksum.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 #[derive(Deserialize)]
@@ -942,7 +979,7 @@ impl SavedDrive {
             if let Some(token) = &page_token {
                 request = request.query("pageToken", token);
             }
-            let response: SyncFiles = decode(request.call())?;
+            let response: SyncFiles = decode_limited(request.call(), 2 * 1024 * 1024)?;
             if response.incomplete_search {
                 return Err(REQUEST_FAILED);
             }
@@ -950,7 +987,7 @@ impl SavedDrive {
                 response
                     .files
                     .into_iter()
-                    .filter(|file| file.name.starts_with(prefix)),
+                    .filter(|file| sync_file_candidate(file, prefix)),
             );
             if files.len() > 100_000 {
                 return Err(REQUEST_FAILED);
@@ -1319,6 +1356,36 @@ fn backup_status(root: &Path, id: &str, checksum: Option<&str>) -> BackupStatus 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_scan_accepts_subfolders_and_skips_non_binary_items() {
+        let fixture = serde_json::json!({"files":[
+            {"id":"folder-1","name":"opaque-vault-folder"},
+            {"id":"cloud-doc","name":"Notes"},
+            {"id":"photo-1","name":"0123456789abcdef0123456789abcdef.vobj","md5Checksum":"0123456789abcdef0123456789abcdef"}
+        ]});
+        let page: SyncFiles = serde_json::from_value(fixture).unwrap();
+        let files: Vec<_> = page
+            .files
+            .into_iter()
+            .filter(|f| sync_file_candidate(f, ""))
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id, "photo-1");
+    }
+
+    #[test]
+    fn large_backup_inventory_is_read_with_a_bounded_metadata_limit() {
+        let files: Vec<_> = (0..1000).map(|n| serde_json::json!({"id":format!("photo-{n}"),"name":format!("{n:032x}.vobj"),"md5Checksum":"0123456789abcdef0123456789abcdef"})).collect();
+        let raw = serde_json::to_vec(&serde_json::json!({"files":files})).unwrap();
+        assert!(raw.len() > 64 * 1024);
+        let response = Response::builder()
+            .status(200)
+            .body(Body::builder().data(raw))
+            .unwrap();
+        let page: SyncFiles = decode_limited(Ok(response), 2 * 1024 * 1024).unwrap();
+        assert_eq!(page.files.len(), 1000);
+    }
 
     #[test]
     fn callback_rejects_wrong_state_path_and_duplicates() {
