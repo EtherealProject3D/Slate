@@ -1567,6 +1567,7 @@ class MainActivity : ComponentActivity() {
                     native(68)
                     runOnUiThread { if (token == epoch.get()) { lastTouch = SystemClock.elapsedRealtime(); status = "Scanning photo ${index+1} of ${photos.size}…" } }
                 }
+                val ignored = native(76).toString(Charsets.UTF_8).lines().toSet()
                 val pairs = mutableListOf<DuplicateCandidate>()
                 pairs@ for ((row,a) in fingerprints.withIndex()) for (column in row+1 until fingerprints.size) {
                     val b = fingerprints[column]
@@ -1574,7 +1575,7 @@ class MainActivity : ComponentActivity() {
                     val exact = a.exact == b.exact
                     val x = a.width.toLong()*b.height; val y = b.width.toLong()*a.height
                     val similar = x > 0 && y > 0 && kotlin.math.abs(x-y) <= maxOf(x,y)/20 && java.lang.Long.bitCount(a.hash xor b.hash) <= 5 && a.color.zip(b.color).all { (a,b) -> kotlin.math.abs(a-b) <= 24 }
-                    if ((exact || similar) && native(75,name=a.id,data=b.id.toByteArray()).firstOrNull() != 1.toByte()) pairs.add(DuplicateCandidate(a.id,b.id,exact))
+                    if ((exact || similar) && "${minOf(a.id,b.id)}:${maxOf(a.id,b.id)}" !in ignored) pairs.add(DuplicateCandidate(a.id,b.id,exact))
                     if (pairs.size >= 10000) break@pairs
                 }
                 pairs.sortedBy { !it.exact }

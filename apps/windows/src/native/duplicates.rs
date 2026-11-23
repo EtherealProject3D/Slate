@@ -12,6 +12,9 @@ pub(super) struct Review {
     skipped: usize,
 }
 impl App {
+    pub(super) fn duplicate_action_enabled(&self, id: usize) -> bool {
+        !(85..=88).contains(&id) || (!self.duplicates.scanning && !self.duplicates.pairs.is_empty())
+    }
     pub(super) fn duplicate_command(&mut self, id: usize) -> Result<()> {
         if id == 84 {
             self.duplicates = Review::default();
@@ -164,9 +167,9 @@ impl App {
                 dc,
                 layout::rect(
                     24 + (width + 24) * index as i32,
-                    126,
+                    160,
                     width,
-                    (area.bottom - 240).max(80),
+                    (area.bottom - 274).max(80),
                 ),
                 1.0,
                 (0, 0),
@@ -175,7 +178,7 @@ impl App {
         theme::caption(
             dc,
             layout::rect(24, area.bottom - 102, area.right - 48, 24),
-            "Not duplicates remembers this pair across devices. Trash actions are recoverable. Next leaves both unchanged.",
+            "Not duplicates is remembered. Trash is recoverable. Next keeps both.",
         );
     }
 }

@@ -71,11 +71,16 @@ impl Picture {
     }
     fn decode_rotated(photo: slate_core::Photo, limit: u32, turns: u8) -> Result<Self> {
         let image = decode(&photo.bytes)?;
-        let image = match turns {
-            1 => image.rotate90(),
-            2 => image.rotate180(),
-            3 => image.rotate270(),
-            _ => image,
+        let image = if turns == 0 {
+            image
+        } else {
+            let rotated = match turns {
+                1 => image.rotate90(),
+                2 => image.rotate180(),
+                _ => image.rotate270(),
+            };
+            let _wipe = Zeroizing::new(image.into_bytes());
+            rotated
         };
         let original = (image.width(), image.height());
         let scaled = if original.0.max(original.1) > limit {

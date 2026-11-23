@@ -116,6 +116,7 @@ class VaultIntegrationTest {
             assertTrue(order.indexOf(orderedId) < order.indexOf(backedUpId))
             call(fresh, 73, name = backedUpId, data = orderedId.toByteArray())
             assertArrayEquals(byteArrayOf(1), call(fresh, 75, name = orderedId, data = backedUpId.toByteArray()))
+            assertTrue(call(fresh, 76).toString(Charsets.UTF_8).contains("${minOf(orderedId,backedUpId)}:${maxOf(orderedId,backedUpId)}"))
             call(fresh, 70, name = backedUpId, data = byteArrayOf(0))
             call(fresh, 17, name = orderedId)
             call(fresh, 19, name = orderedId)

@@ -37,6 +37,9 @@ impl AlbumCatalog {
                 .then_with(|| a.cmp(b))
         });
     }
+    pub fn ignored_pair_ids(&self) -> impl Iterator<Item = &str> {
+        self.ignored_pairs.iter().map(String::as_str)
+    }
     pub fn pair_ignored(&self, a: &str, b: &str) -> bool {
         let (a, b) = if a < b { (a, b) } else { (b, a) };
         self.ignored_pairs.contains(&format!("{a}:{b}"))

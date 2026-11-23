@@ -561,11 +561,11 @@ fn publish_new(temp: &Path, path: &Path) -> std::io::Result<()> {
 /// access conflicts; never remove the destination to make a rename succeed.
 fn replace_metadata_file(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
-    for attempt in 0..6 {
+    for attempt in 0..8 {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
             Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
-                std::thread::sleep(std::time::Duration::from_millis(5 << attempt));
+                std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
             }
             Err(error) => return Err(error),
         }

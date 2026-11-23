@@ -661,7 +661,15 @@ pub fn run() {
         }
         theme::style_caption(window);
         // Debug-only synthetic vault for UI testing. Screenshots are allowed.
-        let smoke = cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-test");
+        let smoke = cfg!(debug_assertions)
+            && (std::env::args().any(|a| a == "--smoke-test")
+                || std::env::current_exe()
+                    .ok()
+                    .and_then(|p| {
+                        p.file_stem()
+                            .map(|s| s.to_string_lossy().eq_ignore_ascii_case("SlateSmoke"))
+                    })
+                    .unwrap_or(false));
         let control = |kind: &str,
                        label: &str,
                        style: u32,
@@ -768,6 +776,39 @@ pub fn run() {
             vault_ui: vault_ui::VaultUi::default(),
             last_activity: Instant::now(),
         }));
+        #[cfg(debug_assertions)]
+        if smoke {
+            let mut app = app.borrow_mut();
+            let fixture = (|| -> Result<()> {
+                fs::create_dir_all(&root)?;
+                let factor = app.device(true, false)?;
+                let (store, _) = VaultSet::new(&root).create_pin(b"1234", &factor)?;
+                app.store = store;
+                for (name, color) in [
+                    ("Blue original", [35, 100, 170]),
+                    ("Blue copy", [35, 100, 170]),
+                    ("Amber original", [190, 110, 35]),
+                ] {
+                    let image = image::RgbImage::from_fn(640, 480, |x, y| {
+                        image::Rgb(if x < 180 && y < 160 {
+                            [230, 230, 230]
+                        } else {
+                            color
+                        })
+                    });
+                    let mut output = Cursor::new(Vec::new());
+                    image
+                        .write_to(&mut output, image::ImageFormat::Png)
+                        .map_err(|_| VaultError::InvalidFormat)?;
+                    app.store.import(name, &output.into_inner())?;
+                }
+                app.was_unlocked = true;
+                app.open_library("Synthetic UI test. No personal vaults are open.")
+            })();
+            if let Err(error) = fixture {
+                text(status, &format!("Synthetic setup failed: {error}"));
+            }
+        }
         app.borrow().render();
         let pointer = Box::into_raw(app);
         SetWindowLongPtrW(window, GWLP_USERDATA, pointer as isize);

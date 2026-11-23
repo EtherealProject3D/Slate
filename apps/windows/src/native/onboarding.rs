@@ -598,8 +598,8 @@ impl App {
             self.flow.buttons[25],
             match screen {
                 MovePhotos => "Cancel",
-                Viewer if self.gallery.photo_screen() == Trash => "← Back to Trash",
-                _ => "← Back to album",
+                Viewer if self.gallery.photo_screen() == Trash => "← Trash",
+                _ => "← Photos",
             },
         );
         text(
@@ -663,6 +663,11 @@ impl App {
                 (
                     RECT::default(),
                     layout::rect(area.right / 2 - 60, 18, 120, 24),
+                )
+            } else if screen == Duplicates {
+                (
+                    layout::rect(24, 24, area.right - 48, 36),
+                    layout::rect(24, 66, area.right - 48, 40),
                 )
             } else if screen == Drive {
                 (
@@ -868,6 +873,7 @@ impl App {
                 let button = self.flow.buttons[id - 1];
                 let enabled = self.shared_control_enabled(id)
                     && self.vault_ui_enabled(id)
+                    && self.duplicate_action_enabled(id)
                     && self.manage_enabled(id)
                     && match id {
                         20 => current_page > 0,
@@ -956,9 +962,11 @@ impl App {
         } else if screen.sidebar() {
             theme::paint_background(dc, dirty, None);
             theme::rail(dc, area);
-        } else if screen == Screen::Viewer {
+        } else if matches!(screen, Screen::Viewer | Screen::Duplicates) {
             theme::paint_background(dc, dirty, None);
-            theme::viewer_bar(dc, area);
+            if screen == Screen::Viewer {
+                theme::viewer_bar(dc, area);
+            }
         } else {
             theme::paint_background(dc, dirty, Some(layout::rect(12, 12, area.right - 24, 312)));
         }
@@ -1519,8 +1527,8 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
     }
     if screen == Screen::Duplicates {
         return match id {
-            89 => rect(24, 76, 160, 36),
-            4 => rect(area.right - 100, 76, 76, 36),
+            89 => rect(24, 112, 160, 36),
+            4 => rect(area.right - 150, 112, 126, 36),
             85 => rect(24, area.bottom - 58, 170, 36),
             86 => rect(206, area.bottom - 58, 130, 36),
             87 => rect(348, area.bottom - 58, 130, 36),

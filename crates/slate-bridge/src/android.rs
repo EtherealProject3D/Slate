@@ -431,6 +431,14 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                     catalog.sort_photos(&mut ids, scope == "all");
                     ids.join("\n").into_bytes()
                 }
+                76 => {
+                    let catalog = local.albums()?;
+                    catalog
+                        .ignored_pair_ids()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .into_bytes()
+                }
                 75 => {
                     let a: String = env
                         .get_string(&name)
