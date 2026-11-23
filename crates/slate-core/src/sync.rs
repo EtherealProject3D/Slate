@@ -29,6 +29,8 @@ pub enum LibraryChange {
     Photo { id: String, state: PhotoState },
     Album { id: String, name: Option<String> },
     Assignment { id: String, album: Option<String> },
+    Presentation { id: String, field: u8, value: i64 },
+    IgnorePair { first: String, second: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -44,6 +46,12 @@ impl SyncRecord {
         }
         let valid = match &self.change {
             LibraryChange::Photo { id, .. } => valid_id(id),
+            LibraryChange::Presentation { id, field, value } => {
+                valid_id(id) && *field < 3 && (*field != 0 || (0..4).contains(value))
+            }
+            LibraryChange::IgnorePair { first, second } => {
+                valid_id(first) && valid_id(second) && first < second
+            }
             LibraryChange::Album { id, name } => {
                 valid_id(id)
                     && name.as_ref().is_none_or(|value| {
@@ -111,6 +119,8 @@ struct Entry<T> {
 #[derive(Default)]
 pub struct SyncIndex {
     clock: u64,
+    presentations: BTreeMap<(String, u8), Entry<i64>>,
+    ignored: std::collections::BTreeSet<String>,
     photos: BTreeMap<String, Entry<PhotoState>>,
     albums: BTreeMap<String, Entry<Option<String>>>,
     assignments: BTreeMap<String, Entry<Option<String>>>,
@@ -150,12 +160,37 @@ impl SyncIndex {
                 }
                 _ => assign(&mut self.photos, id, revision, state),
             },
+            LibraryChange::Presentation { id, field, value } => {
+                let key = (id, field);
+                if self
+                    .presentations
+                    .get(&key)
+                    .is_none_or(|entry| revision > entry.revision)
+                {
+                    self.presentations.insert(key, Entry { revision, value });
+                }
+            }
+            LibraryChange::IgnorePair { first, second } => {
+                self.ignored.insert(format!("{first}:{second}"));
+            }
             LibraryChange::Album { id, name } => assign(&mut self.albums, id, revision, name),
             LibraryChange::Assignment { id, album } => {
                 assign(&mut self.assignments, id, revision, album)
             }
         }
         Ok(())
+    }
+
+    pub fn presentations(&self) -> BTreeMap<String, [i64; 3]> {
+        let mut result = BTreeMap::new();
+        for ((id, field), entry) in &self.presentations {
+            result.entry(id.clone()).or_insert([0, i64::MAX, i64::MAX])[*field as usize] =
+                entry.value;
+        }
+        result
+    }
+    pub fn ignored_pairs(&self) -> std::collections::BTreeSet<String> {
+        self.ignored.clone()
     }
 
     pub fn photo_state(&self, id: &str) -> Option<PhotoState> {

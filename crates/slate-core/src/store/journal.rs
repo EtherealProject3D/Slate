@@ -12,6 +12,10 @@ const SNAPSHOT_DOMAIN: &[u8] = b"slate-local-sync-snapshot-v1";
 #[derive(Default, Serialize, Deserialize)]
 struct Snapshot {
     photos: BTreeMap<String, PhotoState>,
+    #[serde(default)]
+    presentation: BTreeMap<String, [i64; 3]>,
+    #[serde(default)]
+    ignored_pairs: std::collections::BTreeSet<String>,
     albums: BTreeMap<String, String>,
     assignments: BTreeMap<String, String>,
 }
@@ -79,6 +83,30 @@ impl LocalVault {
                 id: id.clone(),
                 name: None,
             });
+        }
+        for (id, value) in &after.presentation {
+            let previous = before
+                .presentation
+                .get(id)
+                .copied()
+                .unwrap_or([0, i64::MAX, i64::MAX]);
+            for field in 0..3 {
+                if previous[field] != value[field] {
+                    changes.push(LibraryChange::Presentation {
+                        id: id.clone(),
+                        field: field as u8,
+                        value: value[field],
+                    });
+                }
+            }
+        }
+        for pair in after.ignored_pairs.difference(&before.ignored_pairs) {
+            if let Some((first, second)) = pair.split_once(':') {
+                changes.push(LibraryChange::IgnorePair {
+                    first: first.into(),
+                    second: second.into(),
+                });
+            }
         }
         self.append_sync_changes(self.sync_device()?, changes)?;
         self.write_snapshot(&after)
@@ -152,7 +180,11 @@ impl LocalVault {
 
     fn local_snapshot(&mut self) -> Result<Snapshot> {
         let catalog = self.albums()?;
-        let mut snapshot = Snapshot::default();
+        let mut snapshot = Snapshot {
+            presentation: catalog.presentation.clone(),
+            ignored_pairs: catalog.ignored_pairs.clone(),
+            ..Snapshot::default()
+        };
         let album_ids: Vec<_> = catalog
             .names()
             .iter()
@@ -206,7 +238,7 @@ impl LocalVault {
         )?;
         let temporary = self.root.join(format!("{}.partial", hex(&random::<16>()?)));
         write_new(&temporary, &blob)?;
-        fs::rename(temporary, self.root.join(SNAPSHOT))?;
+        replace_metadata_file(&temporary, &self.root.join(SNAPSHOT))?;
         Ok(())
     }
     /// Append an encrypted, immutable change before it is sent to the relay.

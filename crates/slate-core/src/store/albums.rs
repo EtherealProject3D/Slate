@@ -7,17 +7,40 @@ use super::*;
 use crate::sync::SyncIndex;
 
 const CATALOG: &str = "albums.vcat";
-const MAX_CATALOG: usize = 1024 * 1024;
+const MAX_CATALOG: usize = 4 * 1024 * 1024;
 const MAX_ALBUMS: usize = 128;
 
 #[derive(Default, Deserialize, Serialize, zeroize::ZeroizeOnDrop)]
 pub struct AlbumCatalog {
     names: Vec<String>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub(crate) presentation: BTreeMap<String, [i64; 3]>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub(crate) ignored_pairs: std::collections::BTreeSet<String>,
     #[zeroize(skip)]
     membership: BTreeMap<String, usize>,
 }
 
 impl AlbumCatalog {
+    pub fn rotation(&self, id: &str) -> u8 {
+        self.presentation.get(id).map_or(0, |v| v[0] as u8)
+    }
+    pub fn sort_photos(&self, ids: &mut [String], all: bool) {
+        let field = if all { 1 } else { 2 };
+        ids.sort_by(|a, b| {
+            self.presentation
+                .get(a)
+                .map_or(i64::MAX, |v| v[field])
+                .cmp(&self.presentation.get(b).map_or(i64::MAX, |v| v[field]))
+                .then_with(|| a.cmp(b))
+        });
+    }
+    pub fn pair_ignored(&self, a: &str, b: &str) -> bool {
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
+        self.ignored_pairs.contains(&format!("{a}:{b}"))
+    }
     pub fn names(&self) -> &[String] {
         &self.names
     }
@@ -67,9 +90,77 @@ impl LocalVault {
             catalog.names.zeroize();
             catalog.names = names;
             catalog.membership = membership;
+            catalog.presentation = index.presentations();
+            catalog.ignored_pairs = index.ignored_pairs();
             Ok(())
         })
     }
+    pub fn rotate_photo(&mut self, id: &str, clockwise: bool) -> Result<()> {
+        if !self
+            .list()?
+            .iter()
+            .chain(self.recently_deleted()?.iter())
+            .any(|item| item == id)
+        {
+            return Err(VaultError::InvalidFormat);
+        }
+        self.update_albums(|catalog| {
+            let value = catalog
+                .presentation
+                .entry(id.into())
+                .or_insert([0, i64::MAX, i64::MAX]);
+            value[0] = (value[0] + if clockwise { 1 } else { 3 }) % 4;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    /// Move within All Photos, or within the photo's current album. Empty target appends.
+    pub fn reorder_photo(&mut self, id: &str, before: &str, all: bool) -> Result<()> {
+        let mut ids = self.list()?;
+        let catalog = self.albums()?;
+        if !ids.iter().any(|item| item == id) {
+            return Err(VaultError::InvalidFormat);
+        }
+        if !all {
+            ids.retain(|item| catalog.album_for(item) == catalog.album_for(id));
+        }
+        catalog.sort_photos(&mut ids, all);
+        if id == before {
+            return Ok(());
+        }
+        ids.retain(|item| item != id);
+        let at = if before.is_empty() {
+            ids.len()
+        } else {
+            ids.iter()
+                .position(|item| item == before)
+                .ok_or(VaultError::InvalidFormat)?
+        };
+        ids.insert(at, id.into());
+        self.update_albums(|catalog| {
+            for (rank, item) in ids.iter().enumerate() {
+                catalog
+                    .presentation
+                    .entry(item.clone())
+                    .or_insert([0, i64::MAX, i64::MAX])[if all { 1 } else { 2 }] = rank as i64;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+    pub fn ignore_duplicate_pair(&mut self, a: &str, b: &str) -> Result<()> {
+        let ids = self.list()?;
+        if a == b || !ids.iter().any(|id| id == a) || !ids.iter().any(|id| id == b) {
+            return Err(VaultError::InvalidFormat);
+        }
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
+        self.update_albums(|catalog| {
+            catalog.ignored_pairs.insert(format!("{a}:{b}"));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn albums(&mut self) -> Result<AlbumCatalog> {
         let session = self.vault.session()?;
         let path = self.root.join(CATALOG);
@@ -81,7 +172,17 @@ impl LocalVault {
         let plain = open(&session.master, &encrypted, &aad)?;
         let catalog: AlbumCatalog =
             serde_json::from_slice(&plain).map_err(|_| VaultError::InvalidFormat)?;
-        if catalog.names.len() > MAX_ALBUMS
+        if catalog.presentation.len() > 10_000
+            || catalog
+                .presentation
+                .iter()
+                .any(|(id, v)| !valid_id(id) || !(0..4).contains(&v[0]))
+            || catalog.ignored_pairs.len() > 10_000
+            || catalog.ignored_pairs.iter().any(|pair| {
+                pair.split_once(':')
+                    .is_none_or(|(a, b)| !valid_id(a) || !valid_id(b) || a >= b)
+            })
+            || catalog.names.len() > MAX_ALBUMS
             || catalog.membership.len() > 10_000
             || catalog
                 .membership
@@ -200,7 +301,7 @@ impl LocalVault {
         }
         let temp = self.root.join(format!("{}.partial", hex(&random::<16>()?)));
         write_new(&temp, &encrypted)?;
-        let result = fs::rename(&temp, self.root.join(CATALOG));
+        let result = replace_metadata_file(&temp, &self.root.join(CATALOG));
         if result.is_err() {
             let _ = fs::remove_file(temp);
         }

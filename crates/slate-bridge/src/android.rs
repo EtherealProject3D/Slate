@@ -381,6 +381,65 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                         Err(e) => return Err(e),
                     }
                 }
+                70 => {
+                    let id: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    let direction = bytes(&env, &data, 1)?;
+                    local.rotate_photo(&id, direction.first() == Some(&1))?;
+                    Vec::new()
+                }
+                71 => {
+                    let catalog = local.albums()?;
+                    let mut output = String::new();
+                    let mut ids = local.list()?;
+                    ids.extend(local.recently_deleted()?);
+                    for id in ids {
+                        output.push_str(&format!("{id}\t{}\n", catalog.rotation(&id)));
+                    }
+                    output.into_bytes()
+                }
+                72 => {
+                    let id: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    let raw = bytes(&env, &data, 100)?;
+                    let text = std::str::from_utf8(&raw).map_err(|_| VaultError::InvalidFormat)?;
+                    let (scope, before) = text.split_once('\n').ok_or(VaultError::InvalidFormat)?;
+                    local.reorder_photo(&id, before, scope == "all")?;
+                    Vec::new()
+                }
+                73 => {
+                    let a: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    let raw = bytes(&env, &data, 32)?;
+                    let b = std::str::from_utf8(&raw).map_err(|_| VaultError::InvalidFormat)?;
+                    local.ignore_duplicate_pair(&a, b)?;
+                    Vec::new()
+                }
+                74 => {
+                    let scope: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    let catalog = local.albums()?;
+                    let mut ids = local.list()?;
+                    catalog.sort_photos(&mut ids, scope == "all");
+                    ids.join("\n").into_bytes()
+                }
+                75 => {
+                    let a: String = env
+                        .get_string(&name)
+                        .map_err(|_| VaultError::InvalidFormat)?
+                        .into();
+                    let raw = bytes(&env, &data, 32)?;
+                    let b = std::str::from_utf8(&raw).map_err(|_| VaultError::InvalidFormat)?;
+                    vec![u8::from(local.albums()?.pair_ignored(&a, b))]
+                }
                 61 => {
                     let pin = bytes(&env, &pass, 4)?;
                     let raw: String = env

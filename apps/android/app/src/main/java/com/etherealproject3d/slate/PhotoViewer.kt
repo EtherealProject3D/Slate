@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +51,7 @@ internal fun PhotoViewer(
     onActions: () -> Unit,
     fullscreen: Boolean,
     onFullscreen: () -> Unit,
+    onRotate: (Boolean) -> Unit = {},
 ) {
     val image = remember(photo) { photo.bitmap.asImageBitmap() }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
@@ -101,6 +103,8 @@ internal fun PhotoViewer(
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!fullscreen) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             OutlinedButton(onClick = onBack, enabled = !busy) { Text("Back to photos") }
+            TextButton(onClick = { onRotate(false) }, enabled = !busy) { Text("↶") }
+            TextButton(onClick = { onRotate(true) }, enabled = !busy) { Text("↷") }
             OutlinedButton(onClick = onActions, enabled = !busy) { Text("Actions") }
         }
         Canvas(

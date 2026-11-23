@@ -270,3 +270,112 @@ fn manual_transfer_of_two_vaults_reflects_moves_without_cross_vault_resurrection
         tablet_b.cloud_namespace().unwrap()
     );
 }
+
+#[test]
+fn rotation_order_and_not_duplicate_decisions_converge_without_rewriting_originals() {
+    use slate_core::device_connect::{ApprovalHost, ApprovalJoin};
+    let root = Root::new();
+    let (mut desktop, _) = VaultSet::new(root.0.join("desktop"))
+        .create_pin(b"2345", &[1; 32])
+        .unwrap();
+    let a = desktop.import("a.jpg", b"same original").unwrap();
+    let b = desktop.import("b.jpg", b"same original").unwrap();
+    let c = desktop.import("c.jpg", b"third original").unwrap();
+    desktop.add_album("Trips").unwrap();
+    desktop
+        .move_to_album(&[a.clone(), b.clone()], Some(0))
+        .unwrap();
+    let host = ApprovalHost::from_device_factor(&[1; 32]);
+    let join = ApprovalJoin::new(&host.descriptor(), b"2345").unwrap();
+    let (_, packet) = host
+        .approve(
+            &VaultSet::new(root.0.join("desktop")),
+            &[1; 32],
+            join.request(),
+            "parent",
+        )
+        .unwrap();
+    let (mut tablet, _) = join
+        .accept(&VaultSet::new(root.0.join("tablet")), &packet, &[2; 32])
+        .unwrap();
+    let mut relay = Relay::default();
+    relay.exchange(&mut desktop);
+    relay.exchange(&mut tablet);
+    let original = desktop.sync_photo(&a).unwrap();
+    desktop.rotate_photo(&a, true).unwrap();
+    tablet.reorder_photo(&c, &a, true).unwrap();
+    tablet.reorder_photo(&b, &a, false).unwrap();
+    tablet.ignore_duplicate_pair(&a, &b).unwrap();
+    relay.exchange(&mut desktop);
+    relay.exchange(&mut tablet);
+    relay.exchange(&mut desktop);
+    for vault in [&mut desktop, &mut tablet] {
+        let catalog = vault.albums().unwrap();
+        assert_eq!(catalog.rotation(&a), 1);
+        assert!(catalog.pair_ignored(&b, &a));
+        let mut all = vault.list().unwrap();
+        catalog.sort_photos(&mut all, true);
+        assert!(all.iter().position(|id| id == &c) < all.iter().position(|id| id == &a));
+        let mut album = vec![a.clone(), b.clone()];
+        catalog.sort_photos(&mut album, false);
+        assert_eq!(album, vec![b.clone(), a.clone()]);
+        assert_eq!(vault.sync_photo(&a).unwrap(), original);
+        vault.rotate_photo(&a, false).unwrap();
+        assert_eq!(vault.albums().unwrap().rotation(&a), 0);
+        assert!(vault.reorder_photo(&a, &c, false).is_err());
+    }
+}
+
+#[test]
+fn duplicate_review_separates_exact_similar_and_ignored_pairs() {
+    use slate_core::duplicates::{Fingerprint, candidates};
+    let root = Root::new();
+    let (mut vault, _) = VaultSet::new(root.0.join("vault"))
+        .create_pin(b"2345", &[1; 32])
+        .unwrap();
+    let a = vault.import("a", b"a").unwrap();
+    let b = vault.import("b", b"b").unwrap();
+    let c = vault.import("c", b"c").unwrap();
+    let fingerprint = |id: String, exact: u8, hash: u64| Fingerprint {
+        id,
+        exact: [exact; 32],
+        difference: hash,
+        width: 400,
+        height: 300,
+        color: [100; 3],
+    };
+    let inputs = vec![
+        fingerprint(a.clone(), 1, 0),
+        fingerprint(b.clone(), 1, 0),
+        fingerprint(c.clone(), 2, 1),
+    ];
+    let pairs = candidates(&inputs, &vault.albums().unwrap());
+    assert_eq!(pairs.len(), 3);
+    assert!(pairs[0].exact);
+    vault.ignore_duplicate_pair(&a, &b).unwrap();
+    assert_eq!(candidates(&inputs, &vault.albums().unwrap()).len(), 2);
+    assert_eq!(vault.list().unwrap().len(), 3);
+}
+
+#[cfg(windows)]
+#[test]
+fn metadata_save_tolerates_a_brief_windows_reader_without_delete_sharing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = Root::new();
+    let path = root.0.join("vault");
+    let (mut vault, _) = VaultSet::new(&path).create_pin(b"2345", &[1; 32]).unwrap();
+    let photo = vault.import("a", b"a").unwrap();
+    vault.rotate_photo(&photo, true).unwrap();
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path.join("albums.vcat"))
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(reader);
+    });
+    vault.rotate_photo(&photo, true).unwrap();
+    release.join().unwrap();
+    assert_eq!(vault.albums().unwrap().rotation(&photo), 2);
+}

@@ -28,6 +28,7 @@ pub(super) enum Screen {
     VaultWaiting,
     VaultDelete,
     DeviceApprove,
+    Duplicates,
     Albums,
     Photos,
     Trash,
@@ -48,11 +49,12 @@ impl Screen {
                 | Self::NewAlbum
                 | Self::MovePhotos
                 | Self::Viewer
+                | Self::Duplicates
         )
     }
 
     pub(super) fn sidebar(self) -> bool {
-        self.is_library() && self != Self::Viewer
+        self.is_library() && !matches!(self, Self::Viewer | Self::Duplicates)
     }
 }
 
@@ -79,7 +81,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 81],
+    buttons: [HWND; 89],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -204,7 +206,7 @@ impl Flow {
             "Connect Google Drive",
             "Continue locally",
             "Confirm destination",
-            "Google Drive",
+            "Cloud & Vaults",
             "New album",
             "Create album",
             "Albums",
@@ -233,14 +235,14 @@ impl Flow {
             "Back to albums",
             "Auto-lock: 5 minutes",
             "Lock when minimized: On",
-            "Upload changes",
+            "Upload local changes",
             "Export",
             "Delete",
             "Trash",
             "Restore",
             "Delete Forever",
             "Check backup status",
-            "Restore from Drive",
+            "Recover missing photos",
             "Restore selected",
             "Back to Google Drive",
             "Create another vault",
@@ -248,7 +250,7 @@ impl Flow {
             "Scan QR image…",
             "Check link",
             "Confirm link",
-            "Download changes",
+            "Download cloud changes",
             "Back",
             "Connect existing vault",
             "Manage backups",
@@ -272,6 +274,14 @@ impl Flow {
             "Connect vault",
             "List view",
             "Hide thumbnails",
+            "↶",
+            "↷",
+            "Find duplicates",
+            "Not duplicates",
+            "Trash left",
+            "Trash right",
+            "Next pair",
+            "Back to albums",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -440,6 +450,7 @@ impl App {
                 VaultWaiting => &[77],
                 VaultDelete => &[75, 77],
                 DeviceApprove => &[78, 77],
+                Duplicates => &[85, 86, 87, 88, 89, 4],
                 Albums => &[15, 5, 20, 21],
                 NewAlbum => &[16],
                 Photos if self.gallery.has_selection() => &[18, 19, 44, 45, 20, 21],
@@ -449,7 +460,7 @@ impl App {
                 Trash if self.gallery.has_photos() => &[18, 20, 21],
                 Trash => &[],
                 MovePhotos => &[26, 20, 21],
-                Viewer => &[26, 6, 7, 22, 24, 23, 25],
+                Viewer => &[26, 6, 7, 22, 24, 23, 25, 82, 83],
                 Settings if pin => &[40, 41, 42, 53, 54, 55, 58, 4],
                 Settings => &[40, 41, 42, 4],
                 Link => &[54, 55, 56, 57, 58, 59, 14, 4, 60],
@@ -457,7 +468,7 @@ impl App {
         };
         let navigation = if screen.sidebar() && !self.gallery.busy() {
             if matches!(screen, Photos | Trash | Albums) {
-                &[17, 27, 46, 14, 39, 4, 80, 81]
+                &[17, 27, 46, 14, 39, 4, 80, 81, 84]
             } else {
                 LIBRARY_NAV
             }
@@ -476,7 +487,7 @@ impl App {
             Unlock => "Unlock Slate",
             Recover => "Recover your vault",
             SaveRecovery => "Save your recovery key",
-            Drive => "Google Drive",
+            Drive => "Cloud & Vaults",
             DriveRestore => "Restore from Google Drive",
             DriveManage => "Manage backups",
             VaultOptions => "Create new vault",
@@ -484,6 +495,7 @@ impl App {
             VaultWaiting => "Waiting for Windows approval",
             VaultDelete => "Delete current vault?",
             DeviceApprove => "Approve new device",
+            Duplicates => "Duplicate review",
             Albums => "Albums",
             Photos => self.gallery.album_name(),
             Trash => "Trash",
@@ -1174,8 +1186,23 @@ impl App {
             }
             (49, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
                 if let Ok(namespace) = self.store.cloud_namespace() {
-                    self.backup
-                        .start(&self.root, self.store.storage_root().to_owned(), namespace);
+                    let result = (|| -> Result<_> {
+                        self.store.capture_sync_changes()?;
+                        Ok((self.store.vault.sync_id()?, self.store.sync_entries()?))
+                    })();
+                    match result {
+                        Ok((vault, changes)) => self.backup.start(
+                            &self.root,
+                            self.store.storage_root().to_owned(),
+                            namespace,
+                            vault,
+                            changes,
+                        ),
+                        Err(error) => text(
+                            self.status,
+                            &format!("Couldn’t check backup status: {error}"),
+                        ),
+                    }
                 }
             }
             (43, Screen::Drive) if matches!(self.flow.connection, Connection::Idle) => {
@@ -1211,8 +1238,8 @@ impl App {
         self.refresh_vault_identity();
         let saved = drive::saved_destination(&self.root);
         self.flow.drive_saved = matches!(saved, Ok(Some(_)));
-        let message = match saved {
-            Ok(Some(saved)) => saved,
+        let message: String = match saved {
+            Ok(Some(_)) => "Upload sends local edits. Download brings cloud edits here. Recover retrieves missing originals.".into(),
             Ok(None) => {
                 "Choose a Google account and a destination for encrypted copies of your photos."
                     .into()
@@ -1490,11 +1517,24 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             _ => RECT::default(),
         };
     }
+    if screen == Screen::Duplicates {
+        return match id {
+            89 => rect(24, 76, 160, 36),
+            4 => rect(area.right - 100, 76, 76, 36),
+            85 => rect(24, area.bottom - 58, 170, 36),
+            86 => rect(206, area.bottom - 58, 130, 36),
+            87 => rect(348, area.bottom - 58, 130, 36),
+            88 => rect(490, area.bottom - 58, 130, 36),
+            _ => RECT::default(),
+        };
+    }
     if screen == Screen::Viewer {
         let image = layout::viewer(area, false);
         let middle = (image.top + image.bottom - 42) / 2;
         return match id {
             26 => rect(18, 11, 126, 36),
+            82 => rect(154, 11, 48, 36),
+            83 => rect(210, 11, 48, 36),
             6 => rect(17, middle, 40, 42),
             7 => rect(area.right - 57, middle, 40, 42),
             22 => rect(area.right - 284, 11, 40, 36),
@@ -1505,6 +1545,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
     }
     if screen.sidebar() {
         return match id {
+            84 => rect(10, 171, layout::RAIL - 20, 38),
             80 => rect(area.right - 326, 108, 126, 34),
             81 => rect(area.right - 190, 108, 164, 34),
             17 => rect(10, 24, layout::RAIL - 20, 44),

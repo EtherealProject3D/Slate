@@ -11,8 +11,8 @@ android {
         applicationId = "com.etherealproject3d.valt"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
-        versionName = "0.4.2"
+        versionCode = 19
+        versionName = "0.5.0"
         manifestPlaceholders["slateAppLabel"] = "Slate"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
@@ -23,7 +23,7 @@ android {
             isDebuggable = false
             matchingFallbacks += listOf("debug")
             applicationIdSuffix = ".tablet"
-            manifestPlaceholders["slateAppLabel"] = "Slate Tablet"
+            manifestPlaceholders["slateAppLabel"] = "Slate"
         }
     }
     buildFeatures { compose = true }

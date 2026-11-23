@@ -25,6 +25,13 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.geometry.Offset
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -100,7 +107,12 @@ private data class LibraryData(
     val albums: List<String> = emptyList(),
     val membership: Map<String, Int> = emptyMap(),
     val identity: String = "",
+    val rotations: Map<String,Int> = emptyMap(),
+    val albumOrder: List<String> = emptyList(),
 )
+
+private data class DuplicateCandidate(val first: String, val second: String, val exact: Boolean)
+private data class PhotoFingerprint(val id: String, val exact: String, val hash: Long, val width: Int, val height: Int, val color: List<Int>)
 
 private enum class LibraryAction { NewAlbum, DeleteAlbum, Move, Delete, Restore, DeleteForever, Export, PhotoMenu }
 
@@ -160,6 +172,14 @@ class MainActivity : ComponentActivity() {
     private var vaultApprovalRequests by mutableStateOf<List<VaultApprovalRequest>>(emptyList())
     private var vaultInitialBackupRequest by mutableStateOf<VaultApprovalRequest?>(null)
     private var nextVaultApprovalPoll = 0L
+    private var duplicatePairs by mutableStateOf<List<DuplicateCandidate>?>(null)
+    private var duplicateAt by mutableStateOf(0)
+    private var duplicateDelete by mutableStateOf<String?>(null)
+    private val duplicateCancel = AtomicBoolean(false)
+    private var duplicateScanning by mutableStateOf(false)
+    private var cloudComparison by mutableStateOf("Not checked yet.")
+    private var manualOrder by mutableStateOf(false)
+    private var draggedPhotoId by mutableStateOf<String?>(null)
     private var libraryTransfer by mutableStateOf(false)
     private var cancelLibraryTransfer by mutableStateOf(false)
     private var driveNeedsSignIn by mutableStateOf(false)
@@ -729,9 +749,16 @@ class MainActivity : ComponentActivity() {
         driveClient?.cancel()
     }
 
+    private fun rotatePhoto(clockwise: Boolean) {
+        val id = openedId ?: return
+        libraryOperation("Rotation saved. Upload local changes to share it.", refreshViewer = true) {
+            native(70, name = id, data = byteArrayOf(if (clockwise) 1 else 0))
+        }
+    }
+
     private fun readLibrary(purgeTrash: Boolean = false): LibraryData {
         if (purgeTrash) native(21)
-        val photos = native(4).toString(Charsets.UTF_8).lineSequence().filter(String::isNotEmpty).toList()
+        val photos = native(74, name = "all").toString(Charsets.UTF_8).lineSequence().filter(String::isNotEmpty).toList()
         val trash = native(15).toString(Charsets.UTF_8).lineSequence().filter(String::isNotEmpty).toList()
         val albums = mutableListOf<String>()
         val membership = mutableMapOf<String, Int>()
@@ -744,18 +771,22 @@ class MainActivity : ComponentActivity() {
             }
         } finally { raw.fill(0) }
         val identity = native(33).toString(Charsets.UTF_8)
-        return LibraryData(photos, trash, albums, membership, identity)
+        val rotations = native(71).toString(Charsets.UTF_8).lineSequence().filter(String::isNotEmpty).associate { line ->
+            val fields = line.split('\t'); fields[0] to fields[1].toInt()
+        }
+        val albumOrder = native(74, name = "album").toString(Charsets.UTF_8).lines().filter(String::isNotEmpty)
+        return LibraryData(photos, trash, albums, membership, identity, rotations, albumOrder)
     }
 
     private fun applyLibrary(data: LibraryData) {
         if (data.identity.isNotEmpty()) {
-            if (vaultLabel != data.identity.take(8)) { driveBackups = emptyList(); driveVaultFolder = null; driveReady = false }
+            if (vaultLabel != data.identity.take(8)) { driveBackups = emptyList(); driveVaultFolder = null; driveReady = false; cloudComparison = "Not checked yet." }
             vaultLabel = data.identity.take(8)
         }
         library = data
         ids = when (page) {
             LibraryPage.Trash -> data.trash
-            LibraryPage.Albums -> data.photos.filter { data.membership[it] == albumIndex?.takeIf { index -> index >= 0 } }
+            LibraryPage.Albums -> data.albumOrder.filter { data.membership[it] == albumIndex?.takeIf { index -> index >= 0 } }
             else -> data.photos
         }
     }
@@ -775,7 +806,7 @@ class MainActivity : ComponentActivity() {
         applyLibrary(library)
     }
 
-    private fun libraryOperation(message: String, operation: () -> Unit) {
+    private fun libraryOperation(message: String, refreshViewer: Boolean = false, after: () -> Unit = {}, operation: () -> Unit) {
         if (busy) return
         busy = true
         val token = epoch.get()
@@ -791,9 +822,14 @@ class MainActivity : ComponentActivity() {
                     applyLibrary(data)
                     val currentPhoto = openedId
                     if (currentPhoto != null && currentPhoto !in ids) clearPhoto()
+                    else if (refreshViewer && currentPhoto != null) {
+                        neighborPreviews.values.forEach(::retirePhoto); neighborPreviews.clear()
+                        view(currentPhoto)
+                    }
                     selected = emptySet()
                     selecting = false
                     status = message
+                    after()
                 }.onFailure { status = it.message ?: "The vault operation could not finish." }
             }
         }
@@ -898,6 +934,8 @@ class MainActivity : ComponentActivity() {
         epoch.incrementAndGet(); unlocked = false
         pass = ""; confirmation = ""; recovering = false; addingVault = false; recoveryInput = ""; recoveryOutput = ""
         ids = emptyList(); library = LibraryData(); selected = emptySet(); selecting = false; action = null; actionIds = emptyList()
+        duplicateCancel.set(true); duplicateScanning = false; duplicatePairs = null; duplicateDelete = null; draggedPhotoId = null; manualOrder = false
+        cloudComparison = "Not checked yet."
         clearPhoto(); busy = false
         libraryTransfer = false; cancelLibraryTransfer = false
         localLinkPin = ""
@@ -1014,6 +1052,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun ColumnScope.Library() {
+        if (duplicatePairs != null) { DuplicateReview(); return }
         val album = albumIndex
         val inTrash = page == LibraryPage.Trash
         val inAlbums = page == LibraryPage.Albums && album == null
@@ -1046,7 +1085,7 @@ class MainActivity : ComponentActivity() {
                 onBack = ::clearPhoto,
                 onBrowse = { step -> ids.getOrNull(index + step)?.let(::view) ?: false },
                 onActions = { openAction(LibraryAction.PhotoMenu, listOf(photoId)) },
-                fullscreen = viewerFullscreen, onFullscreen = { viewerFullscreen = !viewerFullscreen })
+                onRotate = ::rotatePhoto, fullscreen = viewerFullscreen, onFullscreen = { viewerFullscreen = !viewerFullscreen })
         } else if (page == LibraryPage.Drive) {
             DrivePanel()
         } else if (page == LibraryPage.Settings) {
@@ -1106,12 +1145,47 @@ class MainActivity : ComponentActivity() {
                 }
             }
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!inTrash) OutlinedButton(onClick = ::scanDuplicates, enabled = !busy) { Text("Find duplicates") }
                 OutlinedButton(onClick = { galleryListView = !galleryListView; saveGalleryView() }, enabled = !busy) { Text(if (galleryListView) "Grid view" else "List view") }
                 OutlinedButton(onClick = { galleryHidden = !galleryHidden; saveGalleryView() }, enabled = !busy) { Text(if (galleryHidden) "Show thumbnails" else "Hide thumbnails") }
             }
+            if (!inAlbums && !inTrash && ids.isNotEmpty()) {
+                OutlinedButton(onClick = { manualOrder = !manualOrder }, enabled = !busy) { Text(if (manualOrder) "Done ordering" else "Reorder photos") }
+                if (manualOrder) Text("Long-press and drag a photo to change its position. Upload local changes to share the order.")
+            }
             if (!galleryListView) Slider(value = galleryTileSize, onValueChange = { galleryTileSize = it }, valueRange = 112f..280f, onValueChangeFinished = ::saveGalleryView)
             if (inAlbums || ids.isNotEmpty()) {
-                LazyVerticalGrid(columns = if (galleryListView) GridCells.Fixed(1) else GridCells.Adaptive(galleryTileSize.dp), modifier = Modifier.weight(1f),
+                val gridState = rememberLazyGridState()
+                val dragScope = rememberCoroutineScope()
+                var dragPoint by remember { mutableStateOf(Offset.Zero) }
+                val dragModifier = if (manualOrder && !inAlbums && !inTrash && !busy) Modifier.pointerInput(manualOrder, inAlbums, inTrash) {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = { point ->
+                            dragPoint = point
+                            draggedPhotoId = gridState.layoutInfo.visibleItemsInfo.firstOrNull { item -> point.x >= item.offset.x && point.x < item.offset.x + item.size.width && point.y >= item.offset.y && point.y < item.offset.y + item.size.height }?.key as? String
+                        },
+                        onDrag = { change, amount ->
+                            change.consume(); dragPoint += amount
+                            val source = draggedPhotoId
+                            val target = gridState.layoutInfo.visibleItemsInfo.firstOrNull { item -> dragPoint.x >= item.offset.x && dragPoint.x < item.offset.x + item.size.width && dragPoint.y >= item.offset.y && dragPoint.y < item.offset.y + item.size.height }?.key as? String
+                            if (source != null && target != null && source != target) {
+                                val rows = ids.toMutableList(); val to = rows.indexOf(target)
+                                if (rows.remove(source) && to >= 0) { rows.add(to.coerceAtMost(rows.size), source); ids = rows }
+                            }
+                            val bottom = gridState.layoutInfo.viewportEndOffset
+                            if (dragPoint.y < 80 || dragPoint.y > bottom - 80) dragScope.launch { gridState.scrollBy(if (dragPoint.y < 80) -32f else 32f) }
+                        },
+                        onDragEnd = {
+                            val source = draggedPhotoId; draggedPhotoId = null
+                            if (source != null) {
+                                val before = ids.getOrNull(ids.indexOf(source)+1).orEmpty()
+                                libraryOperation("Photo order saved. Upload local changes to share it.") { native(72, name = source, data = "${if (page == LibraryPage.Photos) "all" else "album"}\n$before".toByteArray()) }
+                            }
+                        },
+                        onDragCancel = { draggedPhotoId = null; applyLibrary(library) }
+                    )
+                } else Modifier
+                LazyVerticalGrid(state = gridState, columns = if (galleryListView) GridCells.Fixed(1) else GridCells.Adaptive(galleryTileSize.dp), modifier = Modifier.weight(1f).then(dragModifier),
                     horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (inAlbums) {
                         items(library.albums.size + 1) { position ->
@@ -1222,6 +1296,10 @@ class MainActivity : ComponentActivity() {
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Backups", style = MaterialTheme.typography.titleLarge)
+                    Text("Upload local changes sends this device’s edits to Drive. Download cloud changes brings other devices’ edits here, including albums, order, rotation, and Trash.")
+                    Text("Recover missing photos retrieves individual backed-up originals missing from this device; it does not synchronize the library.")
+                    OutlinedButton(onClick = ::checkCloudChanges, enabled = !busy && unlocked && driveReady) { Text("Check backup status") }
+                    Text(cloudComparison)
                     if (libraryTransfer) {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                         Text(status)
@@ -1235,9 +1313,9 @@ class MainActivity : ComponentActivity() {
                     if (saved != null) Text("Saved destination · ${saved.account.label} / ${saved.folder.name}")
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (driveReady) OutlinedButton(onClick = { syncLibrary(upload = true) }, enabled = !busy) {
-                            Text("Upload changes")
+                            Text("Upload local changes")
                         }
-                        if (driveReady) OutlinedButton(onClick = { syncLibrary() }, enabled = !busy) { Text("Download changes") }
+                        if (driveReady) OutlinedButton(onClick = { syncLibrary() }, enabled = !busy) { Text("Download cloud changes") }
                         if (driveReady) OutlinedButton(onClick = {
                             selectedBackups = emptySet()
                             managingBackups = true
@@ -1438,6 +1516,123 @@ class MainActivity : ComponentActivity() {
                 if (step == "pin") TextButton(enabled = !busy && vaultWizardPin.length == 4 && driveClient != null, onClick = ::startVaultFromBackup) { Text("Connect vault") }
                 if (step == "delete") TextButton(enabled = !busy, onClick = ::deleteDeviceVault) { Text("Delete from this device") }
             }, dismissButton = { TextButton(enabled = !busy, onClick = { vaultWizard = null; vaultWizardPin = ""; vaultApprovalRequests = emptyList(); worker.execute { runCatching { native(63) } } }) { Text("Cancel") } })
+    }
+
+    private fun checkCloudChanges() {
+        val parent = driveDestination?.folder ?: return
+        cloudComparison = "Checking local and cloud changes…"
+        driveOperation({ client, token ->
+            val vault = driveVaultCall(token) { native(33).toString(Charsets.UTF_8) }
+            val namespace = driveVaultCall(token) { native(47).toString(Charsets.UTF_8) }
+            val folder = client.vaultFolder(parent, namespace)
+            val local = driveVaultCall(token) { native(34).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty).toSet() }
+            val prefix = "slate-sync-$vault-change-"
+            val remote = client.records(prefix, folder).map { it.name.removePrefix(prefix) }.toSet()
+            val uploads = (local - remote).size; val downloads = (remote - local).size
+            val backups = client.backups(folder).map { it.photoId }.toSet()
+            val photos = driveVaultCall(token) { readLibrary().let { (it.photos + it.trash).count { id -> id !in backups } } }
+            val label = when { (uploads > 0 || photos > 0) && downloads > 0 -> "Changes on both devices"; uploads > 0 || photos > 0 -> "Upload needed"; downloads > 0 -> "Download needed"; else -> "Up to date" }
+            "$label · $uploads local changes · $downloads cloud changes · $photos photos need backup"
+        }, failed = { cloudComparison = "Couldn’t check: $it" }) { cloudComparison = it; status = it }
+    }
+
+    private fun scanDuplicates() {
+        if (busy || !unlocked) return
+        duplicateCancel.set(false); duplicateScanning = true; duplicatePairs = emptyList(); duplicateAt = 0; busy = true
+        status = "Scanning for exact copies and similar photos…"
+        val token = epoch.get(); val photos = library.photos
+        worker.execute {
+            val fingerprints = mutableListOf<PhotoFingerprint>(); var skipped = 0
+            val result = runCatching {
+                for ((index,id) in photos.withIndex()) {
+                    check(token == epoch.get() && !duplicateCancel.get()) { "Duplicate scan canceled." }
+                    val bytes = native(5, name = id)
+                    try {
+                        val decoded = decodePhoto(bytes, 64)
+                        if (decoded == null) { skipped++; continue }
+                        try {
+                            val small = Bitmap.createScaledBitmap(decoded.bitmap, 9, 8, true)
+                            try {
+                                val pixels = IntArray(72); small.getPixels(pixels,0,9,0,0,9,8)
+                                var hash = 0L
+                                fun luma(c: Int) = android.graphics.Color.red(c)*299 + android.graphics.Color.green(c)*587 + android.graphics.Color.blue(c)*114
+                                for (y in 0..7) for (x in 0..7) if (luma(pixels[y*9+x]) > luma(pixels[y*9+x+1])) hash = hash or (1L shl (y*8+x))
+                                val color = listOf(pixels.sumOf { android.graphics.Color.red(it) }/72,pixels.sumOf { android.graphics.Color.green(it) }/72,pixels.sumOf { android.graphics.Color.blue(it) }/72)
+                                val exact = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                                fingerprints.add(PhotoFingerprint(id,exact,hash,decoded.width,decoded.height,color))
+                                pixels.fill(0)
+                            } finally { if (small !== decoded.bitmap) { small.eraseColor(0); small.recycle() } }
+                        } finally { decoded.wipe() }
+                    } finally { bytes.fill(0) }
+                    native(68)
+                    runOnUiThread { if (token == epoch.get()) { lastTouch = SystemClock.elapsedRealtime(); status = "Scanning photo ${index+1} of ${photos.size}…" } }
+                }
+                val pairs = mutableListOf<DuplicateCandidate>()
+                pairs@ for ((row,a) in fingerprints.withIndex()) for (column in row+1 until fingerprints.size) {
+                    val b = fingerprints[column]
+                    check(token == epoch.get() && !duplicateCancel.get()) { "Duplicate scan canceled." }
+                    val exact = a.exact == b.exact
+                    val x = a.width.toLong()*b.height; val y = b.width.toLong()*a.height
+                    val similar = x > 0 && y > 0 && kotlin.math.abs(x-y) <= maxOf(x,y)/20 && java.lang.Long.bitCount(a.hash xor b.hash) <= 5 && a.color.zip(b.color).all { (a,b) -> kotlin.math.abs(a-b) <= 24 }
+                    if ((exact || similar) && native(75,name=a.id,data=b.id.toByteArray()).firstOrNull() != 1.toByte()) pairs.add(DuplicateCandidate(a.id,b.id,exact))
+                    if (pairs.size >= 10000) break@pairs
+                }
+                pairs.sortedBy { !it.exact }
+            }
+            fingerprints.clear()
+            runOnUiThread {
+                if (token != epoch.get()) return@runOnUiThread
+                busy = false; duplicateScanning = false
+                result.onSuccess { duplicatePairs = it; status = "${it.size} candidate pairs · $skipped unreadable photos skipped. Nothing is deleted automatically." }
+                    .onFailure { duplicatePairs = null; status = it.message ?: "Couldn’t finish duplicate scan." }
+            }
+        }
+    }
+    private fun duplicateAction(ignore: Boolean, remove: String? = null) {
+        val pair = duplicatePairs?.getOrNull(duplicateAt) ?: return
+        libraryOperation(if (ignore) "Marked as not duplicates. Upload local changes to share this decision." else "Moved to Trash.", after = {
+            duplicatePairs = duplicatePairs?.filter { candidate -> if (ignore) candidate != pair else candidate.first != remove && candidate.second != remove }
+            duplicateAt = duplicateAt.coerceAtMost((duplicatePairs?.size ?: 1)-1).coerceAtLeast(0)
+        }) {
+            if (ignore) native(73,name=pair.first,data=pair.second.toByteArray()) else if (remove != null) native(17,name=remove)
+        }
+    }
+    @Composable
+    private fun ColumnScope.DuplicateReview() {
+        BackHandler { if (duplicateScanning) duplicateCancel.set(true) else if (!busy) duplicatePairs = null }
+        Text("Duplicate review",style=MaterialTheme.typography.headlineMedium)
+        Text(status)
+        OutlinedButton(onClick={ if (duplicateScanning) { duplicateCancel.set(true); status="Canceling scan…" } else duplicatePairs=null }, enabled=duplicateScanning || !busy) { Text(if (duplicateScanning) "Cancel scan" else "Back to photos") }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        val pairs = duplicatePairs.orEmpty(); val pair = pairs.getOrNull(duplicateAt)
+        if (pair == null && !busy) Text("No more candidates. Photos in Trash can be restored.")
+        if (pair != null) {
+            Text("${if (pair.exact) "Exact file copies" else "Similar photos — review carefully"} · ${duplicateAt+1} of ${pairs.size}",style=MaterialTheme.typography.titleMedium)
+            Row(Modifier.weight(1f).fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                DuplicateImage(pair.first,Modifier.weight(1f).fillMaxHeight())
+                DuplicateImage(pair.second,Modifier.weight(1f).fillMaxHeight())
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick={ duplicateAction(true) },enabled=!busy) { Text("Not duplicates") }
+                OutlinedButton(onClick={ duplicateDelete=pair.first },enabled=!busy) { Text("Trash left") }
+                OutlinedButton(onClick={ duplicateDelete=pair.second },enabled=!busy) { Text("Trash right") }
+                OutlinedButton(onClick={ duplicateAt=(duplicateAt+1)%pairs.size },enabled=!busy) { Text("Next pair") }
+            }
+            Text("Compare before deleting. Not duplicates is remembered and included in manual transfers.")
+        }
+        duplicateDelete?.let { id -> AlertDialog(onDismissRequest={duplicateDelete=null},title={Text("Move this photo to Trash?")},text={Text("The other photo stays in the vault. You can restore the removed photo from Trash.")},confirmButton={TextButton(onClick={duplicateDelete=null;duplicateAction(false,id)}){Text("Move to Trash")}},dismissButton={TextButton(onClick={duplicateDelete=null}){Text("Cancel")}}) }
+    }
+    @Composable
+    private fun DuplicateImage(id: String, modifier: Modifier) {
+        var photo by remember(id) { mutableStateOf<DecodedPhoto?>(null) }
+        DisposableEffect(id) {
+            val disposed=AtomicBoolean(false)
+            loadPhoto(id,1280,disposed) { photo=it }
+            onDispose { disposed.set(true); photo?.let(::retirePhoto) }
+        }
+        Box(modifier,contentAlignment=Alignment.Center) {
+            photo?.let { Image(it.bitmap.asImageBitmap(),"Duplicate candidate",Modifier.fillMaxSize(),contentScale=ContentScale.Fit) } ?: Text("Loading preview…")
+        }
     }
 
     @Composable
@@ -1673,9 +1868,9 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun PhotoTile(id: String, label: String, onClick: () -> Unit, onLongClick: (() -> Unit)? = null) {
-        var thumbnail by remember(id, galleryHidden) { mutableStateOf<Bitmap?>(null) }
-        var unavailable by remember(id, galleryHidden) { mutableStateOf(false) }
-        DisposableEffect(id, page, galleryHidden) {
+        var thumbnail by remember(id, galleryHidden, library.rotations[id]) { mutableStateOf<Bitmap?>(null) }
+        var unavailable by remember(id, galleryHidden, library.rotations[id]) { mutableStateOf(false) }
+        DisposableEffect(id, page, galleryHidden, library.rotations[id]) {
             val disposed = AtomicBoolean(false)
             if (galleryHidden) { unavailable = false } else if (id in unreadablePhotos) {
                 unavailable = true
@@ -1693,7 +1888,8 @@ class MainActivity : ComponentActivity() {
         }
         Surface(
             (if (galleryListView) Modifier.fillMaxWidth().height(64.dp) else Modifier.aspectRatio(1f)).clip(RoundedCornerShape(12.dp))
-                .combinedClickable(enabled = !busy, onClick = onClick, onLongClick = onLongClick),
+                .then(if (draggedPhotoId == id) Modifier.border(3.dp,MaterialTheme.colorScheme.primary,RoundedCornerShape(12.dp)) else Modifier)
+                .combinedClickable(enabled = !busy, onClick = onClick, onLongClick = if (manualOrder) null else onLongClick),
             color = MaterialTheme.colorScheme.surfaceContainer,
         ) {
             Box(Modifier.fillMaxSize()) {
@@ -2038,7 +2234,7 @@ class MainActivity : ComponentActivity() {
                 return@execute
             }
             val photo = try {
-                decodePhoto(bytes, maxSide)
+                decodePhoto(bytes, maxSide, library.rotations[id] ?: 0)
             } catch (_: Exception) {
                 null
             } finally {
@@ -2143,7 +2339,7 @@ internal class DecodedPhoto(val bitmap: Bitmap, val width: Int, val height: Int)
 internal fun supportedPhotoDimensions(width: Int, height: Int): Boolean =
     width in 1..16384 && height in 1..16384 && width.toLong() * height <= 50_331_648L
 
-internal fun decodePhoto(bytes: ByteArray, maxSide: Int): DecodedPhoto? {
+internal fun decodePhoto(bytes: ByteArray, maxSide: Int, turns: Int = 0): DecodedPhoto? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (!supportedPhotoDimensions(bounds.outWidth, bounds.outHeight)) return null
@@ -2154,7 +2350,11 @@ internal fun decodePhoto(bytes: ByteArray, maxSide: Int): DecodedPhoto? {
         while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize > maxSide) inSampleSize *= 2
     }
     val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
-    return DecodedPhoto(bitmap, bounds.outWidth, bounds.outHeight)
+    if (turns == 0) return DecodedPhoto(bitmap, bounds.outWidth, bounds.outHeight)
+    val matrix = android.graphics.Matrix().apply { postRotate(turns * 90f) }
+    val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    if (rotated !== bitmap) { bitmap.eraseColor(0); bitmap.recycle() }
+    return if (turns % 2 == 1) DecodedPhoto(rotated, bounds.outHeight, bounds.outWidth) else DecodedPhoto(rotated, bounds.outWidth, bounds.outHeight)
 }
 
 private class WipingOutput : java.io.ByteArrayOutputStream() {

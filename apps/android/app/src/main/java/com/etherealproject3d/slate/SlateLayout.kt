@@ -15,7 +15,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 internal enum class LibraryPage(val label: String) {
-    Albums("Albums"), Photos("All Photos"), Trash("Trash"), Drive("Google Drive"), Settings("Settings")
+    Albums("Albums"), Photos("All Photos"), Trash("Trash"), Drive("Cloud & Vaults"), Settings("Settings")
 }
 
 @Composable

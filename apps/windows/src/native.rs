@@ -24,6 +24,7 @@ use windows_sys::Win32::{
 use zeroize::Zeroizing;
 
 mod drive;
+mod duplicates;
 mod gallery;
 mod layout;
 mod manage;
@@ -47,6 +48,7 @@ struct App {
     window: HWND,
     flow: Flow,
     gallery: gallery::Gallery,
+    duplicates: duplicates::Review,
     gallery_view: gallery::ViewPreferences,
     backup: drive::BackupCheck,
     drive_restore: restore::Restore,
@@ -117,6 +119,7 @@ impl App {
     fn lock(&mut self) {
         let transfer_stopped = self.shared_busy();
         let interrupted = self.cancel_import();
+        self.duplicates = duplicates::Review::default();
         self.lock_pixels();
         self.clear_fields();
         match self.flow.screen {
@@ -165,6 +168,8 @@ impl App {
         self.activity();
         match id {
             80..=81 => self.photo_view_command(id),
+            82..=83 => self.gallery_command(id)?,
+            84..=89 => self.duplicate_command(id)?,
             71..=79 => self.vault_ui_command(id)?,
             12 if self.shared_busy() && self.flow.screen == Screen::Drive => {
                 self.cancel_shared();
@@ -431,12 +436,22 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                             InvalidateRect(window, std::ptr::null(), 1);
                         }
                     }
+                    match app.tick_duplicates() {
+                        Ok(true) => unsafe {
+                            InvalidateRect(window, std::ptr::null(), 1);
+                        },
+                        Err(error) => app.report_error(error, false),
+                        _ => {}
+                    }
                     app.poll_drive();
                     app.poll_drive_restore();
                     app.poll_managed_backups();
                     app.poll_shared();
                     app.poll_vault_ui();
                     if app.backup.poll() {
+                        if app.flow.screen == Screen::Drive {
+                            text(app.status, app.backup.summary());
+                        }
                         unsafe {
                             InvalidateRect(window, std::ptr::null(), 0);
                         }
@@ -497,7 +512,22 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     if app.shared_busy() {
                         return 0;
                     }
+                    let (drop_x, drop_y) = (l as i16 as i32, (l >> 16) as i16 as i32);
+                    let reordered = app.finish_reorder(drop_x, drop_y);
                     app.end_drag();
+                    match reordered {
+                        Ok(true) => {
+                            unsafe {
+                                InvalidateRect(window, std::ptr::null(), 1);
+                            }
+                            return 0;
+                        }
+                        Err(error) => {
+                            app.report_error(error, false);
+                            return 0;
+                        }
+                        _ => {}
+                    }
                     let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
                     let result = if app.click_photo_view_slider(x, y) {
                         Ok(())
@@ -605,6 +635,7 @@ pub fn run() {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
             lpszClassName: class.as_ptr(),
+            hIcon: LoadIconW(instance, 101usize as *const u16),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
             ..std::mem::zeroed()
         };
@@ -726,6 +757,7 @@ pub fn run() {
             window,
             flow,
             gallery: gallery::Gallery::default(),
+            duplicates: duplicates::Review::default(),
             gallery_view: gallery::ViewPreferences::load(&root),
             backup: drive::BackupCheck::default(),
             drive_restore: restore::Restore::default(),

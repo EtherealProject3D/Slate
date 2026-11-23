@@ -863,7 +863,7 @@ type BackupInventory = HashMap<String, BackupStatus>;
 
 struct BackupWorker {
     cancel: Arc<AtomicBool>,
-    reply: mpsc::Receiver<DriveResult<Option<BackupInventory>>>,
+    reply: mpsc::Receiver<DriveResult<Option<(BackupInventory, String)>>>,
 }
 
 impl Drop for BackupWorker {
@@ -875,6 +875,7 @@ impl Drop for BackupWorker {
 #[derive(Default)]
 pub(super) struct BackupCheck {
     inventory: Option<BackupInventory>,
+    comparison: String,
     worker: Option<BackupWorker>,
 }
 
@@ -887,11 +888,11 @@ impl BackupCheck {
             })
     }
 
-    pub(super) fn summary(&self) -> &'static str {
+    pub(super) fn summary(&self) -> &str {
         if self.worker.is_some() {
             "Checking backup status…"
-        } else if self.inventory.is_some() {
-            "Backup status checked"
+        } else if !self.comparison.is_empty() {
+            &self.comparison
         } else {
             "Backup status unverified"
         }
@@ -900,7 +901,18 @@ impl BackupCheck {
     pub(super) fn poll(&mut self) -> bool {
         if let Some(worker) = &self.worker {
             self.inventory = match worker.reply.try_recv() {
-                Ok(result) => result.ok().flatten(),
+                Ok(Ok(Some((inventory, comparison)))) => {
+                    self.comparison = comparison;
+                    Some(inventory)
+                }
+                Ok(Err(message)) => {
+                    self.comparison = format!("Couldn’t check: {message}");
+                    None
+                }
+                Ok(Ok(None)) => {
+                    self.comparison = "Couldn’t check: connect Google Drive first.".into();
+                    None
+                }
                 Err(mpsc::TryRecvError::Disconnected) => None,
                 Err(mpsc::TryRecvError::Empty) => return false,
             };
@@ -910,7 +922,14 @@ impl BackupCheck {
         false
     }
 
-    pub(super) fn start(&mut self, root: &Path, storage: PathBuf, namespace: String) {
+    pub(super) fn start(
+        &mut self,
+        root: &Path,
+        storage: PathBuf,
+        namespace: String,
+        vault: String,
+        local_changes: Vec<String>,
+    ) {
         if self.worker.is_some() {
             return;
         }
@@ -919,7 +938,14 @@ impl BackupCheck {
         let canceled = Arc::clone(&cancel);
         let root = root.to_owned();
         thread::spawn(move || {
-            let _ = send.send(check_backups(&root, &storage, &namespace, &canceled));
+            let _ = send.send(check_backups(
+                &root,
+                &storage,
+                &namespace,
+                &vault,
+                &local_changes,
+                &canceled,
+            ));
         });
         self.worker = Some(BackupWorker { cancel, reply });
     }
@@ -929,8 +955,10 @@ fn check_backups(
     root: &Path,
     storage: &Path,
     namespace: &str,
+    vault: &str,
+    local_changes: &[String],
     canceled: &AtomicBool,
-) -> DriveResult<Option<BackupInventory>> {
+) -> DriveResult<Option<(BackupInventory, String)>> {
     let Some(mut drive) = SavedDrive::connect(root)? else {
         return Ok(None);
     };
@@ -947,7 +975,52 @@ fn check_backups(
                 .or_insert_with(|| backup_status(storage, id, remote.md5_checksum.as_deref()));
         }
     }
-    Ok(Some(inventory))
+    let prefix = format!("slate-sync-{vault}-change-");
+    let remote: std::collections::HashSet<_> = drive
+        .records(&prefix, false)?
+        .into_iter()
+        .map(|item| item.name.strip_prefix(&prefix).unwrap_or("").to_owned())
+        .collect();
+    let local: std::collections::HashSet<_> = local_changes.iter().cloned().collect();
+    let uploads = local.difference(&remote).count();
+    let downloads = remote.difference(&local).count();
+    let missing = local_objects(storage)?
+        .into_iter()
+        .filter(|id| inventory.get(id) != Some(&BackupStatus::BackedUp))
+        .count();
+    let comparison = compare_backup_changes(uploads, downloads, missing);
+    Ok(Some((inventory, comparison)))
+}
+
+fn local_objects(storage: &Path) -> DriveResult<Vec<String>> {
+    let mut ids = Vec::new();
+    for directory in [storage.to_owned(), storage.join("recently-deleted")] {
+        if !directory.is_dir() {
+            continue;
+        }
+        for item in std::fs::read_dir(directory).map_err(|_| REQUEST_FAILED)? {
+            let item = item.map_err(|_| REQUEST_FAILED)?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            if let Some(id) = name.strip_suffix(".vobj")
+                && valid_object_id(id)
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    Ok(ids)
+}
+
+pub(super) fn compare_backup_changes(uploads: usize, downloads: usize, photos: usize) -> String {
+    let label = match (uploads > 0 || photos > 0, downloads > 0) {
+        (false, false) => "Up to date",
+        (true, false) => "Upload needed",
+        (false, true) => "Download needed",
+        (true, true) => "Changes on both devices",
+    };
+    format!(
+        "{label} · {uploads} local changes · {downloads} cloud changes · {photos} photos need backup"
+    )
 }
 
 #[derive(Deserialize)]
@@ -1448,6 +1521,15 @@ fn backup_status(root: &Path, id: &str, checksum: Option<&str>) -> BackupStatus 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_comparison_distinguishes_transfer_directions_and_pending_photos() {
+        assert!(compare_backup_changes(0, 0, 0).starts_with("Up to date"));
+        assert!(compare_backup_changes(1, 0, 0).starts_with("Upload needed"));
+        assert!(compare_backup_changes(0, 0, 1).starts_with("Upload needed"));
+        assert!(compare_backup_changes(0, 2, 0).starts_with("Download needed"));
+        assert!(compare_backup_changes(1, 2, 0).starts_with("Changes on both devices"));
+    }
 
     #[test]
     fn cached_google_access_is_bound_to_account_folder_and_expiration() {

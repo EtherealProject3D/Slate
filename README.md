@@ -103,3 +103,32 @@ release signing and distribution are not configured.
 Debug-only `--smoke-test` uses a fresh temporary vault and permits screenshots of
 synthetic test data. Release builds always use the normal data location and screen
 capture protection; this test flag has no effect there.
+
+
+### Slate 0.5 — library tools
+
+Update **both devices to 0.5** before transferring the new library metadata.
+Existing photos, PINs, app identity, and signing keys stay compatible. The Android
+launcher label is now Slate; its package name remains unchanged for in-place updates.
+
+- The viewer rotates left/right in 90° steps. Rotation is encrypted metadata;
+  original files and original-file exports stay unchanged.
+- Windows: drag photos within All Photos or an album. Android: choose Reorder
+  photos, then long-press and drag. All Photos and album orders are separate.
+- Find duplicates scans locally, labels exact files versus similar-photo
+  candidates, and offers side-by-side review. Trash actions are recoverable;
+  Not duplicates remembers the pair. Unreadable photos are counted and skipped.
+  Each scan shows at most 10,000 candidate pairs; review and rescan large sets.
+- Rotation, order, and ignored pairs are included in manual Upload local changes
+  and Download cloud changes. Separate rotation/order edits merge independently.
+- Cloud & Vaults contains connection, vault management, and backups. Check backup
+  status compares encrypted change-record inventories and reports pending local
+  and cloud changes, plus photos needing backup. It does not transfer photo data.
+  Recover missing photos retrieves individual originals; it does not sync the library.
+
+The selected F5 Blue Slate icon is used on both platforms. Original generated
+artwork and the adaptive foreground are in `assets/`; prompts: a faithful single
+icon rendition of F5 Stone & Silver with desaturated blue slate facets, followed
+by background removal for an adaptive foreground. Both used the built-in image tool.
+
+Deferred: MEGA support and additional slow-connection transfer improvements.

@@ -56,16 +56,27 @@ pub(super) struct Picture {
 }
 
 impl Picture {
-    fn load(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
-        Self::decode_photo(store.read(id)?, limit)
+    pub(super) fn load(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
+        let turns = store.albums()?.rotation(id);
+        Self::decode_rotated(store.read(id)?, limit, turns)
     }
 
     fn load_trashed(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
-        Self::decode_photo(store.read_trashed(id)?, limit)
+        let turns = store.albums()?.rotation(id);
+        Self::decode_rotated(store.read_trashed(id)?, limit, turns)
     }
 
     pub(super) fn decode_photo(photo: slate_core::Photo, limit: u32) -> Result<Self> {
+        Self::decode_rotated(photo, limit, 0)
+    }
+    fn decode_rotated(photo: slate_core::Photo, limit: u32, turns: u8) -> Result<Self> {
         let image = decode(&photo.bytes)?;
+        let image = match turns {
+            1 => image.rotate90(),
+            2 => image.rotate180(),
+            3 => image.rotate270(),
+            _ => image,
+        };
         let original = (image.width(), image.height());
         let scaled = if original.0.max(original.1) > limit {
             image.thumbnail(limit, limit).into_rgba8()
@@ -151,7 +162,7 @@ impl Picture {
     }
 }
 
-fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
+pub(super) fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| VaultError::InvalidFormat)?;
@@ -422,6 +433,7 @@ pub(super) struct Gallery {
     focused_tile: Option<usize>,
     import: Option<Import>,
     viewer: Option<Viewer>,
+    reorder: Option<(String, (i32, i32), bool)>,
     wheel_delta: i32,
     fullscreen: Option<WindowState>,
 }
@@ -660,6 +672,10 @@ impl App {
             })
             .cloned()
             .collect();
+        self.gallery.catalog.sort_photos(
+            &mut self.gallery.ids,
+            matches!(self.gallery.album, Album::All),
+        );
         self.gallery.page = self.gallery.page.min(self.gallery.max_row());
     }
 
@@ -924,6 +940,15 @@ impl App {
             (44, Photos) => self.export_photos(self.selected_ids())?,
             (45, Photos) | (48, Trash) => self.ask_to_delete(self.selected_ids()),
             (47, Trash) => self.remove_photos(self.selected_ids(), RemovePhoto::Restore)?,
+            (82 | 83, Viewer) => {
+                if let Some(viewer) = &self.gallery.viewer {
+                    let index = viewer.index;
+                    self.store
+                        .rotate_photo(&self.gallery.ids[index], id == 83)?;
+                    self.gallery.catalog = self.store.albums()?;
+                    self.view_photo(index)?;
+                }
+            }
             (22..=24, Viewer) => self.zoom_photo(id),
             (25, Viewer) => self.toggle_fullscreen(),
             (26, Viewer | MovePhotos) => self.back_to_photos(),
@@ -1915,6 +1940,23 @@ impl App {
     }
 
     pub(super) fn begin_drag(&mut self, x: i32, y: i32) -> bool {
+        if self.flow.screen == Screen::Photos && !self.gallery.selecting && !self.gallery.busy() {
+            let area = layout::bounds(self.window);
+            if let Some(slot) = (0..self.gallery.visible)
+                .find(|slot| layout::contains(self.gallery.tile(area, *slot, Screen::Photos), x, y))
+                && let Some(id) = self
+                    .gallery
+                    .ids
+                    .get(self.gallery.first_index() + slot)
+                    .cloned()
+            {
+                self.gallery.reorder = Some((id, (x, y), false));
+                unsafe {
+                    SetCapture(self.window);
+                }
+                return true;
+            }
+        }
         let Some(viewer) = &mut self.gallery.viewer else {
             return false;
         };
@@ -1931,6 +1973,16 @@ impl App {
     }
 
     pub(super) fn drag_photo(&mut self, x: i32, y: i32) -> bool {
+        if let Some((_, start, moved)) = &mut self.gallery.reorder {
+            *moved |= (x - start.0).abs() + (y - start.1).abs() > 8;
+            if *moved {
+                text(
+                    self.status,
+                    "Drag to your preferred position; release over a photo to place it before that photo.",
+                );
+            }
+            return *moved;
+        }
         if let Some(viewer) = &mut self.gallery.viewer
             && let Some(last) = viewer.drag.as_mut()
         {
@@ -1946,7 +1998,33 @@ impl App {
         false
     }
 
+    pub(super) fn finish_reorder(&mut self, x: i32, y: i32) -> Result<bool> {
+        let Some((id, _, moved)) = self.gallery.reorder.take() else {
+            return Ok(false);
+        };
+        if !moved {
+            return Ok(false);
+        }
+        let area = layout::bounds(self.window);
+        if x >= layout::CONTENT && x < area.right && y >= 152 && y < area.bottom - 48 {
+            let target = (0..self.gallery.visible)
+                .find(|slot| layout::contains(self.gallery.tile(area, *slot, Screen::Photos), x, y))
+                .and_then(|slot| self.gallery.ids.get(self.gallery.first_index() + slot))
+                .cloned()
+                .unwrap_or_default();
+            self.store
+                .reorder_photo(&id, &target, matches!(self.gallery.album, Album::All))?;
+            self.gallery.catalog = self.store.albums()?;
+            self.refresh_photos();
+            text(
+                self.status,
+                "Photo order saved. Upload local changes to share this order.",
+            );
+        }
+        Ok(true)
+    }
     pub(super) fn end_drag(&mut self) {
+        self.gallery.reorder = None;
         if let Some(viewer) = &mut self.gallery.viewer {
             viewer.drag = None;
         }
@@ -1959,6 +2037,10 @@ impl App {
 
     pub(super) fn paint_gallery(&self, dc: HDC) {
         let area = layout::bounds(self.window);
+        if self.flow.screen == Screen::Duplicates {
+            self.paint_duplicates(dc, area);
+            return;
+        }
         if matches!(
             self.flow.screen,
             Screen::Photos | Screen::Trash | Screen::Albums
