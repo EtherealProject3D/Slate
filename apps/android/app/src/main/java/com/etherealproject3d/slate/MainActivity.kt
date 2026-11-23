@@ -1814,8 +1814,10 @@ class MainActivity : ComponentActivity() {
             val removed = mutableSetOf<String>()
             var failed = 0
             var error: String? = null
-            for (backup in selected) {
+            for ((index,backup) in selected.withIndex()) {
                 check(token == epoch.get()) { "Slate locked during backup deletion." }
+                driveVaultCall(token) { check(native(68).firstOrNull() == 1.toByte()) { "Unlock Slate to continue backup cleanup." } }
+                runOnUiThread { if (token == epoch.get()) { lastTouch=SystemClock.elapsedRealtime(); status="Removing backup ${index+1} of ${selected.size}…" } }
                 runCatching { client.trashBackup(folder, backup) }.onSuccess { removed.add(backup.fileId) }
                     .onFailure { failed++; error = it.message }
             }
