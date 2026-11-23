@@ -994,7 +994,7 @@ fn check_backups(
 
 fn local_objects(storage: &Path) -> DriveResult<Vec<String>> {
     let mut ids = Vec::new();
-    for directory in [storage.to_owned(), storage.join("recently-deleted")] {
+    for directory in [storage.to_owned()] {
         if !directory.is_dir() {
             continue;
         }

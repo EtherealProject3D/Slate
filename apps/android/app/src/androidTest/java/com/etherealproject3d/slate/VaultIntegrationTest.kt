@@ -118,8 +118,14 @@ class VaultIntegrationTest {
             assertArrayEquals(byteArrayOf(1), call(fresh, 75, name = orderedId, data = backedUpId.toByteArray()))
             assertTrue(call(fresh, 76).toString(Charsets.UTF_8).contains("${minOf(orderedId,backedUpId)}:${maxOf(orderedId,backedUpId)}"))
             call(fresh, 70, name = backedUpId, data = byteArrayOf(0))
-            call(fresh, 17, name = orderedId)
-            call(fresh, 19, name = orderedId)
+            assertFalse(call(fresh,77).toString(Charsets.UTF_8).contains(orderedId))
+            call(fresh,17,name=orderedId)
+            assertTrue(call(fresh,77).toString(Charsets.UTF_8).contains("$orderedId\ttrash"))
+            call(fresh,18,name=orderedId)
+            assertFalse(call(fresh,77).toString(Charsets.UTF_8).contains(orderedId))
+            call(fresh,17,name=orderedId)
+            call(fresh,19,name=orderedId)
+            assertTrue(call(fresh,77).toString(Charsets.UTF_8).contains("$orderedId\tdeleted"))
 
             call(fresh, 6)
 

@@ -177,6 +177,10 @@ class MainActivity : ComponentActivity() {
     private var duplicateDelete by mutableStateOf<String?>(null)
     private val duplicateCancel = AtomicBoolean(false)
     private var duplicateScanning by mutableStateOf(false)
+    private var cleanupOnly by mutableStateOf(false)
+    private var cleanupReady by mutableStateOf(false)
+    private var cleanupStates by mutableStateOf<Map<String,String>>(emptyMap())
+    private var duplicateCleanupShortcut by mutableStateOf(false)
     private var cloudComparison by mutableStateOf("Not checked yet.")
     private var manualOrder by mutableStateOf(false)
     private var draggedPhotoId by mutableStateOf<String?>(null)
@@ -350,6 +354,7 @@ class MainActivity : ComponentActivity() {
                 backupPreviewVersion++
             }
             status = if (driveReady) "Connected to Google Drive. Backups refreshed." else if (!unlocked) "Google Drive connected. Create or connect a vault to continue." else "Google account connected. Choose the backup folder below."
+            if (managingBackups && cleanupOnly && driveReady) loadCleanupCandidates()
             if (pendingJoinQr != null) startJoin()
         }
     }
@@ -703,7 +708,7 @@ class MainActivity : ComponentActivity() {
                 transferProgress(token, "Preparing the downloaded library…")
                 driveVaultCall(token) { native(44) }
             }
-            val photoIds = driveVaultCall(token) { native(37).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }
+            val photoIds = driveVaultCall(token) { native(if (upload) 78 else 37).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty) }
             transferProgress(token, "Listing backed-up photos…")
             val inventory = client.backups(folder).groupBy { it.photoId }
             val local = driveVaultCall(token) { readLibrary().let { (it.photos + it.trash).toSet() } }
@@ -796,6 +801,7 @@ class MainActivity : ComponentActivity() {
         page = target
         if (target == LibraryPage.Drive) { if (driveClient == null) connectDrive() else refreshDrive() }
         managingBackups = false
+        cleanupOnly=false; cleanupReady=false; cleanupStates=emptyMap()
         selectedBackups = emptySet()
         backupPreviewEpoch.incrementAndGet()
         albumIndex = null
@@ -936,6 +942,7 @@ class MainActivity : ComponentActivity() {
         ids = emptyList(); library = LibraryData(); selected = emptySet(); selecting = false; action = null; actionIds = emptyList()
         duplicateCancel.set(true); duplicateScanning = false; duplicatePairs = null; duplicateDelete = null; draggedPhotoId = null; manualOrder = false
         cloudComparison = "Not checked yet."
+        cleanupOnly=false; cleanupReady=false; cleanupStates=emptyMap(); duplicateCleanupShortcut=false
         clearPhoto(); busy = false
         libraryTransfer = false; cancelLibraryTransfer = false
         localLinkPin = ""
@@ -951,6 +958,7 @@ class MainActivity : ComponentActivity() {
         driveRefreshPending = false
         restoreRequest = null
         managingBackups = false
+        cleanupOnly=false; cleanupReady=false; cleanupStates=emptyMap()
         selectedBackups = emptySet()
         confirmBackupDelete = false
         backupPreviewEpoch.incrementAndGet()
@@ -1319,6 +1327,7 @@ class MainActivity : ComponentActivity() {
                         if (driveReady) OutlinedButton(onClick = {
                             selectedBackups = emptySet()
                             managingBackups = true
+                            cleanupOnly=false; cleanupReady=false; cleanupStates=emptyMap()
                             backupPreviewEpoch.incrementAndGet()
                             backupPreviewVersion++
                         }, enabled = !busy) { Text("Manage backups") }
@@ -1530,7 +1539,7 @@ class MainActivity : ComponentActivity() {
             val remote = client.records(prefix, folder).map { it.name.removePrefix(prefix) }.toSet()
             val uploads = (local - remote).size; val downloads = (remote - local).size
             val backups = client.backups(folder).map { it.photoId }.toSet()
-            val photos = driveVaultCall(token) { readLibrary().let { (it.photos + it.trash).count { id -> id !in backups } } }
+            val photos = driveVaultCall(token) { readLibrary().let { it.photos.count { id -> id !in backups } } }
             val label = when { (uploads > 0 || photos > 0) && downloads > 0 -> "Changes on both devices"; uploads > 0 || photos > 0 -> "Upload needed"; downloads > 0 -> "Download needed"; else -> "Up to date" }
             "$label · $uploads local changes · $downloads cloud changes · $photos photos need backup"
         }, failed = { cloudComparison = "Couldn’t check: $it" }) { cloudComparison = it; status = it }
@@ -1594,6 +1603,7 @@ class MainActivity : ComponentActivity() {
         libraryOperation(if (ignore) "Marked as not duplicates. Upload local changes to share this decision." else "Moved to Trash.", after = {
             duplicatePairs = duplicatePairs?.filter { candidate -> if (ignore) candidate != pair else candidate.first != remove && candidate.second != remove }
             duplicateAt = duplicateAt.coerceAtMost((duplicatePairs?.size ?: 1)-1).coerceAtLeast(0)
+            if (!ignore) { duplicateCleanupShortcut=true; status="Duplicates moved to Trash. Review their cloud backups to remove retained cloud copies." }
         }) {
             if (ignore) native(73,name=pair.first,data=pair.second.toByteArray()) else if (remove != null) native(17,name=remove)
         }
@@ -1603,6 +1613,7 @@ class MainActivity : ComponentActivity() {
         BackHandler { if (duplicateScanning) duplicateCancel.set(true) else if (!busy) duplicatePairs = null }
         Text("Duplicate review",style=MaterialTheme.typography.headlineMedium)
         Text(status)
+        if (duplicateCleanupShortcut) OutlinedButton(onClick=::openBackupCleanup,enabled=!busy) { Text("Review cloud backups") }
         OutlinedButton(onClick={ if (duplicateScanning) { duplicateCancel.set(true); status="Canceling scan…" } else duplicatePairs=null }, enabled=duplicateScanning || !busy) { Text(if (duplicateScanning) "Cancel scan" else "Back to photos") }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         val pairs = duplicatePairs.orEmpty(); val pair = pairs.getOrNull(duplicateAt)
@@ -1636,23 +1647,77 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun readCleanupStates(token: Long): Map<String,String> = driveVaultCall(token) {
+        native(77).toString(Charsets.UTF_8).lineSequence().filter(String::isNotEmpty).associate { line ->
+            val fields=line.split('\t'); fields[0] to fields[1]
+        }
+    }
+    private fun checkCleanupCloudCurrent(client: SlateDrive, token: Long, folder: DriveFolder) {
+        val vault=driveVaultCall(token) { native(33).toString(Charsets.UTF_8) }
+        val known=driveVaultCall(token) { native(34).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty).toSet() }
+        val prefix="slate-sync-$vault-change-"
+        check(client.records(prefix,folder).none { it.name.removePrefix(prefix) !in known }) {
+            "Download cloud changes before cleanup; another device has changes you haven’t received."
+        }
+    }
+    private fun loadCleanupCandidates() {
+        val folder=driveVaultFolder
+        cleanupReady=false; selectedBackups=emptySet(); cleanupStates=emptyMap()
+        if (folder == null) { status="Connect Google Drive and refresh this vault’s backups first."; return }
+        status="Checking recorded deletions against this vault’s backups…"
+        driveOperation({client,token ->
+            val states=readCleanupStates(token)
+            checkCleanupCloudCurrent(client,token,folder)
+            states
+        },failed={cleanupReady=false}) { states ->
+            cleanupStates=states; cleanupReady=true
+            status="Review backups of recorded deletions. Photos missing only because they weren’t downloaded are excluded."
+        }
+    }
+    private fun openBackupCleanup() {
+        if (busy) return
+        duplicatePairs=null
+        if (driveClient == null || driveVaultFolder == null || !driveReady) {
+            navigate(LibraryPage.Drive)
+            status="Connect Google Drive, then choose Manage backups → Clean up backups."
+            return
+        }
+        page=LibraryPage.Drive; managingBackups=true; cleanupOnly=true
+        backupPreviewEpoch.incrementAndGet(); backupPreviewVersion++
+        loadCleanupCandidates()
+    }
+
     @Composable
     private fun ColumnScope.ManageBackups() {
         BackHandler { if (!busy) leaveBackupManager() }
-        Text("Manage backups", style = MaterialTheme.typography.titleLarge)
-        Text("Select photo previews to remove their cloud copies. Photos you upload again will create new backups.")
+        val visibleBackups=if (cleanupOnly) driveBackups.filter { cleanupReady && it.photoId in cleanupStates } else driveBackups
+        Text(if (cleanupOnly) "Clean up backups" else "Manage backups", style = MaterialTheme.typography.titleLarge)
+        Text(if (cleanupOnly) "Only backups of photos recorded in Trash or permanently deleted from this vault. Missing local downloads never qualify." else "Select photo previews to remove their cloud copies. Photos you upload again will create new backups.")
+        if (cleanupOnly) {
+            val trashCount=visibleBackups.count { cleanupStates[it.photoId]=="trash" }
+            Text(if (cleanupReady) "${visibleBackups.size} eligible backups · $trashCount in Slate Trash · ${visibleBackups.size-trashCount} permanently deleted · ${selectedBackups.size} selected" else "Cleanup isn’t ready. $status")
+        }
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = ::leaveBackupManager, enabled = !busy) { Text("Back to Google Drive") }
             OutlinedButton(onClick = {
                 backupPreviewEpoch.incrementAndGet()
                 selectedBackups = emptySet()
+                if (cleanupOnly) { cleanupReady=false; cleanupStates=emptyMap() }
                 refreshDrive()
             }, enabled = !busy) { Text("Refresh") }
             Button(onClick = { confirmBackupDelete = true }, enabled = !busy && selectedBackups.isNotEmpty()) {
-                Text("Delete from Drive (${selectedBackups.size})")
+                Text(if (cleanupOnly) "Remove selected backups (${selectedBackups.size})" else "Delete from Drive (${selectedBackups.size})")
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick={
+                cleanupOnly=!cleanupOnly; selectedBackups=emptySet(); backupPreviewEpoch.incrementAndGet(); backupPreviewVersion++
+                if (cleanupOnly) loadCleanupCandidates() else { cleanupReady=false; cleanupStates=emptyMap() }
+            },enabled=!busy) { Text(if (cleanupOnly) "All backups" else "Clean up backups") }
+            if (cleanupOnly) OutlinedButton(onClick={
+                val visible=visibleBackups.map {it.fileId}.toSet()
+                selectedBackups=if (selectedBackups==visible) emptySet() else visible
+            },enabled=!busy && cleanupReady && visibleBackups.isNotEmpty()) { Text(if (visibleBackups.isNotEmpty() && selectedBackups.size==visibleBackups.size) "Clear selection" else "Select all") }
             OutlinedButton(onClick = { backupListView = !backupListView; saveBackupView() }) { Text(if (backupListView) "Grid view" else "List view") }
             OutlinedButton(onClick = { backupHidden = !backupHidden; backupPreviewEpoch.incrementAndGet(); backupPreviewVersion++; saveBackupView() }, enabled = !busy) { Text(if (backupHidden) "Show thumbnails" else "Hide thumbnails") }
         }
@@ -1660,16 +1725,16 @@ class MainActivity : ComponentActivity() {
             Text("Thumbnail size")
             Slider(value = backupTileSize, onValueChange = { backupTileSize = it }, valueRange = 112f..280f, onValueChangeFinished = ::saveBackupView)
         }
-        if (driveBackups.isEmpty()) Text("This folder has no photo backups.")
+        if (visibleBackups.isEmpty() && (!cleanupOnly || cleanupReady)) Text(if (cleanupOnly) "No cloud backups match recorded deletions in this vault." else "This folder has no photo backups.")
         LazyVerticalGrid(columns = if (backupListView) GridCells.Fixed(1) else GridCells.Adaptive(backupTileSize.dp), modifier = Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            itemsIndexed(driveBackups, key = { _, backup -> backup.fileId }) { index, backup ->
+            itemsIndexed(visibleBackups, key = { _, backup -> backup.fileId }) { index, backup ->
                 key(backupPreviewVersion) { BackupPreview(backup, index + 1) }
             }
         }
         if (confirmBackupDelete) {
-            AlertDialog(onDismissRequest = { confirmBackupDelete = false }, title = { Text("Delete ${selectedBackups.size} backups from Drive?") },
-                text = { Text("Move these cloud copies to Google Drive Trash? Your device photos stay in Slate. Upload backup can upload these photos again.") },
+            AlertDialog(onDismissRequest = { confirmBackupDelete = false }, title = { Text("${if (cleanupOnly) "Remove" else "Delete"} ${selectedBackups.size} backups from Drive?") },
+                text = { Text(if (cleanupOnly) "Move these cloud copies to Google Drive Trash? Slate photos stay in Trash. Restoring a photo makes it eligible for backup again." else "Move these cloud copies to Google Drive Trash? Your device photos stay in Slate. Active photos may be backed up again.") },
                 confirmButton = { TextButton(onClick = { confirmBackupDelete = false; deleteSelectedBackups() }) { Text("Delete from Drive") } },
                 dismissButton = { TextButton(onClick = { confirmBackupDelete = false }) { Text("Cancel") } })
         }
@@ -1677,6 +1742,7 @@ class MainActivity : ComponentActivity() {
 
     private fun leaveBackupManager() {
         managingBackups = false
+        cleanupOnly=false; cleanupReady=false; cleanupStates=emptyMap()
         selectedBackups = emptySet()
         backupPreviewEpoch.incrementAndGet()
     }
@@ -1736,9 +1802,15 @@ class MainActivity : ComponentActivity() {
 
     private fun deleteSelectedBackups() {
         val folder = driveVaultFolder ?: return
+        val cleaning=cleanupOnly
         val selected = driveBackups.filter { it.fileId in selectedBackups }
         backupPreviewEpoch.incrementAndGet()
         driveOperation({ client, token ->
+            if (cleaning) {
+                val eligible=readCleanupStates(token)
+                check(selected.all { it.photoId in eligible }) { "The deletion state changed. Refresh cleanup and review the list again." }
+                checkCleanupCloudCurrent(client,token,folder)
+            }
             val removed = mutableSetOf<String>()
             var failed = 0
             var error: String? = null
@@ -1748,7 +1820,7 @@ class MainActivity : ComponentActivity() {
                     .onFailure { failed++; error = it.message }
             }
             Triple(removed, failed, error)
-        }) { (removed, failed, error) ->
+        }, failed={ if (cleaning) { cleanupReady=false; selectedBackups=emptySet() } }) { (removed, failed, error) ->
             driveBackups = driveBackups.filter { it.fileId !in removed }
             selectedBackups = selectedBackups - removed
             backupPreviewVersion++

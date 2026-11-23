@@ -5,6 +5,23 @@ use crate::*;
 impl LocalVault {
     pub fn replication_command(&mut self, op: u32, name: &str, data: &[u8]) -> Result<Vec<u8>> {
         match op {
+            78 => Ok(self.list()?.join("\n").into_bytes()),
+            77 => Ok(self
+                .backup_cleanup_candidates()?
+                .into_iter()
+                .map(|(id, state)| {
+                    format!(
+                        "{id}\t{}",
+                        if state == crate::sync::PhotoState::Trash {
+                            "trash"
+                        } else {
+                            "deleted"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes()),
             47 => Ok(self.cloud_namespace()?.into_bytes()),
             48 => Ok(vec![u8::from(
                 self.read_encrypted_backup(name, data).is_ok(),

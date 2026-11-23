@@ -132,3 +132,19 @@ icon rendition of F5 Stone & Silver with desaturated blue slate facets, followed
 by background removal for an adaptive foreground. Both used the built-in image tool.
 
 Deferred: MEGA support and additional slow-connection transfer improvements.
+
+
+### Slate 0.5.1 — manual backup cleanup
+
+In Cloud & Vaults → Manage backups, choose **Clean up backups** to review cloud
+copies of photos recorded in Slate Trash or permanently deleted. The filtered
+view includes previews, counts, individual selection, and Select all. Confirm
+Remove selected backups to move cloud files to Google Drive Trash; local photos
+and library change records are retained. No automatic cloud deletion is enabled.
+The duplicate-review screen offers Review cloud backups after moving a copy to Trash.
+
+Cleanup never infers deletion from a missing local file. It rechecks eligibility
+at confirmation and blocks if a download is incomplete or unknown cloud changes
+need downloading first. Active/restored local photos are protected. Photos in
+Slate Trash are excluded from new uploads so cleanup is not immediately undone;
+restoring one makes it eligible for backup again. Update both devices before use.

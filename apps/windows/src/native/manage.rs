@@ -8,6 +8,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Manage {
     entries: Vec<(String, drive::RemoteBackup)>,
+    cleanup: Option<Cleanup>,
     previews: Vec<Option<gallery::Picture>>,
     selected: HashSet<String>,
     cache: std::collections::HashMap<String, gallery::Picture>,
@@ -23,6 +24,12 @@ pub(super) struct Manage {
     notice: String,
     job: Option<Job>,
 }
+#[derive(Clone)]
+struct Cleanup {
+    eligible: std::collections::BTreeMap<String, slate_core::sync::PhotoState>,
+    prefix: String,
+    known: HashSet<String>,
+}
 enum Request {
     Page(
         usize,
@@ -31,8 +38,9 @@ enum Request {
         bool,
         Option<Vec<(String, drive::RemoteBackup)>>,
         HashSet<String>,
+        Option<Cleanup>,
     ),
-    Delete(Vec<(String, drive::RemoteBackup)>),
+    Delete(Vec<(String, drive::RemoteBackup)>, Option<Cleanup>),
 }
 enum Event {
     Inventory(Vec<(String, drive::RemoteBackup)>, usize),
@@ -54,7 +62,7 @@ impl Drop for Job {
 }
 impl Job {
     fn start(root: PathBuf, namespace: String, request: Request) -> Self {
-        let deleting = matches!(request, Request::Delete(_));
+        let deleting = matches!(request, Request::Delete(..));
         let canceled = Arc::new(AtomicBool::new(false));
         let cancel = canceled.clone();
         let (send, events) = mpsc::sync_channel(1);
@@ -83,9 +91,23 @@ fn transfer(
         return Ok(());
     }
     drive.scope(namespace)?;
+    let guard = match &request {
+        Request::Page(_, _, _, _, _, _, guard) | Request::Delete(_, guard) => guard,
+    };
+    if let Some(guard) = guard
+        && drive.records(&guard.prefix, false)?.iter().any(|record| {
+            !guard
+                .known
+                .contains(record.name.strip_prefix(&guard.prefix).unwrap_or(""))
+        })
+    {
+        return Err(
+            "Download cloud changes before cleanup; another device has changes you haven’t received.",
+        );
+    }
     match request {
-        Request::Page(requested, capacity, columns, hidden, cached, skip) => {
-            let entries: Vec<_> = if let Some(cached) = cached {
+        Request::Page(requested, capacity, columns, hidden, cached, skip, cleanup) => {
+            let mut entries: Vec<_> = if let Some(cached) = cached {
                 cached
             } else {
                 drive
@@ -93,6 +115,9 @@ fn transfer(
                     .into_iter()
                     .collect()
             };
+            if let Some(cleanup) = cleanup {
+                entries.retain(|(id, _)| cleanup.eligible.contains_key(id));
+            }
             let page = requested.min(
                 entries
                     .len()
@@ -126,7 +151,7 @@ fn transfer(
                 }
             }
         }
-        Request::Delete(entries) => {
+        Request::Delete(entries, _) => {
             for (id, backup) in entries {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(());
@@ -232,6 +257,13 @@ impl App {
         }
         true
     }
+    pub(super) fn backup_cleanup_active(&self) -> bool {
+        self.managed_backups.cleanup.is_some()
+    }
+    pub(super) fn backup_cleanup_all_selected(&self) -> bool {
+        !self.managed_backups.entries.is_empty()
+            && self.managed_backups.selected.len() == self.managed_backups.entries.len()
+    }
     pub(super) fn backup_view_list(&self) -> bool {
         self.managed_backups.list
     }
@@ -317,9 +349,53 @@ impl App {
                     Some(self.managed_backups.entries.clone())
                 },
                 skip,
+                self.managed_backups.cleanup.clone(),
             ),
         ));
         self.page(Screen::DriveManage, "Loading photo previews from Drive…");
+    }
+    fn cleanup_guard(&mut self) -> Result<Cleanup> {
+        let eligible = self.store.backup_cleanup_candidates()?;
+        let prefix = format!("slate-sync-{}-change-", self.store.vault.sync_id()?);
+        Ok(Cleanup {
+            eligible,
+            prefix,
+            known: self.store.sync_entries()?.into_iter().collect(),
+        })
+    }
+    pub(super) fn open_backup_cleanup(&mut self) -> Result<()> {
+        self.drive_page();
+        if !self.flow.drive_restore_available() {
+            text(
+                self.status,
+                "Connect Google Drive, then choose Manage backups → Clean up backups.",
+            );
+            return Ok(());
+        }
+        self.manage_command(61)?;
+        self.managed_backups.job = None;
+        self.managed_backups.entries.clear();
+        self.managed_backups.cleanup = Some(self.cleanup_guard()?);
+        self.load_backup_page(0);
+        Ok(())
+    }
+    fn cleanup_summary(&self) -> String {
+        let state = &self.managed_backups;
+        let Some(cleanup) = &state.cleanup else {
+            return String::new();
+        };
+        let trash = state
+            .entries
+            .iter()
+            .filter(|(id, _)| {
+                cleanup.eligible.get(id) == Some(&slate_core::sync::PhotoState::Trash)
+            })
+            .count();
+        let deleted = state.entries.len() - trash;
+        format!(
+            "Cleanup: {trash} in Trash · {deleted} permanently deleted · {} selected",
+            state.selected.len()
+        )
     }
     pub(super) fn manage_command(&mut self, id: usize) -> Result<()> {
         if id == 61 && self.flow.screen == Screen::Drive && self.flow.drive_restore_available() {
@@ -352,6 +428,32 @@ impl App {
             return Ok(());
         }
         match id {
+            90 => {
+                self.managed_backups.cleanup = if self.managed_backups.cleanup.is_some() {
+                    None
+                } else {
+                    Some(self.cleanup_guard()?)
+                };
+                self.managed_backups.entries.clear();
+                self.managed_backups.selected.clear();
+                self.managed_backups.cache.clear();
+                self.managed_backups.cache_order.clear();
+                self.load_backup_page(0);
+            }
+            91 if self.managed_backups.cleanup.is_some() => {
+                if self.managed_backups.selected.len() == self.managed_backups.entries.len() {
+                    self.managed_backups.selected.clear();
+                } else {
+                    self.managed_backups.selected = self
+                        .managed_backups
+                        .entries
+                        .iter()
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                }
+                self.render();
+                text(self.status, &self.cleanup_summary());
+            }
             69 => {
                 self.managed_backups.list = !self.managed_backups.list;
                 self.save_backup_view();
@@ -363,14 +465,49 @@ impl App {
                 self.load_backup_page(self.managed_backups.page);
             }
             62 => {
+                if self.managed_backups.cleanup.is_some() {
+                    self.managed_backups.cleanup = Some(self.cleanup_guard()?);
+                }
                 self.managed_backups.entries.clear();
+                self.managed_backups.selected.clear();
                 self.load_backup_page(0);
             }
             63 if !self.managed_backups.selected.is_empty() => {
                 self.managed_backups.confirming = true;
-                self.page(Screen::DriveManage, &format!("Move {} selected cloud copies to Google Drive Trash? Device photos stay in Slate. Upload backup can upload them again.", self.managed_backups.selected.len()));
+                let note = if self.managed_backups.cleanup.is_some() {
+                    "Slate photos stay in Trash. Restoring a photo makes it eligible for backup again."
+                } else {
+                    "Device photos stay in Slate. Active photos may be backed up again."
+                };
+                self.page(
+                    Screen::DriveManage,
+                    &format!(
+                        "Move {} selected cloud copies to Google Drive Trash? {note}",
+                        self.managed_backups.selected.len()
+                    ),
+                );
             }
             64 if self.managed_backups.confirming => {
+                if self.managed_backups.cleanup.is_some() {
+                    let guard = self.cleanup_guard()?;
+                    if self
+                        .managed_backups
+                        .selected
+                        .iter()
+                        .any(|id| !guard.eligible.contains_key(id))
+                    {
+                        self.managed_backups.cleanup = Some(guard);
+                        self.managed_backups.entries.clear();
+                        self.managed_backups.selected.clear();
+                        self.load_backup_page(0);
+                        text(
+                            self.status,
+                            "The deletion state changed. Review the refreshed cleanup list before removing backups.",
+                        );
+                        return Ok(());
+                    }
+                    self.managed_backups.cleanup = Some(guard);
+                }
                 let selected = self
                     .managed_backups
                     .entries
@@ -382,7 +519,7 @@ impl App {
                 self.managed_backups.job = Some(Job::start(
                     self.root.clone(),
                     self.store.cloud_namespace()?,
-                    Request::Delete(selected),
+                    Request::Delete(selected, self.managed_backups.cleanup.clone()),
                 ));
                 self.page(
                     Screen::DriveManage,
@@ -423,12 +560,17 @@ impl App {
         } else if self.managed_backups.confirming {
             &[64, 68]
         } else {
-            &[62, 63, 67, 69, 70]
+            if self.managed_backups.cleanup.is_some() {
+                &[62, 63, 67, 69, 70, 90, 91]
+            } else {
+                &[62, 63, 67, 69, 70, 90]
+            }
         }
     }
     pub(super) fn manage_enabled(&self, id: usize) -> bool {
         match id {
             63 => !self.managed_backups.selected.is_empty(),
+            91 => !self.managed_backups.entries.is_empty(),
             65 => self.managed_backups.page > 0,
             66 => {
                 (self.managed_backups.page + 1) * self.managed_backups.capacity
@@ -568,7 +710,22 @@ impl App {
                         24,
                     )
                 },
-                &format!("{}{}", if selected { "✓ " } else { "" }, &id[..8]),
+                &format!(
+                    "{}{}{}",
+                    if selected { "✓ " } else { "" },
+                    &id[..8],
+                    state
+                        .cleanup
+                        .as_ref()
+                        .and_then(|guard| guard.eligible.get(id))
+                        .map_or("", |state| {
+                            if *state == slate_core::sync::PhotoState::Trash {
+                                " · Trash"
+                            } else {
+                                " · Deleted"
+                            }
+                        })
+                ),
                 false,
             );
         }
@@ -576,7 +733,11 @@ impl App {
             theme::preference_text(
                 dc,
                 layout::rect(32, 150, area.right - 64, 60),
-                "No photo backups in the connected Drive folder.",
+                if state.cleanup.is_some() {
+                    "No cloud backups match recorded deletions in this vault. Undownloaded photos are excluded."
+                } else {
+                    "No photo backups in the connected Drive folder."
+                },
                 true,
             );
         }
@@ -679,6 +840,14 @@ impl App {
                     message
                 } else {
                     format!("{} {message}", self.managed_backups.notice)
+                };
+                let message = if self.managed_backups.cleanup.is_some() {
+                    format!(
+                        "{} · Only recorded deletions; never photos missing locally. {message}",
+                        self.cleanup_summary()
+                    )
+                } else {
+                    message
                 };
                 self.page(Screen::DriveManage, &message);
                 self.resize_managed_backups();

@@ -170,6 +170,8 @@ impl App {
             80..=81 => self.photo_view_command(id),
             82..=83 => self.gallery_command(id)?,
             84..=89 => self.duplicate_command(id)?,
+            90..=91 => self.manage_command(id)?,
+            92 => self.open_backup_cleanup()?,
             71..=79 => self.vault_ui_command(id)?,
             12 if self.shared_busy() && self.flow.screen == Screen::Drive => {
                 self.cancel_shared();

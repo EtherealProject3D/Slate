@@ -143,6 +143,25 @@ impl LocalVault {
         Ok(())
     }
 
+    /// Only recorded Trash/deletion states qualify. An absent local file alone
+    /// never qualifies, and an actively restored local photo is always protected.
+    pub fn backup_cleanup_candidates(&mut self) -> Result<BTreeMap<String, PhotoState>> {
+        self.vault.session()?;
+        if self.root.join("sync-applying").try_exists()? {
+            return Err(VaultError::Io);
+        }
+        self.capture_sync_changes()?;
+        let active: HashSet<_> = self.list()?.into_iter().collect();
+        Ok(self
+            .sync_index()?
+            .photo_states()
+            .filter(|(id, state)| {
+                !active.contains(*id) && matches!(state, PhotoState::Trash | PhotoState::Deleted)
+            })
+            .map(|(id, state)| (id.to_owned(), state))
+            .collect())
+    }
+
     pub fn sync_photo_ids(&mut self) -> Result<Vec<String>> {
         let index = self.sync_index()?;
         Ok(index

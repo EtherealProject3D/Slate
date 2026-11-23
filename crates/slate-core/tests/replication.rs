@@ -379,3 +379,63 @@ fn metadata_save_tolerates_a_brief_windows_reader_without_delete_sharing() {
     release.join().unwrap();
     assert_eq!(vault.albums().unwrap().rotation(&photo), 2);
 }
+
+#[test]
+fn backup_cleanup_excludes_undownloaded_photos_and_protects_restores() {
+    use slate_core::device_connect::{ApprovalHost, ApprovalJoin};
+    use slate_core::sync::PhotoState;
+    let root = Root::new();
+    let (mut source, _) = VaultSet::new(root.0.join("source"))
+        .create_pin(b"2345", &[1; 32])
+        .unwrap();
+    let active = source.import("active", b"a").unwrap();
+    let trash = source.import("trash", b"b").unwrap();
+    let deleted = source.import("deleted", b"c").unwrap();
+    source.capture_sync_changes().unwrap();
+    let host = ApprovalHost::from_device_factor(&[1; 32]);
+    let join = ApprovalJoin::new(&host.descriptor(), b"2345").unwrap();
+    let (_, packet) = host
+        .approve(
+            &VaultSet::new(root.0.join("source")),
+            &[1; 32],
+            join.request(),
+            "parent",
+        )
+        .unwrap();
+    let (mut receiver, _) = join
+        .accept(&VaultSet::new(root.0.join("receiver")), &packet, &[2; 32])
+        .unwrap();
+    for id in source.sync_entries().unwrap() {
+        receiver
+            .receive_sync_change(&source.sync_envelope(&id).unwrap())
+            .unwrap();
+    }
+    // Library records exist, but none of its photos has been downloaded.
+    assert!(receiver.list().unwrap().is_empty());
+    assert!(receiver.backup_cleanup_candidates().unwrap().is_empty());
+    source.trash_photo(&trash).unwrap();
+    source.trash_photo(&deleted).unwrap();
+    source.permanently_delete_trashed(&deleted).unwrap();
+    let upload_ids = String::from_utf8(source.replication_command(78, "", &[]).unwrap()).unwrap();
+    assert!(upload_ids.lines().any(|id| id == active));
+    assert!(!upload_ids.lines().any(|id| id == trash || id == deleted));
+    let candidates = source.backup_cleanup_candidates().unwrap();
+    assert_eq!(candidates.get(&trash), Some(&PhotoState::Trash));
+    assert_eq!(candidates.get(&deleted), Some(&PhotoState::Deleted));
+    assert!(!candidates.contains_key(&active));
+    source.restore_trashed_photo(&trash).unwrap();
+    assert!(
+        String::from_utf8(source.replication_command(78, "", &[]).unwrap())
+            .unwrap()
+            .lines()
+            .any(|id| id == trash)
+    );
+    assert!(
+        !source
+            .backup_cleanup_candidates()
+            .unwrap()
+            .contains_key(&trash)
+    );
+    source.begin_sync_apply().unwrap();
+    assert!(source.backup_cleanup_candidates().is_err());
+}

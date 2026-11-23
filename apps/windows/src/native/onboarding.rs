@@ -81,7 +81,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 89],
+    buttons: [HWND; 92],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -282,6 +282,9 @@ impl Flow {
             "Trash right",
             "Next pair",
             "Back to albums",
+            "Clean up backups",
+            "Select all",
+            "Review cloud backups",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -450,7 +453,7 @@ impl App {
                 VaultWaiting => &[77],
                 VaultDelete => &[75, 77],
                 DeviceApprove => &[78, 77],
-                Duplicates => &[85, 86, 87, 88, 89, 4],
+                Duplicates => &[85, 86, 87, 88, 89, 4, 92],
                 Albums => &[15, 5, 20, 21],
                 NewAlbum => &[16],
                 Photos if self.gallery.has_selection() => &[18, 19, 44, 45, 20, 21],
@@ -489,6 +492,7 @@ impl App {
             SaveRecovery => "Save your recovery key",
             Drive => "Cloud & Vaults",
             DriveRestore => "Restore from Google Drive",
+            DriveManage if self.backup_cleanup_active() => "Clean up backups",
             DriveManage => "Manage backups",
             VaultOptions => "Create new vault",
             VaultPin => "Connect vault from backup",
@@ -506,6 +510,30 @@ impl App {
             Link => "Link devices and sync",
         };
         text(self.title, heading);
+        text(
+            self.flow.buttons[89],
+            if self.backup_cleanup_active() {
+                "All backups"
+            } else {
+                "Clean up backups"
+            },
+        );
+        text(
+            self.flow.buttons[90],
+            if self.backup_cleanup_all_selected() {
+                "Clear selection"
+            } else {
+                "Select all"
+            },
+        );
+        text(
+            self.flow.buttons[62],
+            if self.backup_cleanup_active() {
+                "Remove selected"
+            } else {
+                "Delete from Drive"
+            },
+        );
         text(
             self.flow.buttons[79],
             if self.gallery_view.list {
@@ -1488,6 +1516,8 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
     if screen == Screen::DriveManage {
         return match id {
             67 => rect(area.right - 246, 23, 214, 38),
+            90 => rect(184, area.bottom - 62, 180, 42),
+            91 => rect(376, area.bottom - 62, 154, 42),
             69 => rect(area.right - 326, 110, 126, 34),
             70 => rect(area.right - 190, 110, 158, 34),
             62 | 68 => rect(32, area.bottom - 62, 140, 42),
@@ -1528,6 +1558,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
     if screen == Screen::Duplicates {
         return match id {
             89 => rect(24, 112, 160, 36),
+            92 => rect(196, 112, 230, 36),
             4 => rect(area.right - 150, 112, 126, 36),
             85 => rect(24, area.bottom - 58, 170, 36),
             86 => rect(206, area.bottom - 58, 130, 36),

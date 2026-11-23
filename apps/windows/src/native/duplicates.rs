@@ -9,10 +9,14 @@ pub(super) struct Review {
     at: usize,
     pictures: Vec<gallery::Picture>,
     scanning: bool,
+    removed: bool,
     skipped: usize,
 }
 impl App {
     pub(super) fn duplicate_action_enabled(&self, id: usize) -> bool {
+        if id == 92 {
+            return self.duplicates.removed;
+        }
         !(85..=88).contains(&id) || (!self.duplicates.scanning && !self.duplicates.pairs.is_empty())
     }
     pub(super) fn duplicate_command(&mut self, id: usize) -> Result<()> {
@@ -41,6 +45,7 @@ impl App {
                 86 | 87 => {
                     let id = if id == 86 { pair.first } else { pair.second };
                     self.store.trash_photo(&id)?;
+                    self.duplicates.removed = true;
                     self.duplicates
                         .pairs
                         .retain(|pair| pair.first != id && pair.second != id);

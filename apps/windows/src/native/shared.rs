@@ -249,7 +249,13 @@ fn transfer(
     if !upload {
         ask(send, canceled, 44, "", vec![])?;
     }
-    let wanted = lines(ask(send, canceled, 37, "", vec![])?)?;
+    let wanted = lines(ask(
+        send,
+        canceled,
+        if upload { 78 } else { 37 },
+        "",
+        vec![],
+    )?)?;
     let existing: HashSet<_> = lines(ask(send, canceled, 40, "", vec![])?)?
         .into_iter()
         .collect();
