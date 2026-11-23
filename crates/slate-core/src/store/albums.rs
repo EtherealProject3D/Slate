@@ -294,6 +294,10 @@ impl LocalVault {
         let _lock = self.lock_albums()?;
         let mut catalog = self.albums()?;
         edit(&mut catalog)?;
+        // Reject capacity overflow before replacing a readable catalog.
+        if catalog.presentation.len() > 10_000 || catalog.ignored_pairs.len() > 10_000 {
+            return Err(VaultError::TooLarge);
+        }
         let plain =
             Zeroizing::new(serde_json::to_vec(&catalog).map_err(|_| VaultError::InvalidFormat)?);
         let session = self.vault.session()?;
@@ -321,5 +325,34 @@ impl LocalVault {
             .open(self.root.join("albums.lock"))?;
         lock.try_lock().map_err(|_| VaultError::Io)?;
         Ok(lock)
+    }
+}
+
+#[cfg(test)]
+mod presentation_limits {
+    use super::*;
+    #[test]
+    fn rejected_metadata_capacity_keeps_the_previous_catalog_readable() {
+        let root = std::env::temp_dir().join(format!(
+            "slate-catalog-capacity-{}",
+            hex(&random::<16>().unwrap())
+        ));
+        let (mut vault, _) = crate::vault_set::VaultSet::new(&root)
+            .create_pin(b"2345", &[1; 32])
+            .unwrap();
+        vault.add_album("Keep this album").unwrap();
+        let result = vault.update_albums(|catalog| {
+            for id in 0..10_001 {
+                catalog.presentation.insert(format!("{id:032x}"), [0, 0, 0]);
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(VaultError::TooLarge)));
+        let catalog = vault.albums().unwrap();
+        assert_eq!(catalog.names(), ["Keep this album"]);
+        assert!(catalog.presentation.is_empty());
+        drop(catalog);
+        drop(vault);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
