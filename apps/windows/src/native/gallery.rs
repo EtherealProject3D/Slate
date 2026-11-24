@@ -676,6 +676,14 @@ impl App {
     }
 
     fn open_album(&mut self, album: Album) {
+        let album = if matches!(album, Album::Main) {
+            self.gallery
+                .catalog
+                .default_album()
+                .map_or(Album::Main, Album::Custom)
+        } else {
+            album
+        };
         self.gallery.album = album;
         self.gallery.in_trash = false;
         self.gallery.page = 0;
@@ -1607,7 +1615,7 @@ impl App {
         let note = if assigned {
             ""
         } else {
-            " Photos were saved in Main Album because the album update failed."
+            " Photos were saved in the default album because the album update failed."
         };
         text(
             self.status,
@@ -1623,7 +1631,7 @@ impl App {
     pub(super) fn cancel_import(&mut self) -> Option<String> {
         self.gallery.import.take().map(|import| {
             format!(
-                "Import stopped when Slate locked. {} saved photos are in Main Album.",
+                "Import stopped when Slate locked. {} saved photos are in this vault.",
                 import.added.len()
             )
         })
