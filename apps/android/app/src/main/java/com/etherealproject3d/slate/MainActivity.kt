@@ -110,6 +110,7 @@ private data class LibraryData(
     val rotations: Map<String,Int> = emptyMap(),
     val albumOrder: List<String> = emptyList(),
     val pendingRemovals: List<String> = emptyList(),
+    val defaultAlbum: Int? = null,
 )
 
 private data class SmartPrepared(val folder: DriveFolder,val rows: List<DriveRecord>,val changes: List<Pair<String,ByteArray>>,val prefix: String,val plan: org.json.JSONObject)
@@ -117,7 +118,7 @@ private data class SmartResult(val library: LibraryData?,val message: String,val
 private data class DuplicateCandidate(val first: String, val second: String, val exact: Boolean)
 private data class PhotoFingerprint(val id: String, val exact: String, val hash: Long, val width: Int, val height: Int, val color: List<Int>)
 
-private enum class LibraryAction { NewAlbum, DeleteAlbum, Move, Delete, Restore, DeleteForever, Export, PhotoMenu }
+private enum class LibraryAction { NewAlbum, DeleteAlbum, RemoveMainAlbum, Move, Delete, Restore, DeleteForever, Export, PhotoMenu }
 
 class MainActivity : ComponentActivity() {
     private val worker = VaultWorker()
@@ -180,6 +181,9 @@ class MainActivity : ComponentActivity() {
     private var duplicateDelete by mutableStateOf<String?>(null)
     private val duplicateCancel = AtomicBoolean(false)
     private var duplicateScanning by mutableStateOf(false)
+    private var backupViewOptions by mutableStateOf(false)
+    private var backupMissingOnly by mutableStateOf(false)
+    private var confirmBackupRestore by mutableStateOf(false)
     private var cleanupOnly by mutableStateOf(false)
     private var cleanupReady by mutableStateOf(false)
     private var cleanupStates by mutableStateOf<Map<String,String>>(emptyMap())
@@ -411,6 +415,7 @@ class MainActivity : ComponentActivity() {
             val recovery = windowsKey?.toByteArray(Charsets.US_ASCII) ?: byteArrayOf()
             try {
                 val header = source?.let(::readWindowsHeader) ?: byteArrayOf()
+                if(source==null) checkCleanupCloudCurrent(client,token,driveVaultFolder ?: error("Choose a backup folder."))
                 if (source != null) check(driveVaultCall(token) { native(25, pass = recovery, device = header).first() == 1.toByte() }) {
                     "This recovery key does not open the selected Windows vault header."
                 }
@@ -420,12 +425,12 @@ class MainActivity : ComponentActivity() {
                 for ((index, backup) in backups.withIndex()) {
                     check(token == epoch.get()) { "Slate locked during restore." }
                     runOnUiThread {
-                        if (token == epoch.get()) driveRestoreStatus = "Restoring ${index + 1} of ${backups.size}…"
+                        if (token == epoch.get()) {lastTouch=SystemClock.elapsedRealtime();driveRestoreStatus = "Restoring ${index + 1} of ${backups.size}…"}
                     }
                     val result = runCatching {
                         val ciphertext = client.download(backup)
                         driveVaultCall(token) {
-                            native(24, pass = recovery, device = header, data = ciphertext, name = backup.photoId).first().toInt()
+                            if(header.isEmpty()) native(95,data=ciphertext,name=backup.photoId).first().toInt() else native(24, pass = recovery, device = header, data = ciphertext, name = backup.photoId).first().toInt()
                         }
                     }.getOrElse { error ->
                         if (firstError == null) firstError = error.cause?.message ?: error.message
@@ -439,6 +444,7 @@ class MainActivity : ComponentActivity() {
         }, failed = { driveRestoreStatus = it }) { (data, results, restoredIds, firstError) ->
             applyLibrary(data)
             restoredSourceIds = restoredSourceIds + restoredIds
+            selectedBackups=emptySet()
             driveRestoreStatus = buildString {
                 append("${results[1]} restored")
                 if (results[0] > 0) append(" · ${results[0]} already present")
@@ -844,10 +850,12 @@ class MainActivity : ComponentActivity() {
         val trash = native(15).toString(Charsets.UTF_8).lineSequence().filter(String::isNotEmpty).toList()
         val albums = mutableListOf<String>()
         val membership = mutableMapOf<String, Int>()
+        var defaultAlbum:Int?=null
         val raw = native(11)
         try {
             for (line in raw.toString(Charsets.UTF_8).lineSequence()) {
                 val fields = line.split('\t', limit = 3)
+                if (fields.size == 2 && fields[0] == "D") defaultAlbum=fields[1].toInt()
                 if (fields.size == 2 && fields[0] == "A") albums.add(fields[1])
                 if (fields.size == 3 && fields[0] == "P") membership[fields[1]] = fields[2].toInt()
             }
@@ -857,7 +865,7 @@ class MainActivity : ComponentActivity() {
             val fields = line.split('\t'); fields[0] to fields[1].toInt()
         }
         val albumOrder = native(74, name = "album").toString(Charsets.UTF_8).lines().filter(String::isNotEmpty)
-        return LibraryData(photos, trash, albums, membership, identity, rotations, albumOrder, native(91).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty))
+        return LibraryData(photos, trash, albums, membership, identity, rotations, albumOrder, native(91).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty),defaultAlbum)
     }
 
     private fun applyLibrary(data: LibraryData) {
@@ -866,6 +874,7 @@ class MainActivity : ComponentActivity() {
             vaultLabel = data.identity.take(8)
         }
         library = data
+        if(albumIndex==-1 && data.defaultAlbum!=null) albumIndex=data.defaultAlbum
         ids = when (page) {
             LibraryPage.Trash -> data.trash
             LibraryPage.Albums -> data.albumOrder.filter { data.membership[it] == albumIndex?.takeIf { index -> index >= 0 } }
@@ -878,7 +887,7 @@ class MainActivity : ComponentActivity() {
         page = target
         if (target == LibraryPage.Drive) { if (driveClient == null) connectDrive() else refreshDrive() }
         managingBackups = false
-        cleanupOnly=false; cleanupReady=false; cleanupStates=emptyMap()
+        cleanupOnly=false; backupMissingOnly=false; cleanupReady=false; cleanupStates=emptyMap()
         selectedBackups = emptySet()
         backupPreviewEpoch.incrementAndGet()
         albumIndex = null
@@ -1019,7 +1028,7 @@ class MainActivity : ComponentActivity() {
         ids = emptyList(); library = LibraryData(); selected = emptySet(); selecting = false; action = null; actionIds = emptyList()
         duplicateCancel.set(true); duplicateScanning = false; duplicatePairs = null; duplicateDelete = null; draggedPhotoId = null; manualOrder = false
         cloudComparison = "Not checked yet."
-        cleanupOnly=false; cleanupReady=false; cleanupStates=emptyMap(); duplicateCleanupShortcut=false
+        cleanupOnly=false; backupMissingOnly=false; cleanupReady=false; cleanupStates=emptyMap(); duplicateCleanupShortcut=false
         clearPhoto(); busy = false
         libraryTransfer = false; cancelLibraryTransfer = false
         syncPreview=null; moreSyncOptions=false; retrySync=false
@@ -1036,9 +1045,9 @@ class MainActivity : ComponentActivity() {
         driveRefreshPending = false
         restoreRequest = null
         managingBackups = false
-        cleanupOnly=false; cleanupReady=false; cleanupStates=emptyMap()
+        cleanupOnly=false; backupMissingOnly=false; cleanupReady=false; cleanupStates=emptyMap()
         selectedBackups = emptySet()
-        confirmBackupDelete = false
+        confirmBackupDelete = false; confirmBackupRestore=false
         backupPreviewEpoch.incrementAndGet()
         linkQr = null
         linkRelay = null
@@ -1212,6 +1221,7 @@ class MainActivity : ComponentActivity() {
                     OutlinedButton(onClick = { openAction(LibraryAction.NewAlbum) }, enabled = !busy) { Text("New album") }
                 } else {
                     if (album != null) OutlinedButton(onClick = { navigate(LibraryPage.Albums) }, enabled = !busy) { Text("Back to albums") }
+                    if(album==-1 && library.albums.isNotEmpty()) OutlinedButton(onClick={openAction(LibraryAction.RemoveMainAlbum)},enabled=!busy){Text("Remove Main Album")}
                     if (album != null && album >= 0 && ids.isEmpty()) {
                         OutlinedButton(onClick = { openAction(LibraryAction.DeleteAlbum) }, enabled = !busy) { Text("Delete album") }
                     }
@@ -1274,8 +1284,8 @@ class MainActivity : ComponentActivity() {
                 LazyVerticalGrid(state = gridState, columns = if (galleryListView) GridCells.Fixed(1) else GridCells.Adaptive(galleryTileSize.dp), modifier = Modifier.weight(1f).then(dragModifier),
                     horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (inAlbums) {
-                        items(library.albums.size + 1) { position ->
-                            val index = position - 1
+                        items(library.albums.size + if(library.defaultAlbum==null) 1 else 0) { position ->
+                            val index = position - if(library.defaultAlbum==null) 1 else 0
                             val name = library.albums.getOrNull(index) ?: "Main Album"
                             val photos = library.photos.filter { library.membership[it] == index.takeIf { it >= 0 } }
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1284,7 +1294,7 @@ class MainActivity : ComponentActivity() {
                                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(if (galleryListView) "$name · Empty album" else "Empty album") }
                                 }
                                 if (!galleryListView) {
-                                    Text(name, style = MaterialTheme.typography.titleMedium)
+                                    Text(if(index==library.defaultAlbum) "$name · Default" else name, style = MaterialTheme.typography.titleMedium)
                                     Text(if (photos.size == 1) "1 photo" else "${photos.size} photos", style = MaterialTheme.typography.bodySmall)
                                 }
                             }
@@ -1306,18 +1316,32 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun ColumnScope.DrivePanel() {
+        restoreRequest?.let { backups ->
+            var key by remember { mutableStateOf("") }
+            AlertDialog(onDismissRequest = { restoreRequest = null }, title = { Text("Restore Windows backups") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Enter the 64-character recovery key saved when you set up your Windows vault.")
+                        OutlinedTextField(value = key, onValueChange = { value ->
+                            key = value.filterNot(Char::isWhitespace).take(64)
+                        }, label = { Text("Windows recovery key") }, singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                    }
+                }, confirmButton = {
+                    TextButton(enabled = key.length == 64, onClick = {
+                        val recovery = key
+                        key = ""
+                        restoreRequest = null
+                        restoreDriveBackups(backups, recovery)
+                    }) { Text("Restore") }
+                }, dismissButton = { TextButton(onClick = { restoreRequest = null }) { Text("Cancel") } })
+        }
         if (managingBackups) { ManageBackups(); return }
         VaultManagementWizard()
         syncPreview?.let { preview -> AlertDialog(onDismissRequest={syncPreview=null},title={Text("Review sync")},text={Text(describePlan(preview.plan))},confirmButton={TextButton(onClick={syncPreview=null;runSmartSync(syncMode,preview)},enabled=!busy){Text(if(syncMode=="sync")"Start sync" else if(syncMode=="upload")"Upload only" else "Download only")}},dismissButton={TextButton(onClick={syncPreview=null}){Text("Cancel")}}) }
         val saved = driveDestination
         val account = driveAccount
-        val local = remember(library) { (library.photos + library.trash).toSet() }
-        val missing = remember(driveBackups, local, restoredSourceIds) {
-            driveBackups.filter { it.photoId !in local && it.photoId !in restoredSourceIds }
-                .groupBy { it.photoId }.values.mapNotNull { copies ->
-                    copies.first().takeIf { first -> copies.all { it.checksum == first.checksum } }
-                }
-        }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1384,7 +1408,7 @@ class MainActivity : ComponentActivity() {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Backups", style = MaterialTheme.typography.titleLarge)
                     Text("Upload local changes sends this device’s edits to Drive. Download cloud changes brings other devices’ edits here, including albums, order, rotation, and Trash.")
-                    Text("Recover missing photos retrieves individual backed-up originals missing from this device; it does not synchronize the library.")
+                    Text("Use Sync now for everyday uploads and downloads. Browse cloud backups to inspect, restore, or remove selected copies.")
                     OutlinedButton(onClick = ::checkCloudChanges, enabled = !busy && unlocked && driveReady) { Text("Check backup status") }
                     Text(cloudComparison)
                     if (libraryTransfer) {
@@ -1410,13 +1434,7 @@ class MainActivity : ComponentActivity() {
                         if (driveReady) Button(onClick={previewSmartSync("sync")},enabled=!busy) { Text("Sync now") }
                         OutlinedButton(onClick={moreSyncOptions=!moreSyncOptions},enabled=!busy) { Text("More options") }
                         if (retrySync) OutlinedButton(onClick={runSmartSync("sync")},enabled=!busy && driveReady) { Text("Retry failed items") }
-                        if (driveReady) OutlinedButton(onClick = {
-                            selectedBackups = emptySet()
-                            managingBackups = true
-                            cleanupOnly=false; cleanupReady=false; cleanupStates=emptyMap()
-                            backupPreviewEpoch.incrementAndGet()
-                            backupPreviewVersion++
-                        }, enabled = !busy) { Text("Manage backups") }
+                        if(driveReady) OutlinedButton(onClick=::openCloudBrowser,enabled=!busy){Text("Browse cloud backups")}
                     }
                 }
             }
@@ -1430,47 +1448,6 @@ class MainActivity : ComponentActivity() {
                 }
                 if (driveFolders.isEmpty()) Button(onClick = { chooseDriveFolder(null) }, enabled = !busy) { Text("Create Slate Vault folder") }
             }
-            if (driveReady && missing.isNotEmpty()) {
-                Text("Recover individual photos", style = MaterialTheme.typography.titleMedium)
-                driveRestoreStatus?.let { Text(it) }
-                if (missing.isEmpty()) Text("No additional backups found in this folder.")
-                else Text("${missing.size} backups are missing from the local library and Trash.")
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { requestRestore(missing) }, enabled = !busy && missing.isNotEmpty()) { Text("Restore all") }
-
-                }
-            }
-        }
-        if (driveReady && missing.isNotEmpty()) {
-            androidx.compose.foundation.lazy.LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(missing.size, key = { missing[it].fileId }) { index ->
-                    val backup = missing[index]
-                    OutlinedButton(onClick = { requestRestore(listOf(backup)) }, enabled = !busy) {
-                        Text("Restore backup ${backup.photoId.take(8)}")
-                    }
-                }
-            }
-        }
-        restoreRequest?.let { backups ->
-            var key by remember { mutableStateOf("") }
-            AlertDialog(onDismissRequest = { restoreRequest = null }, title = { Text("Restore Windows backups") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Enter the 64-character recovery key saved when you set up your Windows vault.")
-                        OutlinedTextField(value = key, onValueChange = { value ->
-                            key = value.filterNot(Char::isWhitespace).take(64)
-                        }, label = { Text("Windows recovery key") }, singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                    }
-                }, confirmButton = {
-                    TextButton(enabled = key.length == 64, onClick = {
-                        val recovery = key
-                        key = ""
-                        restoreRequest = null
-                        restoreDriveBackups(backups, recovery)
-                    }) { Text("Restore") }
-                }, dismissButton = { TextButton(onClick = { restoreRequest = null }) { Text("Cancel") } })
         }
         if (linkPinPrompt) {
             var pin by remember { mutableStateOf("") }
@@ -1743,7 +1720,7 @@ class MainActivity : ComponentActivity() {
         val known=driveVaultCall(token) { native(34).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty).toSet() }
         val prefix="slate-sync-$vault-change-"
         check(client.records(prefix,folder).none { it.name.removePrefix(prefix) !in known }) {
-            "Download cloud changes before cleanup; another device has changes you haven’t received."
+            "Use Sync now first; another device has library changes this device has not received."
         }
     }
     private fun loadCleanupCandidates() {
@@ -1760,6 +1737,11 @@ class MainActivity : ComponentActivity() {
             status="Review backups of recorded deletions. Photos missing only because they weren’t downloaded are excluded."
         }
     }
+    private fun openCloudBrowser() {
+        managingBackups=true;cleanupOnly=false;backupMissingOnly=false;selectedBackups=emptySet();backupViewOptions=false
+        backupPreviewEpoch.incrementAndGet();backupPreviewVersion++
+        driveOperation({_,token->readCleanupStates(token)}) {cleanupStates=it;cleanupReady=true}
+    }
     private fun openBackupCleanup() {
         if (busy) return
         duplicatePairs=null
@@ -1768,7 +1750,7 @@ class MainActivity : ComponentActivity() {
             status="Connect Google Drive, then choose Manage backups → Clean up backups."
             return
         }
-        page=LibraryPage.Drive; managingBackups=true; cleanupOnly=true
+        page=LibraryPage.Drive; managingBackups=true; cleanupOnly=true;backupMissingOnly=false
         backupPreviewEpoch.incrementAndGet(); backupPreviewVersion++
         loadCleanupCandidates()
     }
@@ -1776,38 +1758,38 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun ColumnScope.ManageBackups() {
         BackHandler { if (!busy) leaveBackupManager() }
-        val visibleBackups=if (cleanupOnly) driveBackups.filter { cleanupReady && it.photoId in cleanupStates } else driveBackups
-        Text(if (cleanupOnly) "Clean up backups" else "Manage backups", style = MaterialTheme.typography.titleLarge)
-        Text(if (cleanupOnly) "Only backups of photos recorded in Trash or permanently deleted from this vault. Missing local downloads never qualify." else "Select photo previews to remove their cloud copies. Photos you upload again will create new backups.")
-        if (cleanupOnly) {
-            val trashCount=visibleBackups.count { cleanupStates[it.photoId]=="trash" }
-            Text(if (cleanupReady) "${visibleBackups.size} eligible backups · $trashCount in Slate Trash · ${visibleBackups.size-trashCount} permanently deleted · ${selectedBackups.size} selected" else "Cleanup isn’t ready. $status")
-        }
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = ::leaveBackupManager, enabled = !busy) { Text("Back to Google Drive") }
-            OutlinedButton(onClick = {
-                backupPreviewEpoch.incrementAndGet()
-                selectedBackups = emptySet()
-                if (cleanupOnly) { cleanupReady=false; cleanupStates=emptyMap() }
-                refreshDrive()
-            }, enabled = !busy) { Text("Refresh") }
-            Button(onClick = { confirmBackupDelete = true }, enabled = !busy && selectedBackups.isNotEmpty()) {
-                Text(if (cleanupOnly) "Remove selected backups (${selectedBackups.size})" else "Delete from Drive (${selectedBackups.size})")
+        val local=(library.photos+library.trash).toSet()
+        val visibleBackups=driveBackups.filter { if(cleanupOnly) cleanupReady && it.photoId in cleanupStates else !backupMissingOnly || (it.photoId !in local && it.photoId !in restoredSourceIds) }
+        Text("Browse cloud backups",style=MaterialTheme.typography.titleLarge)
+        driveRestoreStatus?.let {Text(it)}
+        Text("Cloud copies are separate from device photos. Select previews, then restore missing photos or remove cloud copies.")
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            listOf("All backups","Not on this device","Deleted in Slate").forEachIndexed { filter,label ->
+                val active=if(cleanupOnly) filter==2 else if(backupMissingOnly) filter==1 else filter==0
+                OutlinedButton(onClick={cleanupOnly=filter==2;backupMissingOnly=filter==1;selectedBackups=emptySet();backupPreviewEpoch.incrementAndGet();backupPreviewVersion++;if(cleanupOnly) loadCleanupCandidates()},enabled=!busy && !active){Text(label)}
             }
         }
-        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick={
-                cleanupOnly=!cleanupOnly; selectedBackups=emptySet(); backupPreviewEpoch.incrementAndGet(); backupPreviewVersion++
-                if (cleanupOnly) loadCleanupCandidates() else { cleanupReady=false; cleanupStates=emptyMap() }
-            },enabled=!busy) { Text(if (cleanupOnly) "All backups" else "Clean up backups") }
-            if (cleanupOnly) OutlinedButton(onClick={
-                val visible=visibleBackups.map {it.fileId}.toSet()
-                selectedBackups=if (selectedBackups==visible) emptySet() else visible
-            },enabled=!busy && cleanupReady && visibleBackups.isNotEmpty()) { Text(if (visibleBackups.isNotEmpty() && selectedBackups.size==visibleBackups.size) "Clear selection" else "Select all") }
-            OutlinedButton(onClick = { backupListView = !backupListView; saveBackupView() }) { Text(if (backupListView) "Grid view" else "List view") }
-            OutlinedButton(onClick = { backupHidden = !backupHidden; backupPreviewEpoch.incrementAndGet(); backupPreviewVersion++; saveBackupView() }, enabled = !busy) { Text(if (backupHidden) "Show thumbnails" else "Hide thumbnails") }
+        Text("${visibleBackups.size} shown · ${selectedBackups.size} selected" + if(cleanupOnly && !cleanupReady) " · Checking recorded deletions…" else "")
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick=::leaveBackupManager,enabled=!busy){Text("Back to Cloud & Vaults")}
+            OutlinedButton(onClick={backupPreviewEpoch.incrementAndGet();selectedBackups=emptySet();if(cleanupOnly){cleanupReady=false;cleanupStates=emptyMap()};refreshDrive()},enabled=!busy){Text("Refresh")}
+            OutlinedButton(onClick={backupViewOptions=!backupViewOptions},enabled=!busy){Text("View options")}
+            OutlinedButton(onClick={val visible=visibleBackups.map{it.fileId}.toSet();selectedBackups=if(selectedBackups==visible) emptySet() else visible},enabled=!busy && visibleBackups.isNotEmpty()){Text(if(selectedBackups.size==visibleBackups.size && visibleBackups.isNotEmpty()) "Clear selection" else "Select all shown")}
         }
-        if (!backupListView) {
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick={confirmBackupRestore=true},enabled=!busy && driveBackups.any{it.fileId in selectedBackups && it.photoId !in local}){Text("Restore selected")}
+            OutlinedButton(onClick={confirmBackupDelete=true},enabled=!busy && selectedBackups.isNotEmpty()){Text("Remove selected from cloud")}
+            OutlinedButton(onClick={selectedBackups=visibleBackups.map{it.fileId}.toSet();confirmBackupDelete=true},enabled=!busy && visibleBackups.isNotEmpty()){Text("Remove all shown (${visibleBackups.size})")}
+        }
+        if(backupViewOptions) Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick={backupListView=!backupListView;saveBackupView()},enabled=!busy){Text(if(backupListView) "Grid view" else "List view")}
+            OutlinedButton(onClick={backupHidden=!backupHidden;backupPreviewEpoch.incrementAndGet();backupPreviewVersion++;saveBackupView()},enabled=!busy){Text(if(backupHidden) "Show thumbnails" else "Hide thumbnails")}
+        }
+        if(confirmBackupRestore) {
+            val copies=driveBackups.filter{it.fileId in selectedBackups && it.photoId !in local}
+            AlertDialog(onDismissRequest={confirmBackupRestore=false},title={Text("Restore ${copies.size} photos?")},text={Text("Missing photos return to this vault. Permanently deleted photos are recovered as new copies. Existing device photos are kept.")},confirmButton={TextButton(onClick={confirmBackupRestore=false;requestRestore(copies)}){Text("Restore")}},dismissButton={TextButton(onClick={confirmBackupRestore=false}){Text("Cancel")}})
+        }
+        if (backupViewOptions && !backupListView) {
             Text("Thumbnail size")
             Slider(value = backupTileSize, onValueChange = { backupTileSize = it }, valueRange = 112f..280f, onValueChangeFinished = ::saveBackupView)
         }
@@ -1828,7 +1810,7 @@ class MainActivity : ComponentActivity() {
 
     private fun leaveBackupManager() {
         managingBackups = false
-        cleanupOnly=false; cleanupReady=false; cleanupStates=emptyMap()
+        cleanupOnly=false; backupMissingOnly=false; cleanupReady=false; cleanupStates=emptyMap()
         selectedBackups = emptySet()
         backupPreviewEpoch.incrementAndGet()
     }
@@ -1859,7 +1841,9 @@ class MainActivity : ComponentActivity() {
             }
             onDispose { disposed.set(true); preview?.let(::retirePhoto) }
         }
-        val selectable = !busy && (backupHidden || preview != null)
+        val selectable = !busy
+        val state=when(backup.photoId){in library.photos->"On this device";in library.trash->"In Slate Trash";in restoredSourceIds->"Recovered";else->if(backup.photoId in cleanupStates) "Deleted in Slate" else "Not on this device"}
+        Column {
         OutlinedCard(onClick = {
             selectedBackups = if (backup.fileId in selectedBackups) selectedBackups - backup.fileId else selectedBackups + backup.fileId
         }, enabled = selectable, modifier = Modifier.fillMaxWidth()) {
@@ -1868,7 +1852,7 @@ class MainActivity : ComponentActivity() {
                     Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                         if (backupHidden) Text("◇") else preview?.let { Image(it.bitmap.asImageBitmap(), "Backup $number", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } ?: Text("…")
                     }
-                    Text("${if (backup.fileId in selectedBackups) "✓ " else ""}Backup $number · ${backup.photoId.take(8)}")
+                    Text("${if (backup.fileId in selectedBackups) "✓ " else ""}Backup $number · $state")
                 }
             } else {
                 Box(Modifier.fillMaxWidth().aspectRatio(1f), contentAlignment = Alignment.Center) {
@@ -1877,8 +1861,13 @@ class MainActivity : ComponentActivity() {
                         ?: Text(if (loaded) "Preview unavailable for this vault" else "Loading preview…", Modifier.padding(10.dp))
                     if (backup.fileId in selectedBackups) Surface(Modifier.align(Alignment.TopEnd).padding(8.dp), color = MaterialTheme.colorScheme.primaryContainer) { Text("✓", Modifier.padding(6.dp)) }
                 }
-                Text("Backup $number · ${backup.photoId.take(8)}", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
+                Text("Backup $number · $state", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
             }
+        }
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            if(backup.photoId !in library.photos && backup.photoId !in library.trash) TextButton(onClick={selectedBackups=setOf(backup.fileId);confirmBackupRestore=true},enabled=!busy){Text("Restore")}
+            TextButton(onClick={selectedBackups=setOf(backup.fileId);confirmBackupDelete=true},enabled=!busy){Text("Remove from cloud")}
+        }
         }
     }
 
@@ -1953,6 +1942,7 @@ class MainActivity : ComponentActivity() {
         val title = when (current) {
             LibraryAction.NewAlbum -> "New album"
             LibraryAction.DeleteAlbum -> "Delete empty album?"
+            LibraryAction.RemoveMainAlbum -> "Replace Main Album"
             LibraryAction.Move -> "Move to album"
             LibraryAction.Delete -> "Delete ${if (photos.size == 1) "photo" else "photos"}?"
             LibraryAction.Restore -> "Restore ${if (photos.size == 1) "photo" else "photos"}?"
@@ -1967,8 +1957,12 @@ class MainActivity : ComponentActivity() {
         AlertDialog(onDismissRequest = { action = null }, title = { Text(title) }, text = {
             when (current) {
                 LibraryAction.NewAlbum -> OutlinedTextField(name, { name = it }, label = { Text("Album name") }, singleLine = true)
+                LibraryAction.RemoveMainAlbum -> Column(Modifier.heightIn(max=300.dp).verticalScroll(rememberScrollState())) {
+                    Text("Choose a replacement. Main Album photos move there, and new imports use it. No photos are deleted.")
+                    library.albums.forEach { destination -> OutlinedButton(onClick={name=destination}) {Text(if(name==destination) "✓ $destination" else destination)} }
+                }
                 LibraryAction.Move -> Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
-                    TextButton(onClick = { move("") }) { Text("Main Album") }
+                    if(library.defaultAlbum==null) TextButton(onClick = { move("") }) { Text("Main Album") }
                     library.albums.forEach { destination -> TextButton(onClick = { move(destination) }) { Text(destination) } }
                 }
                 LibraryAction.PhotoMenu -> Column {
@@ -1993,9 +1987,10 @@ class MainActivity : ComponentActivity() {
             }
         }, confirmButton = {
             if (current != LibraryAction.PhotoMenu && current != LibraryAction.Move) {
-                TextButton(enabled = current != LibraryAction.NewAlbum || name.isNotBlank(), onClick = {
+                TextButton(enabled = current !in listOf(LibraryAction.NewAlbum,LibraryAction.RemoveMainAlbum) || name.isNotBlank(), onClick = {
                     action = null
                     when (current) {
+                        LibraryAction.RemoveMainAlbum -> {val destination=name;albumIndex=null;libraryOperation("Main Album removed. $destination is the default album."){native(94,name=destination)}}
                         LibraryAction.NewAlbum -> { val albumName = name; libraryOperation("Album created.") { native(12, name = albumName) } }
                         LibraryAction.DeleteAlbum -> library.albums.getOrNull(albumIndex ?: -1)?.let { albumName ->
                             albumIndex = null
@@ -2009,6 +2004,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }) { Text(when (current) {
                     LibraryAction.NewAlbum -> "Create"
+                    LibraryAction.RemoveMainAlbum -> "Use this album"
                     LibraryAction.Restore -> "Restore"
                     LibraryAction.Export -> "Export"
                     else -> "Delete"

@@ -166,6 +166,9 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                 11 => {
                     let catalog = local.albums()?;
                     let mut output = String::new();
+                    if let Some(index) = catalog.default_album() {
+                        let _ = writeln!(output, "D\t{index}");
+                    }
                     for album in catalog.names() {
                         let _ = writeln!(output, "A\t{album}");
                     }
@@ -361,7 +364,7 @@ pub extern "system" fn Java_com_etherealproject3d_slate_CoreBridge_call(
                         _ => unreachable!(),
                     }
                 }
-                35..=45 | 47..=48 | 77..=78 | 80..=84 | 90..=93 => {
+                35..=45 | 47..=48 | 77..=78 | 80..=84 | 90..=95 => {
                     let id: String = env
                         .get_string(&name)
                         .map_err(|_| VaultError::InvalidFormat)?

@@ -5,6 +5,11 @@ use crate::*;
 impl LocalVault {
     pub fn replication_command(&mut self, op: u32, name: &str, data: &[u8]) -> Result<Vec<u8>> {
         match op {
+            95 => Ok(vec![u8::from(self.recover_cloud_photo(name, data)?)]),
+            94 => {
+                self.remove_main_album(name)?;
+                Ok(Vec::new())
+            }
             80 => serde_json::to_vec(&self.backup_manifest(name == "full")?)
                 .map_err(|_| VaultError::InvalidFormat),
             81 => {

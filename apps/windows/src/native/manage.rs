@@ -9,6 +9,12 @@ use std::{
 pub(super) struct Manage {
     entries: Vec<(String, drive::RemoteBackup)>,
     cleanup: Option<Cleanup>,
+    missing_only: bool,
+    local: HashSet<String>,
+    trashed: HashSet<String>,
+    states: std::collections::BTreeMap<String, slate_core::sync::PhotoState>,
+    restoring_confirm: bool,
+    recovered: HashSet<String>,
     previews: Vec<Option<gallery::Picture>>,
     selected: HashSet<String>,
     cache: std::collections::HashMap<String, gallery::Picture>,
@@ -40,12 +46,15 @@ enum Request {
         Option<Vec<(String, drive::RemoteBackup)>>,
         HashSet<String>,
         Option<Cleanup>,
+        HashSet<String>,
     ),
     Delete(Vec<(String, drive::RemoteBackup)>, Option<Cleanup>),
     Queued(Vec<String>, Cleanup),
+    Recover(Vec<(String, drive::RemoteBackup)>, Cleanup),
 }
 enum Event {
     Inventory(Vec<(String, drive::RemoteBackup)>, usize),
+    Recovered(String, std::result::Result<Vec<u8>, &'static str>),
     Preview(usize, String, std::result::Result<Vec<u8>, &'static str>),
     Removed(String, std::result::Result<(), &'static str>),
     Done(std::result::Result<(), &'static str>),
@@ -57,6 +66,7 @@ struct Job {
     failed: usize,
     deleting: bool,
     queued: bool,
+    restoring: bool,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -66,7 +76,11 @@ impl Drop for Job {
 impl Job {
     fn start(root: PathBuf, namespace: String, request: Request) -> Self {
         let queued = matches!(request, Request::Queued(..));
-        let deleting = matches!(request, Request::Delete(..) | Request::Queued(..));
+        let restoring = matches!(request, Request::Recover(..));
+        let deleting = matches!(
+            request,
+            Request::Delete(..) | Request::Queued(..) | Request::Recover(..)
+        );
         let canceled = Arc::new(AtomicBool::new(false));
         let cancel = canceled.clone();
         let (send, events) = mpsc::sync_channel(1);
@@ -81,6 +95,7 @@ impl Job {
             failed: 0,
             deleting,
             queued,
+            restoring,
         }
     }
 }
@@ -97,8 +112,8 @@ fn transfer(
     }
     drive.scope(namespace)?;
     let guard = match &request {
-        Request::Page(_, _, _, _, _, _, guard) | Request::Delete(_, guard) => guard.clone(),
-        Request::Queued(_, guard) => Some(guard.clone()),
+        Request::Page(_, _, _, _, _, _, guard, _) | Request::Delete(_, guard) => guard.clone(),
+        Request::Queued(_, guard) | Request::Recover(_, guard) => Some(guard.clone()),
     };
     if let Some(guard) = guard
         && drive.records(&guard.prefix, false)?.iter().any(|record| {
@@ -108,11 +123,11 @@ fn transfer(
         })
     {
         return Err(
-            "Download cloud changes before cleanup; another device has changes you haven’t received.",
+            "Use Sync now first; another device has library changes this device has not received.",
         );
     }
     match request {
-        Request::Page(requested, capacity, columns, hidden, cached, skip, cleanup) => {
+        Request::Page(requested, capacity, columns, hidden, cached, skip, cleanup, excluded) => {
             let mut entries: Vec<_> = if let Some(cached) = cached {
                 cached
             } else {
@@ -121,6 +136,7 @@ fn transfer(
                     .into_iter()
                     .collect()
             };
+            entries.retain(|(id, _)| !excluded.contains(id));
             if let Some(cleanup) = cleanup {
                 entries.retain(|(id, _)| cleanup.eligible.contains_key(id));
             }
@@ -182,6 +198,22 @@ fn transfer(
                 }
             }
         }
+        Request::Recover(entries, _) => {
+            let available = drive.backups(&HashSet::new(), cancel)?;
+            for (id, backup) in entries {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let result = if available.get(&id) == Some(&backup) {
+                    drive.download(&backup)
+                } else {
+                    Err("This backup changed. Refresh and try again.")
+                };
+                if send.send(Event::Recovered(id, result)).is_err() {
+                    return Ok(());
+                }
+            }
+        }
         Request::Delete(entries, _) => {
             for (id, backup) in entries {
                 if cancel.load(Ordering::Relaxed) {
@@ -200,7 +232,7 @@ fn transfer(
 }
 fn tiles(area: RECT, size: i32, list: bool) -> Vec<RECT> {
     let width = (area.right - 64).max(1);
-    let available = (area.bottom - 240).max(1);
+    let available = (area.bottom - 286).max(1);
     let columns = if list {
         1
     } else {
@@ -213,7 +245,7 @@ fn tiles(area: RECT, size: i32, list: bool) -> Vec<RECT> {
         .map(|i| {
             layout::rect(
                 32 + i % columns * (tile_width + 12),
-                158 + i / columns * (height + 12),
+                204 + i / columns * (height + 12),
                 tile_width,
                 height,
             )
@@ -221,7 +253,7 @@ fn tiles(area: RECT, size: i32, list: bool) -> Vec<RECT> {
         .collect()
 }
 fn slider(area: RECT) -> RECT {
-    layout::rect(180, 111, (area.right - 630).clamp(110, 260), 32)
+    layout::rect(180, 159, (area.right - 630).clamp(110, 260), 32)
 }
 impl App {
     fn save_backup_view(&self) {
@@ -288,8 +320,19 @@ impl App {
         }
         true
     }
-    pub(super) fn backup_cleanup_active(&self) -> bool {
-        self.managed_backups.cleanup.is_some()
+    fn refresh_browser_local(&mut self) -> Result<()> {
+        self.managed_backups.trashed = self.store.recently_deleted()?.into_iter().collect();
+        self.managed_backups.local = self
+            .store
+            .list()?
+            .into_iter()
+            .chain(self.managed_backups.trashed.iter().cloned())
+            .collect();
+        self.managed_backups.states = self.store.backup_cleanup_candidates()?;
+        Ok(())
+    }
+    pub(super) fn backup_restore_confirmation(&self) -> bool {
+        self.managed_backups.restoring_confirm
     }
     pub(super) fn backup_cleanup_all_selected(&self) -> bool {
         !self.managed_backups.entries.is_empty()
@@ -381,6 +424,15 @@ impl App {
                 },
                 skip,
                 self.managed_backups.cleanup.clone(),
+                if self.managed_backups.missing_only {
+                    self.managed_backups
+                        .local
+                        .union(&self.managed_backups.recovered)
+                        .cloned()
+                        .collect()
+                } else {
+                    HashSet::new()
+                },
             ),
         ));
         self.page(Screen::DriveManage, "Loading photo previews from Drive…");
@@ -492,6 +544,7 @@ impl App {
             self.store.list()?;
             self.clear_managed_backups();
             self.managed_backups.size = 192;
+            self.refresh_browser_local()?;
             if let Ok(saved) = fs::read_to_string(self.root.join("backup-view")) {
                 let values: Vec<_> = saved.split_whitespace().collect();
                 if values.len() == 3 {
@@ -518,11 +571,13 @@ impl App {
             return Ok(());
         }
         match id {
-            90 => {
-                self.managed_backups.cleanup = if self.managed_backups.cleanup.is_some() {
-                    None
-                } else {
+            90 | 102 | 103 => {
+                self.refresh_browser_local()?;
+                self.managed_backups.missing_only = id == 103;
+                self.managed_backups.cleanup = if id == 90 {
                     Some(self.cleanup_guard()?)
+                } else {
+                    None
                 };
                 self.managed_backups.entries.clear();
                 self.managed_backups.selected.clear();
@@ -530,7 +585,24 @@ impl App {
                 self.managed_backups.cache_order.clear();
                 self.load_backup_page(0);
             }
-            91 if self.managed_backups.cleanup.is_some() => {
+            105 if !self.managed_backups.selected.is_empty() => {
+                let count = self
+                    .managed_backups
+                    .selected
+                    .iter()
+                    .filter(|id| {
+                        !self.managed_backups.local.contains(*id)
+                            && !self.managed_backups.recovered.contains(*id)
+                    })
+                    .count();
+                if count == 0 {
+                    return Ok(());
+                }
+                self.managed_backups.restoring_confirm = true;
+                self.managed_backups.confirming = true;
+                self.page(Screen::DriveManage,&format!("Restore {count} missing photos? Permanently deleted photos are recovered as new copies. Existing device photos are kept."));
+            }
+            91 => {
                 if self.managed_backups.selected.len() == self.managed_backups.entries.len() {
                     self.managed_backups.selected.clear();
                 } else {
@@ -555,6 +627,7 @@ impl App {
                 self.load_backup_page(self.managed_backups.page);
             }
             62 => {
+                self.refresh_browser_local()?;
                 if self.managed_backups.cleanup.is_some() {
                     self.managed_backups.cleanup = Some(self.cleanup_guard()?);
                 }
@@ -563,6 +636,7 @@ impl App {
                 self.load_backup_page(0);
             }
             63 if !self.managed_backups.selected.is_empty() => {
+                self.managed_backups.restoring_confirm = false;
                 self.managed_backups.confirming = true;
                 let note = if self.managed_backups.cleanup.is_some() {
                     "Slate photos stay in Trash. Restoring a photo makes it eligible for backup again."
@@ -578,6 +652,29 @@ impl App {
                 );
             }
             64 if self.managed_backups.confirming => {
+                if self.managed_backups.restoring_confirm {
+                    let guard = self.cleanup_guard()?;
+                    let entries = self
+                        .managed_backups
+                        .entries
+                        .iter()
+                        .filter(|(id, _)| {
+                            self.managed_backups.selected.contains(id)
+                                && !self.managed_backups.local.contains(id)
+                                && !self.managed_backups.recovered.contains(id)
+                        })
+                        .cloned()
+                        .collect();
+                    self.managed_backups.confirming = false;
+                    self.managed_backups.job = Some(Job::start(
+                        self.root.clone(),
+                        self.store.cloud_namespace()?,
+                        Request::Recover(entries, guard),
+                    ));
+                    self.page(Screen::DriveManage, "Restoring selected cloud backups…");
+                    return Ok(());
+                }
+
                 if self.managed_backups.cleanup.is_some() {
                     let guard = self.cleanup_guard()?;
                     if self
@@ -650,11 +747,7 @@ impl App {
         } else if self.managed_backups.confirming {
             &[64, 68]
         } else {
-            if self.managed_backups.cleanup.is_some() {
-                &[62, 63, 67, 69, 70, 90, 91]
-            } else {
-                &[62, 63, 67, 69, 70, 90]
-            }
+            &[62, 63, 67, 69, 70, 90, 91, 102, 103, 105]
         }
     }
     pub(super) fn cloud_removal_busy(&self) -> bool {
@@ -669,6 +762,10 @@ impl App {
         }
         match id {
             63 => !self.managed_backups.selected.is_empty(),
+            105 => self.managed_backups.selected.iter().any(|id| {
+                !self.managed_backups.local.contains(id)
+                    && !self.managed_backups.recovered.contains(id)
+            }),
             91 => !self.managed_backups.entries.is_empty(),
             65 => self.managed_backups.page > 0,
             66 => {
@@ -743,7 +840,7 @@ impl App {
     }
     pub(super) fn paint_managed_backups(&self, dc: HDC, area: RECT) {
         let state = &self.managed_backups;
-        theme::preference_text(dc, layout::rect(32, 113, 140, 30), "Thumbnail size", true);
+        theme::preference_text(dc, layout::rect(32, 161, 140, 30), "Thumbnail size", true);
         let track = slider(area);
         theme::card(
             dc,
@@ -813,17 +910,17 @@ impl App {
                     "{}{}{}",
                     if selected { "✓ " } else { "" },
                     &id[..8],
-                    state
-                        .cleanup
-                        .as_ref()
-                        .and_then(|guard| guard.eligible.get(id))
-                        .map_or("", |state| {
-                            if *state == slate_core::sync::PhotoState::Trash {
-                                " · Trash"
-                            } else {
-                                " · Deleted"
-                            }
-                        })
+                    if state.recovered.contains(id) {
+                        " · Recovered"
+                    } else if state.trashed.contains(id) {
+                        " · In Slate Trash"
+                    } else if state.local.contains(id) {
+                        " · On this device"
+                    } else if state.states.contains_key(id) {
+                        " · Deleted in Slate"
+                    } else {
+                        " · Not on this device"
+                    }
                 ),
                 false,
             );
@@ -851,6 +948,24 @@ impl App {
             Err(_) => Event::Done(Err("The backup connection ended. Refresh to try again.")),
         };
         match event {
+            Event::Recovered(id, result) => {
+                let restored = result.and_then(|bytes| {
+                    self.store
+                        .recover_cloud_photo(&id, &bytes)
+                        .map_err(|_| "Could not authenticate or recover this backup.")
+                });
+                match restored {
+                    Ok(_) => {
+                        job.deleted += 1;
+                        self.managed_backups.recovered.insert(id.clone());
+                        self.managed_backups.selected.remove(&id);
+                    }
+                    Err(_) => job.failed += 1,
+                }
+                let message = format!("{} recovered · {} failed", job.deleted, job.failed);
+                self.activity();
+                text(self.status, &message);
+            }
             Event::Inventory(entries, page) => {
                 self.managed_backups
                     .selected
@@ -908,6 +1023,21 @@ impl App {
             }
             Event::Done(result) => {
                 let job = self.managed_backups.job.take().unwrap();
+                if job.restoring {
+                    self.backup = drive::BackupCheck::default();
+                    let _ = self.refresh_browser_local();
+                    self.managed_backups.entries.clear();
+                    self.managed_backups.selected.clear();
+                    self.load_backup_page(0);
+                    self.managed_backups.notice = format!(
+                        "{} recovered · {} failed. {}",
+                        job.deleted,
+                        job.failed,
+                        result.err().unwrap_or("Device photos were kept.")
+                    );
+                    text(self.status, &self.managed_backups.notice);
+                    return;
+                }
                 if job.queued {
                     self.pending_removal_count = self
                         .store

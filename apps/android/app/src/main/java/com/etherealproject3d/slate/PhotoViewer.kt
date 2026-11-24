@@ -101,11 +101,15 @@ internal fun PhotoViewer(
     }
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (!fullscreen) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            OutlinedButton(onClick = onBack, enabled = !busy) { Text("Back to photos") }
-            TextButton(onClick = { onRotate(false) }, enabled = !busy) { Text("↶") }
-            TextButton(onClick = { onRotate(true) }, enabled = !busy) { Text("↷") }
-            OutlinedButton(onClick = onActions, enabled = !busy) { Text("Actions") }
+        if (!fullscreen) Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                OutlinedButton(onClick=onBack,enabled=!busy){Text("Back to photos")}
+                OutlinedButton(onClick=onActions,enabled=!busy){Text("Actions")}
+            }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick={onRotate(false)},enabled=!busy,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("↶ Rotate left")}
+                OutlinedButton(onClick={onRotate(true)},enabled=!busy,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("↷ Rotate right")}
+            }
         }
         Canvas(
             Modifier.fillMaxWidth().weight(1f)

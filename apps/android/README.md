@@ -191,3 +191,20 @@ in encrypted local files. New/changed photos are verified in small batches; the
 unchanged library is not reread on every transfer. Full verification deliberately
 checks every file and takes longer. Install the signed preview over the existing
 Slate app; do not uninstall it to update.
+
+
+## Unified cloud browser and default album (0.7.0)
+
+Install the signed update over the current app, and update Windows to 0.7.0 too.
+Use Sync now for normal library transfer. Browse cloud backups replaces the
+separate individual-recovery section. Filter All backups, Not on this device, or
+Deleted in Slate; restore or remove selected copies, or remove all shown after
+confirmation. Select all is limited to the current filter. View options contains
+grid/list, hidden thumbnails, and thumbnail size. Device photos are kept when
+removing cloud copies. Permanently deleted backups recover as new photo copies.
+
+Open Main Album and choose Remove Main Album when another album exists. Choose
+a replacement, then confirm Use this album. Photos (including Trash membership)
+are preserved, new imports use the replacement, and manual sync shares the new
+default with other updated devices. The viewer now uses large labeled rotation
+buttons with at least 48 dp touch targets.

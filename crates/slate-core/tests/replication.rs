@@ -588,3 +588,91 @@ fn full_verification_bypasses_cached_checksums_and_rejects_tampered_ciphertext()
     std::fs::write(file, bytes).unwrap();
     assert!(vault.backup_manifest(true).is_err());
 }
+
+#[test]
+fn replacing_main_album_moves_photos_and_trash_syncs_default_and_routes_future_imports() {
+    let root = Root::new();
+    let (mut desktop, _) = VaultSet::new(root.0.join("desktop"))
+        .create_pin(b"2345", &[1; 32])
+        .unwrap();
+    assert!(desktop.remove_main_album("Trips").is_err());
+    let offer = PairingOffer::new().unwrap();
+    let join = PairingJoin::from_qr(&offer.qr_text()).unwrap();
+    let approval = offer
+        .approve(&mut desktop, &join.request().unwrap(), b"2345", &[1; 32])
+        .unwrap();
+    let mut tablet = VaultSet::new(root.0.join("tablet"))
+        .accept_link(join, &approval, b"2345", &[2; 32])
+        .unwrap();
+    desktop.add_album("Trips").unwrap();
+    desktop.add_album("Keep").unwrap();
+    let a = desktop.import("main", b"a").unwrap();
+    let b = desktop.import("trash", b"b").unwrap();
+    desktop.trash_photo(&b).unwrap();
+    let c = desktop.import("keep", b"c").unwrap();
+    desktop
+        .move_to_named_album(std::slice::from_ref(&c), "Keep")
+        .unwrap();
+    desktop.remove_main_album("Trips").unwrap();
+    let next = desktop.import("new", b"new").unwrap();
+    let cat = desktop.albums().unwrap();
+    let trips = cat.album_index("Trips");
+    assert!(!cat.main_visible());
+    assert_eq!(cat.album_for(&a), trips);
+    assert_eq!(cat.album_for(&b), trips);
+    assert_eq!(cat.album_for(&next), trips);
+    assert_eq!(cat.album_for(&c), cat.album_index("Keep"));
+    assert!(desktop.delete_empty_album("Trips").is_err());
+    let mut relay = Relay::default();
+    relay.exchange(&mut desktop);
+    relay.exchange(&mut tablet);
+    relay.exchange(&mut desktop);
+    let cat = tablet.albums().unwrap();
+    assert!(!cat.main_visible());
+    assert_eq!(cat.default_album(), cat.album_index("Trips"));
+    let tablet_import = tablet.import("tablet import", b"tablet").unwrap();
+    assert_eq!(
+        tablet.albums().unwrap().album_for(&tablet_import),
+        cat.default_album()
+    );
+    tablet.restore_trashed_photo(&b).unwrap();
+    assert_eq!(tablet.albums().unwrap().album_for(&b), cat.default_album());
+    assert_eq!(tablet.read(&a).unwrap().bytes.as_slice(), b"a");
+    assert_eq!(tablet.read(&c).unwrap().bytes.as_slice(), b"c");
+    drop(tablet);
+    let mut tablet = VaultSet::new(root.0.join("tablet"))
+        .unlock_pin(b"2345", &[2; 32])
+        .unwrap();
+    assert!(!tablet.albums().unwrap().main_visible());
+}
+
+#[test]
+fn recovering_permanently_deleted_backup_creates_a_syncable_copy_and_preserves_existing_photos() {
+    let root = Root::new();
+    let (mut vault, _) = VaultSet::new(root.0.join("vault"))
+        .create_pin(b"2345", &[1; 32])
+        .unwrap();
+    let id = vault.import("original.jpg", b"pixels").unwrap();
+    let blob = vault.sync_photo(&id).unwrap();
+    assert!(!vault.recover_cloud_photo(&id, &blob).unwrap());
+    vault.trash_photo(&id).unwrap();
+    vault
+        .queue_backup_removals(std::slice::from_ref(&id))
+        .unwrap();
+    vault.permanently_delete_trashed(&id).unwrap();
+    vault.capture_sync_changes().unwrap();
+    let mut corrupt = blob.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 1;
+    assert!(vault.recover_cloud_photo(&id, &corrupt).is_err());
+    assert!(vault.recover_cloud_photo(&id, &blob).unwrap());
+    let recovered = vault.list().unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_ne!(recovered[0], id);
+    vault.finish_sync().unwrap();
+    assert_eq!(vault.list().unwrap(), recovered);
+    assert_eq!(
+        vault.read(&recovered[0]).unwrap().bytes.as_slice(),
+        b"pixels"
+    );
+}

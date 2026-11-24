@@ -235,6 +235,25 @@ impl LocalVault {
         self.write_private_state("backup-removals", &pending, 1024 * 1024)
     }
     /// Publish only queued permanent-deletion intents before removing their cloud objects.
+    pub fn recover_cloud_photo(&mut self, id: &str, data: &[u8]) -> Result<bool> {
+        if self
+            .list()?
+            .iter()
+            .chain(self.recently_deleted()?.iter())
+            .any(|photo| photo == id)
+        {
+            return Ok(false);
+        }
+        self.capture_sync_changes()?;
+        if self.sync_index()?.photo_state(id) == Some(PhotoState::Deleted) {
+            let photo = self.read_encrypted_backup(id, data)?;
+            self.import(&photo.name, &photo.bytes)?;
+        } else {
+            self.restore_encrypted_object(id, data)?;
+        }
+        self.capture_sync_changes()?;
+        Ok(true)
+    }
     pub fn backup_removal_records(&mut self) -> Result<Vec<String>> {
         self.capture_sync_changes()?;
         let pending: BTreeSet<_> = self.pending_backup_removals()?.into_iter().collect();

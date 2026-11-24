@@ -177,3 +177,30 @@ and authenticates all local photos and each cloud photo. Normal incremental
 checks do not promise detection of silent local corruption that preserves both
 file size and modification time. Immutable cloud record IDs and encrypted photo
 formats remain compatible with earlier builds.
+
+
+### Slate 0.7.0 — one cloud browser and replaceable Main Album
+
+**Update both Windows and Android before syncing this version's album settings.**
+Cloud & Vaults now has **Sync now** for normal transfers and **Browse cloud
+backups** for inspection, recovery, and removal. The browser combines the former
+individual-recovery and cleanup entry points, with **All backups**, **Not on this
+device**, and **Deleted in Slate** filters. Each backup shows its device/deletion
+status. Select individual items or Select all shown, then restore missing photos
+or remove cloud copies after a count-bearing confirmation. Android also offers
+per-photo actions and Remove all shown. Cloud removal moves copies to Google
+Drive Trash and keeps device photos intact; active device photos can be uploaded
+again by a later manual sync. Unknown library changes must be synced before
+recovery or deletion-based cleanup. Recovering a permanently deleted photo makes
+a new encrypted copy so terminal deletion records cannot erase the recovery.
+
+Rotation controls are larger labeled buttons, with separate header space to keep
+them usable on narrow screens. Android uses at least 48 dp touch targets.
+
+To remove Main Album, create another album first. On Windows right-click Main
+Album and choose Remove Main Album; on Android open Main Album and choose Remove
+Main Album. Select a replacement and confirm. Existing Main Album photos,
+including photos in Trash, move to the replacement; new imports default there.
+The replacement default travels with manual library sync and stays private to
+that vault. No photos are deleted. If the replacement is later deleted while
+empty, Main Album becomes available again as a safe fallback.

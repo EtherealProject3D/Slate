@@ -312,6 +312,7 @@ enum MenuTarget {
 enum DeleteTarget {
     Photos { ids: Vec<String>, permanent: bool },
     Album(Zeroizing<String>),
+    MainAlbum(Zeroizing<String>),
 }
 
 enum GalleryActions {
@@ -444,6 +445,7 @@ pub(super) struct Gallery {
     columns: usize,
     visible: usize,
     album_page: usize,
+    removing_main: bool,
     album_columns: usize,
     album_visible: usize,
     tiles: Vec<Option<Picture>>,
@@ -603,14 +605,15 @@ impl Gallery {
     }
 
     fn album_count(&self) -> usize {
-        self.catalog.names().len() + 1
+        self.catalog.names().len() + usize::from(self.catalog.main_visible() && !self.removing_main)
     }
 
-    fn album_tile(index: usize) -> Album {
-        if index == 0 {
+    fn album_tile(&self, index: usize) -> Album {
+        let main = self.catalog.main_visible() && !self.removing_main;
+        if main && index == 0 {
             Album::Main
         } else {
-            Album::Custom(index - 1)
+            Album::Custom(index - usize::from(main))
         }
     }
 
@@ -636,6 +639,7 @@ impl Gallery {
 impl App {
     pub(super) fn open_library(&mut self, message: &str) -> Result<()> {
         self.reload_albums()?;
+        self.gallery.removing_main = false;
         self.gallery.album_page = 0;
         self.load_album_covers();
         self.page(Screen::Albums, message);
@@ -662,6 +666,11 @@ impl App {
                 .get(index)
                 .and_then(|name| catalog.album_index(name))
                 .map_or(Album::Main, Album::Custom);
+        }
+        if matches!(self.gallery.album, Album::Main)
+            && let Some(row) = catalog.default_album()
+        {
+            self.gallery.album = Album::Custom(row);
         }
         self.gallery.catalog = catalog;
     }
@@ -764,7 +773,7 @@ impl App {
         for index in (self.gallery.first_album()..self.gallery.album_count())
             .take(self.gallery.album_visible)
         {
-            let album = Gallery::album_tile(index);
+            let album = self.gallery.album_tile(index);
             let cover = self
                 .gallery
                 .all
@@ -924,6 +933,9 @@ impl App {
 
     pub(super) fn gallery_command(&mut self, id: usize) -> Result<()> {
         use Screen::*;
+        if matches!(id, 17 | 27 | 44 | 46) {
+            self.gallery.removing_main = false;
+        }
         if self.gallery.busy() {
             return Ok(());
         }
@@ -1120,21 +1132,22 @@ impl App {
             return;
         };
         let index = self.gallery.first_album() + slot;
-        let Some(index) = index.checked_sub(1) else {
-            return;
+        let album = self.gallery.album_tile(index);
+        let name = match album {
+            Album::Main if !self.gallery.catalog.names().is_empty() => {
+                Zeroizing::new(String::new())
+            }
+            Album::Custom(index)
+                if !self
+                    .gallery
+                    .all
+                    .iter()
+                    .any(|id| self.gallery.catalog.album_for(id) == Some(index)) =>
+            {
+                Zeroizing::new(self.gallery.catalog.names()[index].clone())
+            }
+            _ => return,
         };
-        let Some(name) = self.gallery.catalog.names().get(index) else {
-            return;
-        };
-        if self
-            .gallery
-            .all
-            .iter()
-            .any(|id| self.gallery.catalog.album_for(id) == Some(index))
-        {
-            return;
-        }
-        let name = Zeroizing::new(name.clone());
         let content = RECT {
             left: layout::CONTENT,
             top: layout::GRID_TOP,
@@ -1270,6 +1283,13 @@ impl App {
                     _ => {}
                 },
                 MenuTarget::Album(name) => {
+                    if name.is_empty() {
+                        self.gallery.removing_main = true;
+                        self.gallery.album_page = 0;
+                        self.load_album_covers();
+                        self.page(Screen::MovePhotos,"Choose the replacement default album. Main Album photos will move there; no photos will be deleted.");
+                        return Ok(());
+                    }
                     let label = Zeroizing::new(format!("“{}”", name.as_str()));
                     self.gallery.actions = Some(GalleryActions::Confirm {
                         target: DeleteTarget::Album(name),
@@ -1299,6 +1319,11 @@ impl App {
                     }
                 }
                 DeleteTarget::Album(name) => self.delete_empty_album(&name)?,
+                DeleteTarget::MainAlbum(name) => {
+                    let catalog = self.store.remove_main_album(&name)?;
+                    self.set_album_catalog(catalog);
+                    self.open_library("Main Album removed. The selected album is now the default for new imports.")?;
+                }
             },
             _ => {}
         }
@@ -1320,7 +1345,14 @@ impl App {
                         ("Restore", Some("Delete permanently"))
                     }
                     MenuTarget::Photo { .. } => ("Export original…", Some("Delete")),
-                    MenuTarget::Album(_) => ("Delete album", None),
+                    MenuTarget::Album(name) => (
+                        if name.is_empty() {
+                            "Remove Main Album"
+                        } else {
+                            "Delete album"
+                        },
+                        None,
+                    ),
                 };
                 theme::action_row(dc, first, first_label, *choice == Some(0));
                 if let Some(label) = second_label {
@@ -1350,9 +1382,14 @@ impl App {
                         "Moved to Trash and recoverable for 30 days.",
                         "Delete",
                     ),
+                    DeleteTarget::MainAlbum(_) => (
+                        "Remove Main Album?",
+                        "Photos move to this album; new imports use it.",
+                        "Remove album",
+                    ),
                     DeleteTarget::Album(_) => (
                         "Delete empty album?",
-                        "Photos restored from Trash will go to Main Album.",
+                        "Restored photos use the current default album.",
                         "Delete album",
                     ),
                 };
@@ -1411,7 +1448,19 @@ impl App {
             if index >= self.gallery.album_count() {
                 return Ok(());
             }
-            let album = Gallery::album_tile(index);
+            let album = self.gallery.album_tile(index);
+            if self.flow.screen == Screen::MovePhotos && self.gallery.removing_main {
+                if let Album::Custom(row) = album {
+                    let name = Zeroizing::new(self.gallery.catalog.names()[row].clone());
+                    self.gallery.actions = Some(GalleryActions::Confirm {
+                        label: Zeroizing::new(format!("Move photos to “{}”", name.as_str())),
+                        target: DeleteTarget::MainAlbum(name),
+                        choice: 0,
+                        remove_backup: false,
+                    });
+                }
+                return Ok(());
+            }
             if self.flow.screen == Screen::MovePhotos {
                 let objects: Vec<_> = self.gallery.selection.iter().cloned().collect();
                 let destination = if let Album::Custom(index) = album {
@@ -1615,6 +1664,7 @@ impl App {
     }
 
     fn back_to_photos(&mut self) {
+        self.gallery.removing_main = false;
         self.gallery.leave_fullscreen(self.window);
         if let Some(viewer) = self.gallery.viewer.take() {
             self.gallery.page =
@@ -2267,7 +2317,7 @@ impl App {
                 };
                 let visible = gallery.page_size(self.flow.screen);
                 for index in (first..count).take(visible) {
-                    let album = Gallery::album_tile(index);
+                    let album = self.gallery.album_tile(index);
                     let slot = index - first;
                     let tile = self.gallery.tile(area, slot, self.flow.screen);
                     let count = gallery

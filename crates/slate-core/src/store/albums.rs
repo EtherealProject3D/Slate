@@ -15,6 +15,9 @@ pub struct AlbumCatalog {
     names: Vec<String>,
     #[serde(default)]
     #[zeroize(skip)]
+    default_album: Option<usize>,
+    #[serde(default)]
+    #[zeroize(skip)]
     pub(crate) presentation: BTreeMap<String, [i64; 3]>,
     #[serde(default)]
     #[zeroize(skip)]
@@ -24,6 +27,12 @@ pub struct AlbumCatalog {
 }
 
 impl AlbumCatalog {
+    pub fn default_album(&self) -> Option<usize> {
+        self.default_album
+    }
+    pub fn main_visible(&self) -> bool {
+        self.default_album.is_none()
+    }
     pub fn rotation(&self, id: &str) -> u8 {
         self.presentation.get(id).map_or(0, |v| v[0] as u8)
     }
@@ -49,7 +58,7 @@ impl AlbumCatalog {
     }
 
     pub fn album_for(&self, object: &str) -> Option<usize> {
-        self.membership.get(object).copied()
+        self.membership.get(object).copied().or(self.default_album)
     }
 
     pub fn album_index(&self, name: &str) -> Option<usize> {
@@ -83,6 +92,7 @@ impl LocalVault {
             rows.insert(id, names.len());
             names.push(label);
         }
+        let default_album = index.default_album().and_then(|id| rows.get(id)).copied();
         let mut membership = BTreeMap::new();
         for id in self.list()?.into_iter().chain(self.recently_deleted()?) {
             if let Some(row) = index.photo_album(&id).and_then(|album| rows.get(album)) {
@@ -93,6 +103,7 @@ impl LocalVault {
             catalog.names.zeroize();
             catalog.names = names;
             catalog.membership = membership;
+            catalog.default_album = default_album;
             catalog.presentation = index.presentations();
             catalog.ignored_pairs = index.ignored_pairs();
             Ok(())
@@ -175,7 +186,10 @@ impl LocalVault {
         let plain = open(&session.master, &encrypted, &aad)?;
         let catalog: AlbumCatalog =
             serde_json::from_slice(&plain).map_err(|_| VaultError::InvalidFormat)?;
-        if catalog.presentation.len() > 10_000
+        if catalog
+            .default_album
+            .is_some_and(|index| index >= catalog.names.len())
+            || catalog.presentation.len() > 10_000
             || catalog
                 .presentation
                 .iter()
@@ -237,16 +251,43 @@ impl LocalVault {
         })
     }
 
-    pub fn delete_empty_album(&mut self, name: &str) -> Result<AlbumCatalog> {
-        let root = self.root.clone();
+    pub fn remove_main_album(&mut self, destination: &str) -> Result<AlbumCatalog> {
+        let ids: Vec<_> = self
+            .list()?
+            .into_iter()
+            .chain(self.recently_deleted()?)
+            .collect();
         self.update_albums(|catalog| {
-            let album = catalog.album_index(name).ok_or(VaultError::AlbumNotFound)?;
-            for (id, index) in &catalog.membership {
-                if *index == album && root.join(format!("{id}.vobj")).try_exists()? {
-                    return Err(VaultError::AlbumNotEmpty);
+            if !catalog.main_visible() {
+                return Err(VaultError::AlbumNotFound);
+            }
+            let target = catalog
+                .album_index(destination)
+                .ok_or(VaultError::AlbumNotFound)?;
+            for id in ids {
+                if catalog.album_for(&id).is_none() {
+                    catalog.membership.insert(id, target);
                 }
             }
+            catalog.default_album = Some(target);
+            Ok(())
+        })
+    }
+    pub fn delete_empty_album(&mut self, name: &str) -> Result<AlbumCatalog> {
+        let active = self.list()?;
+        self.update_albums(|catalog| {
+            let album = catalog.album_index(name).ok_or(VaultError::AlbumNotFound)?;
+            if active.iter().any(|id| catalog.album_for(id) == Some(album)) {
+                return Err(VaultError::AlbumNotEmpty);
+            }
             catalog.names.remove(album).zeroize();
+            catalog.default_album = catalog.default_album.and_then(|index| {
+                if index == album {
+                    None
+                } else {
+                    Some(index - usize::from(index > album))
+                }
+            });
             // Trashed photos from this album restore to Main Album.
             catalog.membership.retain(|_, index| {
                 if *index == album {

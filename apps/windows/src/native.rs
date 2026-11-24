@@ -179,6 +179,7 @@ impl App {
             92 => self.open_backup_cleanup()?,
             93..=99 => self.sync_flow_command(id)?,
             101 => self.remove_queued_cloud_backups()?,
+            102 | 103 | 105 => self.manage_command(id)?,
             71..=79 => self.vault_ui_command(id)?,
             12 if self.shared_busy() && self.flow.screen == Screen::Drive => {
                 self.cancel_shared();

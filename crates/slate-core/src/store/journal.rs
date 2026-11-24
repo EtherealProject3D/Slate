@@ -13,6 +13,8 @@ const SNAPSHOT_DOMAIN: &[u8] = b"slate-local-sync-snapshot-v1";
 struct Snapshot {
     photos: BTreeMap<String, PhotoState>,
     #[serde(default)]
+    default_album: Option<String>,
+    #[serde(default)]
     presentation: BTreeMap<String, [i64; 3]>,
     #[serde(default)]
     ignored_pairs: std::collections::BTreeSet<String>,
@@ -41,6 +43,11 @@ impl LocalVault {
         let before = self.read_snapshot()?;
         let after = self.local_snapshot()?;
         let mut changes = Vec::new();
+        if before.default_album != after.default_album {
+            changes.push(LibraryChange::DefaultAlbum {
+                album: after.default_album.clone(),
+            });
+        }
         for (id, state) in &after.photos {
             if before.photos.get(id) != Some(state) {
                 changes.push(LibraryChange::Photo {
@@ -217,6 +224,10 @@ impl LocalVault {
                 )
             })
             .collect();
+        snapshot.default_album = catalog
+            .default_album()
+            .and_then(|row| album_ids.get(row))
+            .cloned();
         for (id, name) in album_ids.iter().zip(catalog.names()) {
             snapshot.albums.insert(id.clone(), name.clone());
         }

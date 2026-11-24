@@ -83,7 +83,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 101],
+    buttons: [HWND; 105],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -255,7 +255,7 @@ impl Flow {
             "Download cloud changes",
             "Back",
             "Connect existing vault",
-            "Manage backups",
+            "Browse cloud backups",
             "Refresh",
             "Delete from Drive",
             "Delete from Drive",
@@ -276,8 +276,8 @@ impl Flow {
             "Connect vault",
             "List view",
             "Hide thumbnails",
-            "↶",
-            "↷",
+            "↶ Rotate left",
+            "↷ Rotate right",
             "Find duplicates",
             "Not duplicates",
             "Trash left",
@@ -296,6 +296,10 @@ impl Flow {
             "Retry failed items",
             "Also remove Drive backup",
             "Retry Drive removal",
+            "All backups",
+            "Not on this device",
+            "Reserved",
+            "Restore selected",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -447,9 +451,9 @@ impl App {
                     Connection::Idle if self.flow.drive_saved => {
                         if self.vault_ui.connected {
                             if self.shared.retry {
-                                &[93, 97, 99, 49, 61, 71, 72, 76, 12]
+                                &[93, 97, 99, 61, 71, 72, 76, 12]
                             } else {
-                                &[93, 97, 49, 61, 71, 72, 76, 12]
+                                &[93, 97, 61, 71, 72, 76, 12]
                             }
                         } else {
                             &[11, 71, 72, 12]
@@ -461,7 +465,7 @@ impl App {
                     Connection::Saving(_) => &[],
                 },
                 SyncPreview => &[94, 95, 96, 77],
-                SyncOptions => &[95, 96, 98, 50, 101, 77],
+                SyncOptions => &[95, 96, 98, 101, 77],
                 DriveRestore if self.drive_restore.busy() => &[52, 4],
                 DriveRestore => &[52, 51, 4],
                 DriveManage => self.manage_buttons(),
@@ -511,8 +515,7 @@ impl App {
             SyncPreview => "Review sync",
             SyncOptions => "More sync options",
             DriveRestore => "Restore from Google Drive",
-            DriveManage if self.backup_cleanup_active() => "Clean up backups",
-            DriveManage => "Manage backups",
+            DriveManage => "Browse cloud backups",
             VaultOptions => "Create new vault",
             VaultPin => "Connect vault from backup",
             VaultWaiting => "Waiting for Windows approval",
@@ -529,14 +532,7 @@ impl App {
             Link => "Link devices and sync",
         };
         text(self.title, heading);
-        text(
-            self.flow.buttons[89],
-            if self.backup_cleanup_active() {
-                "All backups"
-            } else {
-                "Clean up backups"
-            },
-        );
+        text(self.flow.buttons[89], "Deleted in Slate");
         text(
             self.flow.buttons[90],
             if self.backup_cleanup_all_selected() {
@@ -545,14 +541,7 @@ impl App {
                 "Select all"
             },
         );
-        text(
-            self.flow.buttons[62],
-            if self.backup_cleanup_active() {
-                "Remove selected"
-            } else {
-                "Delete from Drive"
-            },
-        );
+        text(self.flow.buttons[62], "Remove selected");
         text(
             self.flow.buttons[79],
             if self.gallery_view.list {
@@ -625,6 +614,16 @@ impl App {
                     }
                 } else {
                     "Cancel"
+                },
+            );
+        }
+        if screen == DriveManage {
+            text(
+                self.flow.buttons[63],
+                if self.backup_restore_confirmation() {
+                    "Restore"
+                } else {
+                    "Remove from cloud"
                 },
             );
         }
@@ -1306,7 +1305,7 @@ impl App {
         let saved = drive::saved_destination(&self.root);
         self.flow.drive_saved = matches!(saved, Ok(Some(_)));
         let message: String = match saved {
-            Ok(Some(_)) => "Sync now previews uploads and downloads before you start. More options includes one-way transfers and full verification. Recover retrieves missing originals.".into(),
+            Ok(Some(_)) => "Sync now previews uploads and downloads. Browse cloud backups to inspect, restore, or remove copies. Vault management is separate.".into(),
             Ok(None) => {
                 "Choose a Google account and a destination for encrypted copies of your photos."
                     .into()
@@ -1511,10 +1510,10 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             72 => rect(278, 244, 212, 38),
             93 => rect(54, 354, 212, 38),
             97 => rect(278, 354, 170, 38),
-            99 => rect(278, 398, 220, 34),
             43 => rect(54, 354, 190, 38),
             58 => rect(256, 354, 190, 38),
-            61 => rect(458, 354, 190, 38),
+            61 => rect(54, 398, 248, 38),
+            99 => rect(314, 398, 220, 38),
             49 => rect(54, 398, 212, 34),
             50 => rect(278, 398, 190, 34),
             12 => rect(area.right - 218, 23, 186, 38),
@@ -1550,10 +1549,13 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
     if screen == Screen::DriveManage {
         return match id {
             67 => rect(area.right - 246, 23, 214, 38),
-            90 => rect(184, area.bottom - 62, 180, 42),
-            91 => rect(376, area.bottom - 62, 154, 42),
-            69 => rect(area.right - 326, 110, 126, 34),
-            70 => rect(area.right - 190, 110, 158, 34),
+            102 => rect(32, 110, 154, 38),
+            103 => rect(198, 110, 204, 38),
+            90 => rect(414, 110, 186, 38),
+            91 => rect(190, area.bottom - 62, 160, 42),
+            105 => rect(362, area.bottom - 62, 184, 42),
+            69 => rect(area.right - 326, 158, 126, 34),
+            70 => rect(area.right - 190, 158, 158, 34),
             62 | 68 => rect(32, area.bottom - 62, 140, 42),
             63 | 64 => rect(area.right - 230, area.bottom - 62, 198, 42),
             65 => rect(184, area.bottom - 62, 126, 42),
@@ -1618,8 +1620,8 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
         let middle = (image.top + image.bottom - 42) / 2;
         return match id {
             26 => rect(18, 11, 126, 36),
-            82 => rect(154, 11, 48, 36),
-            83 => rect(210, 11, 48, 36),
+            82 => rect(18, 58, 154, 44),
+            83 => rect(184, 58, 154, 44),
             6 => rect(17, middle, 40, 42),
             7 => rect(area.right - 57, middle, 40, 42),
             22 => rect(area.right - 284, 11, 40, 36),
@@ -1797,13 +1799,42 @@ mod tests {
         }
         for (screen, ids) in [
             (Screen::SyncPreview, &[94, 95, 96, 77][..]),
-            (Screen::SyncOptions, &[95, 96, 98, 50, 101, 77][..]),
+            (Screen::SyncOptions, &[95, 96, 98, 101, 77][..]),
         ] {
             for &id in ids {
                 let button = button_rect(area, screen, false, id, 0);
                 assert!(button.right > button.left && button.bottom > button.top);
                 assert!(
                     button.left >= 0 && button.right <= area.right && button.bottom <= area.bottom
+                );
+            }
+        }
+        let rotate_left = button_rect(area, Screen::Viewer, false, 82, 0);
+        let rotate_right = button_rect(area, Screen::Viewer, false, 83, 0);
+        assert!(
+            rotate_left.right - rotate_left.left >= 150
+                && rotate_left.bottom - rotate_left.top >= 44
+        );
+        assert!(rotate_left.right < rotate_right.left && rotate_right.bottom < image.top);
+        let controls = [102, 103, 90, 69, 70, 62, 91, 105, 63];
+        let rects: Vec<_> = controls
+            .iter()
+            .map(|id| button_rect(area, Screen::DriveManage, false, *id, 0))
+            .collect();
+        for (i, a) in rects.iter().enumerate() {
+            assert!(
+                a.left >= 0
+                    && a.right <= area.right
+                    && a.top >= 0
+                    && a.bottom <= area.bottom
+                    && a.right > a.left
+            );
+            for b in &rects[i + 1..] {
+                assert!(
+                    a.right <= b.left
+                        || b.right <= a.left
+                        || a.bottom <= b.top
+                        || b.bottom <= a.top
                 );
             }
         }

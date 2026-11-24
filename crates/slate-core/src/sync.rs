@@ -27,6 +27,7 @@ pub enum PhotoState {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LibraryChange {
     Photo { id: String, state: PhotoState },
+    DefaultAlbum { album: Option<String> },
     Album { id: String, name: Option<String> },
     Assignment { id: String, album: Option<String> },
     Presentation { id: String, field: u8, value: i64 },
@@ -46,6 +47,7 @@ impl SyncRecord {
         }
         let valid = match &self.change {
             LibraryChange::Photo { id, .. } => valid_id(id),
+            LibraryChange::DefaultAlbum { album } => album.as_ref().is_none_or(|id| valid_id(id)),
             LibraryChange::Presentation { id, field, value } => {
                 valid_id(id) && *field < 3 && (*field != 0 || (0..4).contains(value))
             }
@@ -120,6 +122,8 @@ struct Entry<T> {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct SyncIndex {
     clock: u64,
+    #[serde(default)]
+    default_album: Option<Entry<Option<String>>>,
     #[serde(with = "presentation_cache")]
     presentations: BTreeMap<(String, u8), Entry<i64>>,
     ignored: std::collections::BTreeSet<String>,
@@ -149,6 +153,18 @@ impl SyncIndex {
         let SyncRecord { revision, change } = record;
         self.clock = self.clock.max(revision.counter);
         match change {
+            LibraryChange::DefaultAlbum { album } => {
+                if self
+                    .default_album
+                    .as_ref()
+                    .is_none_or(|entry| revision > entry.revision)
+                {
+                    self.default_album = Some(Entry {
+                        revision,
+                        value: album,
+                    });
+                }
+            }
             LibraryChange::Photo { id, state } => match self.photos.get(&id) {
                 Some(entry) if entry.value == PhotoState::Deleted => {}
                 _ if state == PhotoState::Deleted => {
@@ -183,6 +199,11 @@ impl SyncIndex {
         Ok(())
     }
 
+    pub fn default_album(&self) -> Option<&str> {
+        let id = self.default_album.as_ref()?.value.as_deref()?;
+        self.album_name(id)?;
+        Some(id)
+    }
     pub fn presentations(&self) -> BTreeMap<String, [i64; 3]> {
         let mut result = BTreeMap::new();
         for ((id, field), entry) in &self.presentations {

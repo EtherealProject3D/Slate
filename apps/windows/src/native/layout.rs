@@ -3,7 +3,7 @@ use super::*;
 pub(super) const RAIL: i32 = 184;
 pub(super) const CONTENT: i32 = RAIL + 26;
 pub(super) const GRID_TOP: i32 = 102;
-pub(super) const VIEWER_BAR: i32 = 58;
+pub(super) const VIEWER_BAR: i32 = 112;
 
 pub(super) fn bounds(window: HWND) -> RECT {
     let mut area = RECT::default();
