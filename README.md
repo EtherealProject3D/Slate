@@ -161,7 +161,9 @@ without repeating successful items. A changed cloud inventory requires a new pre
 
 When permanently deleting selected photos from **Trash**, optionally check
 **Also remove the Google Drive backup**. Only those selected photo copies are
-moved to Google Drive Trash. An encrypted local removal queue survives restart
+moved to Google Drive Trash. The selected photos’ permanent-deletion records are
+published first so linked devices can receive the deletion instead of re-uploading
+stale copies. Unrelated local edits are not published by this action. An encrypted local removal queue survives restart
 and offline failures; retry pending removals in Cloud & Vaults. Unselected photos,
 library records, and locally restored active photos are protected. Unknown cloud
 library changes must be downloaded before cloud cleanup can proceed safely.

@@ -29,6 +29,7 @@ struct Cleanup {
     eligible: std::collections::BTreeMap<String, slate_core::sync::PhotoState>,
     prefix: String,
     known: HashSet<String>,
+    removals: Vec<(String, Vec<u8>)>,
 }
 enum Request {
     Page(
@@ -156,7 +157,13 @@ fn transfer(
                 }
             }
         }
-        Request::Queued(ids, _) => {
+        Request::Queued(ids, guard) => {
+            for (id, blob) in &guard.removals {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                drive.put_record(&format!("{}{id}", guard.prefix), blob, false)?;
+            }
             let backups = drive.backups(&HashSet::new(), cancel)?;
             let files = drive.records("", false)?;
             for id in ids {
@@ -385,6 +392,7 @@ impl App {
             eligible,
             prefix,
             known: self.store.sync_entries()?.into_iter().collect(),
+            removals: Vec::new(),
         })
     }
     pub(super) fn remove_queued_cloud_backups(&mut self) -> Result<()> {
@@ -416,11 +424,20 @@ impl App {
             );
             return Ok(());
         }
-        let guard = self.cleanup_guard()?;
-        if ids.iter().any(|id| !guard.eligible.contains_key(id)) {
+        let mut guard = self.cleanup_guard()?;
+        guard.removals = self
+            .store
+            .backup_removal_records()?
+            .into_iter()
+            .map(|id| self.store.sync_envelope(&id).map(|blob| (id, blob)))
+            .collect::<Result<Vec<_>>>()?;
+        if ids
+            .iter()
+            .any(|id| guard.eligible.get(id) != Some(&slate_core::sync::PhotoState::Deleted))
+        {
             text(
                 self.status,
-                "Drive removal saved. Finish downloading changes, then retry in More options.",
+                "Drive removal saved. Finish permanently deleting the selected Trash photos and downloading cloud changes, then retry in More options.",
             );
             return Ok(());
         }

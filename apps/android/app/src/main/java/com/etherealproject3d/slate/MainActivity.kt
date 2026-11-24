@@ -788,8 +788,14 @@ class MainActivity : ComponentActivity() {
             val protected=queued.filter{it in data.photos}
             if(protected.isNotEmpty()) driveVaultCall(token){native(92,data=protected.joinToString("\n").toByteArray())}
             val ids=queued-protected.toSet();val eligible=readCleanupStates(token)
-            check(ids.all{it in eligible}){"Finish downloading changes, then retry Drive removal. The requests are saved."}
+            check(ids.all{eligible[it]=="deleted"}){"Finish permanently deleting the selected Trash photos and downloading cloud changes, then retry Drive removal. The requests are saved."}
             checkCleanupCloudCurrent(client,token,folder)
+            val prefix="slate-sync-${data.identity}-change-"
+            val removals=driveVaultCall(token){native(93).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty)}
+            for(id in removals) {
+                check(token==epoch.get()){"Slate locked during Drive removal."}
+                client.putRecord("$prefix$id",driveVaultCall(token){native(35,name=id)},folder)
+            }
             val files=client.inventory(folder);val backups=client.backups(folder).groupBy{it.photoId};var removed=0
             for((index,id) in ids.withIndex()) {
                 check(token==epoch.get()){"Slate locked during Drive removal."}

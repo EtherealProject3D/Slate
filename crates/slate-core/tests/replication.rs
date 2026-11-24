@@ -536,10 +536,18 @@ fn sync_preview_authenticates_remote_deletion_without_applying_or_reuploading_ph
     relay.exchange(&mut desktop);
     relay.exchange(&mut tablet);
     desktop.trash_photo(&photo).unwrap();
+    desktop
+        .queue_backup_removals(std::slice::from_ref(&photo))
+        .unwrap();
     desktop.permanently_delete_trashed(&photo).unwrap();
+    desktop
+        .import("unrelated", b"not part of cloud removal")
+        .unwrap();
     desktop.capture_sync_changes().unwrap();
     let local: BTreeSet<_> = tablet.sync_entries().unwrap().into_iter().collect();
-    let remote_ids: BTreeSet<_> = desktop.sync_entries().unwrap().into_iter().collect();
+    let deletions = desktop.backup_removal_records().unwrap();
+    assert_eq!(deletions.len(), 1);
+    let remote_ids: BTreeSet<_> = local.iter().cloned().chain(deletions).collect();
     let changes = remote_ids
         .difference(&local)
         .map(|id| desktop.sync_envelope(id).unwrap())

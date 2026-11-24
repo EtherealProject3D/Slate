@@ -40,6 +40,7 @@ impl LocalVault {
                 serde_json::to_vec(&self.transfer_plan(input)?)
                     .map_err(|_| VaultError::InvalidFormat)
             }
+            93 => Ok(self.backup_removal_records()?.join("\n").into_bytes()),
             90 => {
                 let ids: Vec<String> = std::str::from_utf8(data)
                     .map_err(|_| VaultError::InvalidFormat)?

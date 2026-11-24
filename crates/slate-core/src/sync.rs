@@ -36,7 +36,7 @@ pub enum LibraryChange {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SyncRecord {
     revision: Revision,
-    change: LibraryChange,
+    pub(crate) change: LibraryChange,
 }
 
 impl SyncRecord {
