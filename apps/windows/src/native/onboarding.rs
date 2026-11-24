@@ -1509,6 +1509,9 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             11 | 13 | 76 => rect(32 + width - 220, 134, 200, 36),
             71 => rect(54, 244, 212, 38),
             72 => rect(278, 244, 212, 38),
+            93 => rect(54, 354, 212, 38),
+            97 => rect(278, 354, 170, 38),
+            99 => rect(278, 398, 220, 34),
             43 => rect(54, 354, 190, 38),
             58 => rect(256, 354, 190, 38),
             61 => rect(458, 354, 190, 38),
@@ -1771,7 +1774,7 @@ mod tests {
         assert!(settings.bottom < area.bottom - 72 && area.bottom - 72 < lock.top);
 
         for (screen, ids) in [
-            (Screen::Drive, &[11, 13, 76, 71, 72, 43, 49, 58, 61][..]),
+            (Screen::Drive, &[11, 13, 76, 71, 72, 93, 97, 99, 49, 61][..]),
             (Screen::Settings, &[41, 42][..]),
         ] {
             let panel = preferences_panel(area, screen);
@@ -1790,6 +1793,18 @@ mod tests {
                 let button = button_rect(area, screen, false, id, 0);
                 assert!(button.left > edge && button.bottom + 36 < layout::GRID_TOP);
                 edge = button.right;
+            }
+        }
+        for (screen, ids) in [
+            (Screen::SyncPreview, &[94, 95, 96, 77][..]),
+            (Screen::SyncOptions, &[95, 96, 98, 50, 101, 77][..]),
+        ] {
+            for &id in ids {
+                let button = button_rect(area, screen, false, id, 0);
+                assert!(button.right > button.left && button.bottom > button.top);
+                assert!(
+                    button.left >= 0 && button.right <= area.right && button.bottom <= area.bottom
+                );
             }
         }
         let list = restore_list_rect(area);

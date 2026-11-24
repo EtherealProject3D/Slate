@@ -164,6 +164,9 @@ impl App {
         }
     }
     fn command(&mut self, id: usize, window: HWND) -> Result<()> {
+        if self.cloud_removal_busy() && id != 4 {
+            return Ok(());
+        }
         if self.shared_busy() && id != 4 && !(id == 12 && self.flow.screen == Screen::Drive) {
             return Ok(());
         }

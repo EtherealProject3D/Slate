@@ -640,7 +640,16 @@ impl App {
             }
         }
     }
+    pub(super) fn cloud_removal_busy(&self) -> bool {
+        self.managed_backups
+            .job
+            .as_ref()
+            .is_some_and(|job| job.queued)
+    }
     pub(super) fn manage_enabled(&self, id: usize) -> bool {
+        if self.cloud_removal_busy() {
+            return id == 4;
+        }
         match id {
             63 => !self.managed_backups.selected.is_empty(),
             91 => !self.managed_backups.entries.is_empty(),

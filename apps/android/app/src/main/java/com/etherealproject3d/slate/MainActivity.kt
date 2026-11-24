@@ -695,6 +695,7 @@ class MainActivity : ComponentActivity() {
         val needed=driveVaultCall(token){native(83).toString(Charsets.UTF_8).lines().filter(String::isNotEmpty)}
         for((index,batch) in needed.chunked(8).withIndex()) {
             runOnUiThread {if(token==epoch.get()){lastTouch=SystemClock.elapsedRealtime();status="Verifying new or changed files: ${minOf((index+1)*8,needed.size)} of ${needed.size}…"}}
+            check(!cancelLibraryTransfer){"Transfer canceled."}
             driveVaultCall(token){native(84,data=batch.joinToString("\n").toByteArray())}
         }
         val plan=org.json.JSONObject(driveVaultCall(token){native(82,data=input.toString().toByteArray()).toString(Charsets.UTF_8)})

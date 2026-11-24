@@ -1042,6 +1042,7 @@ impl App {
 
     pub(super) fn click_tile(&mut self, x: i32, y: i32) -> Result<()> {
         if self.gallery.busy()
+            || self.cloud_removal_busy()
             || !matches!(
                 self.flow.screen,
                 Screen::Albums | Screen::Photos | Screen::Trash | Screen::MovePhotos
@@ -1061,6 +1062,7 @@ impl App {
 
     pub(super) fn gallery_context_menu(&mut self, x: i32, y: i32) {
         if self.gallery.busy()
+            || self.cloud_removal_busy()
             || matches!(self.gallery.actions, Some(GalleryActions::Confirm { .. }))
         {
             return;
@@ -1726,7 +1728,7 @@ impl App {
     }
 
     pub(super) fn navigation_key(&mut self, key: u16) -> Result<bool> {
-        if self.shared_busy() {
+        if self.shared_busy() || self.cloud_removal_busy() {
             return Ok(true);
         }
         if self.gallery.actions_open() {
@@ -1775,6 +1777,7 @@ impl App {
             return Ok(true);
         }
         if self.gallery.busy()
+            || self.cloud_removal_busy()
             || !matches!(
                 screen,
                 Screen::Albums | Screen::Photos | Screen::Trash | Screen::MovePhotos
