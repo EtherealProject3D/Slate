@@ -244,6 +244,9 @@ impl LocalVault {
         {
             return Ok(false);
         }
+        if self.list()?.len() >= 10_000 {
+            return Err(VaultError::TooLarge);
+        }
         self.capture_sync_changes()?;
         if self.sync_index()?.photo_state(id) == Some(PhotoState::Deleted) {
             let photo = self.read_encrypted_backup(id, data)?;

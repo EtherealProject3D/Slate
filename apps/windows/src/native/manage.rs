@@ -566,7 +566,7 @@ impl App {
             return Ok(());
         }
         if let Some(job) = &self.managed_backups.job
-            && (job.deleting || !matches!(id, 65 | 66 | 69 | 70))
+            && (job.deleting || !matches!(id, 65 | 66 | 69 | 70 | 90 | 102 | 103))
         {
             return Ok(());
         }
