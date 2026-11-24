@@ -207,6 +207,9 @@ impl VaultSet {
                                 | "albums.vcat"
                                 | "sync-enabled"
                                 | "sync-snapshot"
+                                | "sync-index-cache"
+                                | "backup-hash-cache"
+                                | "backup-removals"
                                 | "sync-device"
                                 | "sync-applying"
                         );

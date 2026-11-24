@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-type CloudResult<T> = std::result::Result<T, &'static str>;
+pub(super) type CloudResult<T> = std::result::Result<T, &'static str>;
 type Reply = mpsc::Receiver<CloudResult<Vec<u8>>>;
 
 pub(super) struct Shared {
@@ -25,6 +25,8 @@ pub(super) struct Shared {
     next_poll: Instant,
     namespace: Option<String>,
     label: String,
+    pub(super) prepared: Option<Vec<u8>>,
+    pub(super) retry: bool,
 }
 
 impl Default for Shared {
@@ -44,11 +46,13 @@ impl Default for Shared {
             next_poll: Instant::now(),
             namespace: None,
             label: String::new(),
+            prepared: None,
+            retry: false,
         }
     }
 }
 
-struct SyncCall {
+pub(super) struct SyncCall {
     op: u32,
     name: String,
     bytes: Vec<u8>,
@@ -66,6 +70,11 @@ struct SyncJob {
 pub(super) enum Transfer {
     Upload,
     Download,
+    Preview,
+    Sync,
+    UploadOnly,
+    DownloadOnly,
+    Verify,
 }
 impl Drop for SyncJob {
     fn drop(&mut self) {
@@ -73,7 +82,7 @@ impl Drop for SyncJob {
     }
 }
 
-fn ask(
+pub(super) fn ask(
     send: &mpsc::Sender<SyncCall>,
     canceled: &AtomicBool,
     op: u32,
@@ -103,7 +112,7 @@ fn ask(
     }
 }
 
-fn progress(
+pub(super) fn progress(
     send: &mpsc::Sender<SyncCall>,
     canceled: &AtomicBool,
     message: String,
@@ -137,7 +146,11 @@ fn transfer(
     direction: Transfer,
     approval: Option<(String, Vec<u8>)>,
     parent: String,
+    prepared: Option<Vec<u8>>,
 ) -> CloudResult<Vec<u8>> {
+    if !matches!(direction, Transfer::Upload | Transfer::Download) {
+        return super::smart_sync::transfer(root, send, canceled, direction, parent, prepared);
+    }
     let upload = matches!(direction, Transfer::Upload);
     progress(send, canceled, "Connecting to Google Drive…".into())?;
     let mut drive =
@@ -211,7 +224,11 @@ fn transfer(
         .map(|file| (file.name[prefix.len()..].to_owned(), file))
         .collect();
     if upload {
-        for (index, id) in local.iter().enumerate() {
+        for (index, id) in local
+            .iter()
+            .filter(|id| !remote.contains_key(*id))
+            .enumerate()
+        {
             progress(
                 send,
                 canceled,
@@ -228,7 +245,11 @@ fn transfer(
         }
     }
     if !upload {
-        for (index, (id, record)) in remote.iter().enumerate() {
+        for (index, (id, record)) in remote
+            .iter()
+            .filter(|(id, _)| !local.contains(*id))
+            .enumerate()
+        {
             progress(
                 send,
                 canceled,
@@ -265,6 +286,25 @@ fn transfer(
             photos.entry(id.to_owned()).or_default().push(file);
         }
     }
+    let manifest: serde_json::Value = serde_json::from_slice(&ask(send, canceled, 80, "", vec![])?)
+        .map_err(|_| "Invalid backup manifest.")?;
+    let checksums = manifest["photos"]
+        .as_object()
+        .ok_or("Invalid backup manifest.")?;
+    let wanted: Vec<_> = wanted
+        .into_iter()
+        .filter(|id| {
+            if upload {
+                photos.get(id).is_none_or(|files| {
+                    files.len() != 1
+                        || checksums.get(id).and_then(|v| v.as_str())
+                            != Some(files[0].md5_checksum.as_str())
+                })
+            } else {
+                !existing.contains(id)
+            }
+        })
+        .collect();
     let total = wanted.len();
     for (index, id) in wanted.into_iter().enumerate() {
         progress(
@@ -604,6 +644,11 @@ impl App {
             }
             if let Ok(result) = job.done.try_recv() {
                 let direction = job.direction;
+                if !matches!(direction, Transfer::Upload | Transfer::Download) {
+                    self.shared.sync = None;
+                    self.complete_smart_sync(result, direction);
+                    return;
+                }
                 if result.is_ok()
                     && let Some(namespace) = &job.namespace
                 {
@@ -638,6 +683,7 @@ impl App {
                         match direction {
                             Transfer::Upload => "Library backup uploaded.",
                             Transfer::Download => "Library synced from backup.",
+                            _ => "Sync finished.",
                         }
                         .to_owned()
                     },
@@ -782,9 +828,10 @@ impl App {
         self.refresh_vault_identity();
         let root = self.root.clone();
         let parent = self.vault_ui.parent.clone();
+        let prepared = self.shared.prepared.clone();
         thread::spawn(move || {
             let _ = send.send(transfer(
-                &root, &calls, &cancel, direction, approval, parent,
+                &root, &calls, &cancel, direction, approval, parent, prepared,
             ));
         });
         let namespace = if let Some(store) = &mut self.shared.setup_store {
@@ -804,6 +851,7 @@ impl App {
             match direction {
                 Transfer::Upload => "Uploading library backup…",
                 Transfer::Download => "Syncing from backup…",
+                _ => "Checking changes…",
             },
         );
         self.render();

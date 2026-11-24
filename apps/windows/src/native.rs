@@ -32,6 +32,7 @@ mod onboarding;
 mod restore;
 mod security;
 mod shared;
+mod smart_sync;
 mod theme;
 mod vault_ui;
 
@@ -56,6 +57,7 @@ struct App {
     was_unlocked: bool,
     security: security::Preferences,
     last_activity: Instant,
+    pending_removal_count: usize,
     shared: shared::Shared,
     vault_ui: vault_ui::VaultUi,
 }
@@ -172,6 +174,8 @@ impl App {
             84..=89 => self.duplicate_command(id)?,
             90..=91 => self.manage_command(id)?,
             92 => self.open_backup_cleanup()?,
+            93..=99 => self.sync_flow_command(id)?,
+            101 => self.remove_queued_cloud_backups()?,
             71..=79 => self.vault_ui_command(id)?,
             12 if self.shared_busy() && self.flow.screen == Screen::Drive => {
                 self.cancel_shared();
@@ -777,6 +781,7 @@ pub fn run() {
             shared: shared::Shared::default(),
             vault_ui: vault_ui::VaultUi::default(),
             last_activity: Instant::now(),
+            pending_removal_count: 0,
         }));
         #[cfg(debug_assertions)]
         if smoke {

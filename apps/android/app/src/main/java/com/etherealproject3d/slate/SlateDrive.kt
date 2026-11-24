@@ -143,6 +143,14 @@ internal class SlateDrive(private val token: String) {
         check(response.getString("id") == backup.fileId && response.getBoolean("trashed")) { "Drive could not confirm that the backup was moved to Trash." }
     }
 
+    fun inventory(folder: DriveFolder): List<DriveRecord> {
+        require(driveId.matches(folder.id))
+        return list("trashed = false and '${folder.id}' in parents", "id,name,md5Checksum").mapNotNull { file ->
+            val id=file.optString("id"); val name=file.optString("name"); val checksum=file.optString("md5Checksum")
+            if (driveId.matches(id) && objectId.matches(checksum)) DriveRecord(id,name,checksum) else null
+        }.sortedWith(compareBy({it.name},{it.fileId}))
+    }
+
     fun records(prefix: String, folder: DriveFolder? = null): List<DriveRecord> {
         require(Regex("[a-zA-Z0-9._-]{1,140}").matches(prefix))
         val parent = folder?.id ?: "root"
@@ -163,9 +171,9 @@ internal class SlateDrive(private val token: String) {
         return bytes
     }
 
-    fun putRecord(name: String, bytes: ByteArray, folder: DriveFolder? = null): DriveRecord {
+    fun putRecord(name: String, bytes: ByteArray, folder: DriveFolder? = null, knownMissing: Boolean = false): DriveRecord {
         require(Regex("[a-zA-Z0-9._-]{1,200}").matches(name) && bytes.size <= MAX_BACKUP_BYTES)
-        val matches = records(name, folder).filter { it.name == name }
+        val matches = if (knownMissing) emptyList() else records(name, folder).filter { it.name == name }
         val checksum = digest("MD5", bytes)
         if (matches.isNotEmpty()) {
             check(matches.all { it.checksum == checksum }) { "Drive has conflicting copies of a sync record." }

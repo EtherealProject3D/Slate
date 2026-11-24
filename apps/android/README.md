@@ -172,3 +172,22 @@ interruption recovery, and keeps authorization available for a manual retry
 without locking. Already downloaded photos are retained. First-download setup
 is cleared only after the download actually starts; a temporary viewer/import
 conflict leaves the handoff queued for retry.
+
+
+## Manual sync and Trash cleanup (0.6.0)
+
+Update Windows and Android together. **Cloud & Vaults → Sync now** previews both
+directions before **Start sync**. More options provides Upload only, Download
+only, and Full verification. Retry failed items resumes from current inventory;
+successful photo transfers are not repeated. There is no automatic background sync.
+
+**Trash → Delete forever → Also remove the Google Drive backup** optionally
+moves exactly those cloud copies to Google Drive Trash. Offline or failed removal
+requests remain encrypted on this device and can be retried in Cloud & Vaults.
+Downloading unknown cloud library changes may be required before removal.
+
+Preparation caches the authenticated journal index and verified photo checksums
+in encrypted local files. New/changed photos are verified in small batches; the
+unchanged library is not reread on every transfer. Full verification deliberately
+checks every file and takes longer. Install the signed preview over the existing
+Slate app; do not uninstall it to update.

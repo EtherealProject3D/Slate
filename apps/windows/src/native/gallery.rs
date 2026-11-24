@@ -324,6 +324,7 @@ enum GalleryActions {
         target: DeleteTarget,
         label: Zeroizing<String>,
         choice: usize,
+        remove_backup: bool,
     },
 }
 
@@ -341,8 +342,24 @@ impl GalleryActions {
     fn bounds(&self, area: RECT) -> RECT {
         match self {
             Self::Menu { bounds, .. } => *bounds,
-            Self::Confirm { .. } => {
-                layout::rect((area.right - 440) / 2, (area.bottom - 168) / 2, 440, 168)
+            Self::Confirm { target, .. } => {
+                let height = if matches!(
+                    target,
+                    DeleteTarget::Photos {
+                        permanent: true,
+                        ..
+                    }
+                ) {
+                    208
+                } else {
+                    168
+                };
+                layout::rect(
+                    (area.right - 440) / 2,
+                    (area.bottom - height) / 2,
+                    440,
+                    height,
+                )
             }
         }
     }
@@ -794,6 +811,7 @@ impl App {
             },
             label: target,
             choice: 0,
+            remove_backup: false,
         });
     }
 
@@ -1154,6 +1172,29 @@ impl App {
 
     pub(super) fn click_gallery_actions(&mut self, x: i32, y: i32) -> Result<()> {
         let area = layout::bounds(self.window);
+        let checkbox = self.gallery.actions.as_ref().and_then(|actions| {
+            if matches!(
+                actions,
+                GalleryActions::Confirm {
+                    target: DeleteTarget::Photos {
+                        permanent: true,
+                        ..
+                    },
+                    ..
+                }
+            ) {
+                let rect = actions.bounds(area);
+                Some(layout::rect(rect.left + 16, rect.top + 100, 408, 32))
+            } else {
+                None
+            }
+        });
+        if checkbox.is_some_and(|rect| layout::contains(rect, x, y)) {
+            if let Some(GalleryActions::Confirm { remove_backup, .. }) = &mut self.gallery.actions {
+                *remove_backup = !*remove_backup;
+            }
+            return Ok(());
+        }
         let choice = self.gallery.actions.as_ref().and_then(|actions| {
             actions
                 .choices(area)
@@ -1232,17 +1273,28 @@ impl App {
                         target: DeleteTarget::Album(name),
                         label,
                         choice: 0,
+                        remove_backup: false,
                     });
                 }
             },
-            Some(GalleryActions::Confirm { target, .. }) if choice == 1 => match target {
+            Some(GalleryActions::Confirm {
+                target,
+                remove_backup,
+                ..
+            }) if choice == 1 => match target {
                 DeleteTarget::Photos { ids, permanent } => {
                     let action = if permanent {
                         RemovePhoto::Purge
                     } else {
                         RemovePhoto::Trash
                     };
+                    if permanent && remove_backup {
+                        self.store.queue_backup_removals(&ids)?;
+                    }
                     self.remove_photos(ids, action)?;
+                    if permanent && remove_backup {
+                        self.remove_queued_cloud_backups()?;
+                    }
                 }
                 DeleteTarget::Album(name) => self.delete_empty_album(&name)?,
             },
@@ -1277,13 +1329,14 @@ impl App {
                 target,
                 label,
                 choice,
+                remove_backup,
             } => {
                 let (title, explanation, button) = match target {
                     DeleteTarget::Photos {
                         permanent: true, ..
                     } => (
                         "Delete permanently?",
-                        "This cannot be undone. Cloud backups are unaffected.",
+                        "Local deletion cannot be undone. Drive removal is optional.",
                         "Delete permanently",
                     ),
                     DeleteTarget::Photos { ids, .. } => (
@@ -1305,6 +1358,24 @@ impl App {
                 theme::album_label(dc, line(9, 28), title, false);
                 theme::album_label(dc, line(40, 24), label, false);
                 theme::album_label(dc, line(68, 25), explanation, true);
+                if matches!(
+                    target,
+                    DeleteTarget::Photos {
+                        permanent: true,
+                        ..
+                    }
+                ) {
+                    theme::album_label(
+                        dc,
+                        line(100, 32),
+                        if *remove_backup {
+                            "☑ Also remove the Google Drive backup"
+                        } else {
+                            "☐ Also remove the Google Drive backup"
+                        },
+                        false,
+                    );
+                }
                 theme::action_button(dc, first, "Cancel", *choice == 0, false);
                 theme::action_button(dc, second, button, *choice == 1, true);
             }

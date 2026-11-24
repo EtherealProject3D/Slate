@@ -5,6 +5,60 @@ use crate::*;
 impl LocalVault {
     pub fn replication_command(&mut self, op: u32, name: &str, data: &[u8]) -> Result<Vec<u8>> {
         match op {
+            80 => serde_json::to_vec(&self.backup_manifest(name == "full")?)
+                .map_err(|_| VaultError::InvalidFormat),
+            81 => {
+                if name == "journal" {
+                    self.verify_sync_index()?;
+                    return Ok(Vec::new());
+                }
+                if !name.is_empty() {
+                    if self.list()?.iter().any(|id| id == name) {
+                        self.warm_backup_manifest(&[name.into()], true)?;
+                    } else {
+                        self.sync_photo(name)?;
+                    }
+                    return Ok(Vec::new());
+                }
+                self.verify_sync_index()?;
+                serde_json::to_vec(&self.backup_manifest(true)?)
+                    .map_err(|_| VaultError::InvalidFormat)
+            }
+            83 => Ok(self.backup_manifest_needed()?.join("\n").into_bytes()),
+            84 => {
+                let ids: Vec<_> = std::str::from_utf8(data)
+                    .map_err(|_| VaultError::InvalidFormat)?
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                self.warm_backup_manifest(&ids, name == "full")?;
+                Ok(Vec::new())
+            }
+            82 => {
+                let input: crate::store::PlanInput =
+                    serde_json::from_slice(data).map_err(|_| VaultError::InvalidFormat)?;
+                serde_json::to_vec(&self.transfer_plan(input)?)
+                    .map_err(|_| VaultError::InvalidFormat)
+            }
+            90 => {
+                let ids: Vec<String> = std::str::from_utf8(data)
+                    .map_err(|_| VaultError::InvalidFormat)?
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                self.queue_backup_removals(&ids)?;
+                Ok(Vec::new())
+            }
+            91 => Ok(self.pending_backup_removals()?.join("\n").into_bytes()),
+            92 => {
+                let ids: Vec<String> = std::str::from_utf8(data)
+                    .map_err(|_| VaultError::InvalidFormat)?
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                self.acknowledge_backup_removals(&ids)?;
+                Ok(Vec::new())
+            }
             78 => Ok(self.list()?.join("\n").into_bytes()),
             77 => Ok(self
                 .backup_cleanup_candidates()?

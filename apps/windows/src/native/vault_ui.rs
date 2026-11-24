@@ -85,9 +85,10 @@ impl App {
     }
     pub(super) fn vault_ui_enabled(&self, id: usize) -> bool {
         match id {
-            43 | 49 | 50 | 58 | 61 => self.was_unlocked && self.vault_ui.connected,
+            43 | 49 | 50 | 58 | 61 | 93..=99 => self.was_unlocked && self.vault_ui.connected,
             11 => self.vault_ui.connection != "Checking saved connection…",
             72 => self.was_unlocked,
+            101 => self.was_unlocked && self.vault_ui.connected && self.pending_removal_count > 0,
             71 => true,
             74 => self.vault_ui.connected,
             78 => self.vault_ui.pending.is_some(),
@@ -114,6 +115,7 @@ impl App {
             }
             76 => self.onboarding_command(11, self.window),
             77 => {
+                self.shared.prepared = None;
                 self.vault_ui.joins.clear(); self.vault_ui.restoring = false; self.vault_ui.waiting_ready = None;
                 if let Some((name, _)) = self.vault_ui.pending.take() {
                     let root = self.root.clone(); let name = name.replacen("slate-request-", "slate-denial-", 1);

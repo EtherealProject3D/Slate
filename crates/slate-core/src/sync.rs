@@ -111,14 +111,16 @@ impl Vault {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Entry<T> {
     revision: Revision,
     value: T,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct SyncIndex {
     clock: u64,
+    #[serde(with = "presentation_cache")]
     presentations: BTreeMap<(String, u8), Entry<i64>>,
     ignored: std::collections::BTreeSet<String>,
     photos: BTreeMap<String, Entry<PhotoState>>,
@@ -226,5 +228,25 @@ fn assign<T>(entries: &mut BTreeMap<String, Entry<T>>, id: String, revision: Rev
         .is_none_or(|entry| revision > entry.revision)
     {
         entries.insert(id, Entry { revision, value });
+    }
+}
+
+mod presentation_cache {
+    use super::*;
+    type PresentationMap = BTreeMap<(String, u8), Entry<i64>>;
+    pub fn serialize<S: serde::Serializer>(
+        value: &BTreeMap<(String, u8), Entry<i64>>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        value.iter().collect::<Vec<_>>().serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<PresentationMap, D::Error> {
+        Ok(
+            Vec::<((String, u8), Entry<i64>)>::deserialize(deserializer)?
+                .into_iter()
+                .collect(),
+        )
     }
 }

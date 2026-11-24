@@ -12,7 +12,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use std::time::{Duration, Instant};
-pub use store::{AlbumCatalog, LocalVault, read_bounded};
+pub use store::{AlbumCatalog, LocalVault, PlanInput, SyncPlan, read_bounded};
 use zeroize::Zeroizing;
 pub const ABI_VERSION: u32 = 2;
 pub const MAX_MEDIA: usize = 20 * 1024 * 1024;

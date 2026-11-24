@@ -9,7 +9,7 @@ const MAX_ENTRIES: usize = 100_000;
 const SNAPSHOT: &str = "sync-snapshot";
 const SNAPSHOT_DOMAIN: &[u8] = b"slate-local-sync-snapshot-v1";
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 struct Snapshot {
     photos: BTreeMap<String, PhotoState>,
     #[serde(default)]
@@ -107,6 +107,9 @@ impl LocalVault {
                     second: second.into(),
                 });
             }
+        }
+        if changes.is_empty() && before == after {
+            return Ok(());
         }
         self.append_sync_changes(self.sync_device()?, changes)?;
         self.write_snapshot(&after)
@@ -328,12 +331,44 @@ impl LocalVault {
     }
 
     pub fn sync_index(&mut self) -> Result<SyncIndex> {
-        let mut index = SyncIndex::default();
-        for id in self.sync_entries()? {
-            let blob = self.read_sync_blob(&id)?;
-            index.apply(self.vault.decrypt_change(&blob)?)?;
+        self.cached_sync_index(false)
+    }
+    pub fn verify_sync_index(&mut self) -> Result<SyncIndex> {
+        self.cached_sync_index(true)
+    }
+    fn cached_sync_index(&mut self, full: bool) -> Result<SyncIndex> {
+        #[derive(Serialize, Deserialize)]
+        struct Cached {
+            ids: HashSet<String>,
+            index: SyncIndex,
         }
-        Ok(index)
+        self.vault.session()?;
+        let ids: HashSet<_> = self.sync_entries()?.into_iter().collect();
+        let mut cached: Cached = if !full {
+            self.read_private_state("sync-index-cache", 32 * 1024 * 1024)
+                .ok()
+                .flatten()
+                .filter(|c: &Cached| c.ids.is_subset(&ids))
+                .unwrap_or(Cached {
+                    ids: HashSet::new(),
+                    index: SyncIndex::default(),
+                })
+        } else {
+            Cached {
+                ids: HashSet::new(),
+                index: SyncIndex::default(),
+            }
+        };
+        let new: Vec<_> = ids.difference(&cached.ids).cloned().collect();
+        for id in &new {
+            let blob = self.read_sync_blob(id)?;
+            cached.index.apply(self.vault.decrypt_change(&blob)?)?;
+        }
+        if full || !new.is_empty() {
+            cached.ids = ids;
+            self.write_private_state("sync-index-cache", &cached, 32 * 1024 * 1024)?;
+        }
+        Ok(cached.index)
     }
 
     /// Apply known photo states after transferring the needed ciphertext.

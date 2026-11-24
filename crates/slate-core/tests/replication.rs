@@ -439,3 +439,144 @@ fn backup_cleanup_excludes_undownloaded_photos_and_protects_restores() {
     source.begin_sync_apply().unwrap();
     assert!(source.backup_cleanup_candidates().is_err());
 }
+
+#[test]
+fn incremental_manifests_reuse_verified_files_across_sessions_and_plan_only_additions() {
+    use slate_core::PlanInput;
+    let root = Root::new();
+    let path = root.0.join("vault");
+    let (mut vault, _) = VaultSet::new(&path).create_pin(b"2345", &[1; 32]).unwrap();
+    for i in 0..100 {
+        vault
+            .import("photo", format!("original {i}").as_bytes())
+            .unwrap();
+    }
+    vault.capture_sync_changes().unwrap();
+    let remote_ids = vault.sync_entries().unwrap().into_iter().collect();
+    assert_eq!(vault.backup_manifest_needed().unwrap().len(), 100);
+    let first = vault.backup_manifest(false).unwrap();
+    assert_eq!(first.verified, 100);
+    for i in 0..10 {
+        vault
+            .import("new", format!("addition {i}").as_bytes())
+            .unwrap();
+    }
+    let next = vault.backup_manifest(false).unwrap();
+    assert_eq!(next.verified, 10);
+    assert_eq!(next.reused, 100);
+    drop(vault);
+    let mut vault = VaultSet::new(&path).unlock_pin(b"2345", &[1; 32]).unwrap();
+    assert!(vault.backup_manifest_needed().unwrap().is_empty());
+    let reused = vault.backup_manifest(false).unwrap();
+    assert_eq!(reused.verified, 0);
+    assert_eq!(reused.reused, 110);
+    let plan = vault
+        .transfer_plan(PlanInput {
+            remote_ids,
+            changes: vec![],
+            photos: first.photos,
+        })
+        .unwrap();
+    assert_eq!(plan.upload_photos.len(), 10);
+    assert_eq!(plan.upload_records.len(), 10);
+    assert_eq!(plan.download_records, 0);
+    assert!(plan.download_photos.is_empty());
+    assert_eq!(vault.backup_manifest(true).unwrap().verified, 110);
+}
+#[test]
+fn selected_drive_removal_intents_are_exact_encrypted_durable_and_acknowledged_individually() {
+    let root = Root::new();
+    let path = root.0.join("vault");
+    let (mut vault, _) = VaultSet::new(&path).create_pin(b"2345", &[1; 32]).unwrap();
+    let a = vault.import("a", b"a").unwrap();
+    let b = vault.import("b", b"b").unwrap();
+    let c = vault.import("c", b"c").unwrap();
+    vault.trash_photo(&a).unwrap();
+    vault.trash_photo(&b).unwrap();
+    assert!(
+        vault
+            .queue_backup_removals(std::slice::from_ref(&c))
+            .is_err()
+    );
+    vault
+        .queue_backup_removals(&[a.clone(), b.clone()])
+        .unwrap();
+    vault.permanently_delete_trashed(&a).unwrap();
+    drop(vault);
+    let mut vault = VaultSet::new(&path).unlock_pin(b"2345", &[1; 32]).unwrap();
+    assert_eq!(vault.pending_backup_removals().unwrap().len(), 2);
+    let encrypted = std::fs::read(path.join("backup-removals")).unwrap();
+    assert!(!encrypted.windows(a.len()).any(|w| w == a.as_bytes()));
+    vault
+        .acknowledge_backup_removals(std::slice::from_ref(&a))
+        .unwrap();
+    assert_eq!(vault.pending_backup_removals().unwrap(), vec![b.clone()]);
+    vault.restore_trashed_photo(&b).unwrap();
+    assert!(!vault.backup_cleanup_candidates().unwrap().contains_key(&b));
+    assert_eq!(vault.read(&c).unwrap().bytes.as_slice(), b"c");
+}
+
+#[test]
+fn sync_preview_authenticates_remote_deletion_without_applying_or_reuploading_photo() {
+    use slate_core::PlanInput;
+    let root = Root::new();
+    let (mut desktop, _) = VaultSet::new(root.0.join("desktop"))
+        .create_pin(b"2345", &[1; 32])
+        .unwrap();
+    let offer = PairingOffer::new().unwrap();
+    let join = PairingJoin::from_qr(&offer.qr_text()).unwrap();
+    let approval = offer
+        .approve(&mut desktop, &join.request().unwrap(), b"2345", &[1; 32])
+        .unwrap();
+    let mut tablet = VaultSet::new(root.0.join("tablet"))
+        .accept_link(join, &approval, b"2345", &[2; 32])
+        .unwrap();
+    let photo = desktop.import("photo", b"pixels").unwrap();
+    let mut relay = Relay::default();
+    relay.exchange(&mut desktop);
+    relay.exchange(&mut tablet);
+    desktop.trash_photo(&photo).unwrap();
+    desktop.permanently_delete_trashed(&photo).unwrap();
+    desktop.capture_sync_changes().unwrap();
+    let local: BTreeSet<_> = tablet.sync_entries().unwrap().into_iter().collect();
+    let remote_ids: BTreeSet<_> = desktop.sync_entries().unwrap().into_iter().collect();
+    let changes = remote_ids
+        .difference(&local)
+        .map(|id| desktop.sync_envelope(id).unwrap())
+        .collect();
+    let plan = tablet
+        .transfer_plan(PlanInput {
+            remote_ids,
+            changes,
+            photos: BTreeMap::new(),
+        })
+        .unwrap();
+    assert!(plan.download_records > 0);
+    assert!(plan.upload_photos.is_empty());
+    assert_eq!(tablet.list().unwrap(), vec![photo.clone()]);
+    assert_eq!(
+        tablet
+            .sync_entries()
+            .unwrap()
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        local
+    );
+    assert_eq!(tablet.read(&photo).unwrap().bytes.as_slice(), b"pixels");
+}
+
+#[test]
+fn full_verification_bypasses_cached_checksums_and_rejects_tampered_ciphertext() {
+    let root = Root::new();
+    let path = root.0.join("vault");
+    let (mut vault, _) = VaultSet::new(&path).create_pin(b"2345", &[1; 32]).unwrap();
+    let id = vault.import("photo", b"pixels").unwrap();
+    vault.backup_manifest(false).unwrap();
+    assert_eq!(vault.backup_manifest(false).unwrap().reused, 1);
+    let file = path.join(format!("{id}.vobj"));
+    let mut bytes = std::fs::read(&file).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(file, bytes).unwrap();
+    assert!(vault.backup_manifest(true).is_err());
+}

@@ -148,3 +148,30 @@ at confirmation and blocks if a download is incomplete or unknown cloud changes
 need downloading first. Active/restored local photos are protected. Photos in
 Slate Trash are excluded from new uploads so cleanup is not immediately undone;
 restoring one makes it eligible for backup again. Update both devices before use.
+
+
+### Slate 0.6.0 — manual sync and selected cloud removal
+
+Update both Windows and Android. In **Cloud & Vaults**, choose **Sync now** to
+review photo uploads/downloads and library-change counts, then **Start sync**.
+**More options** offers Upload only, Download only, and Full verification.
+Recover missing photos and Manage backups remain separate. Transfers are manual;
+there is no automatic background sync. Failed photo transfers can be retried
+without repeating successful items. A changed cloud inventory requires a new preview.
+
+When permanently deleting selected photos from **Trash**, optionally check
+**Also remove the Google Drive backup**. Only those selected photo copies are
+moved to Google Drive Trash. An encrypted local removal queue survives restart
+and offline failures; retry pending removals in Cloud & Vaults. Unselected photos,
+library records, and locally restored active photos are protected. Unknown cloud
+library changes must be downloaded before cloud cleanup can proceed safely.
+
+Transfer preparation reuses an encrypted authenticated journal index and verified
+ciphertext checksums while local file size and modification time match. It lists
+cloud metadata and reads only unseen library records, then transfers needed files.
+The first run (or a changed local file) still authenticates photo ciphertext;
+progress is shown in small batches. **Full verification** bypasses cached hashes
+and authenticates all local photos and each cloud photo. Normal incremental
+checks do not promise detection of silent local corruption that preserves both
+file size and modification time. Immutable cloud record IDs and encrypted photo
+formats remain compatible with earlier builds.

@@ -8,7 +8,9 @@ use std::{
 
 mod albums;
 mod journal;
+mod transfer;
 pub use albums::AlbumCatalog;
+pub use transfer::{PlanInput, SyncPlan};
 
 /// Only ciphertext is persisted. Use an app-private directory, never a sync folder.
 pub struct LocalVault {

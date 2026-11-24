@@ -41,6 +41,7 @@ enum Request {
         Option<Cleanup>,
     ),
     Delete(Vec<(String, drive::RemoteBackup)>, Option<Cleanup>),
+    Queued(Vec<String>, Cleanup),
 }
 enum Event {
     Inventory(Vec<(String, drive::RemoteBackup)>, usize),
@@ -54,6 +55,7 @@ struct Job {
     deleted: usize,
     failed: usize,
     deleting: bool,
+    queued: bool,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -62,7 +64,8 @@ impl Drop for Job {
 }
 impl Job {
     fn start(root: PathBuf, namespace: String, request: Request) -> Self {
-        let deleting = matches!(request, Request::Delete(..));
+        let queued = matches!(request, Request::Queued(..));
+        let deleting = matches!(request, Request::Delete(..) | Request::Queued(..));
         let canceled = Arc::new(AtomicBool::new(false));
         let cancel = canceled.clone();
         let (send, events) = mpsc::sync_channel(1);
@@ -76,6 +79,7 @@ impl Job {
             deleted: 0,
             failed: 0,
             deleting,
+            queued,
         }
     }
 }
@@ -92,7 +96,8 @@ fn transfer(
     }
     drive.scope(namespace)?;
     let guard = match &request {
-        Request::Page(_, _, _, _, _, _, guard) | Request::Delete(_, guard) => guard,
+        Request::Page(_, _, _, _, _, _, guard) | Request::Delete(_, guard) => guard.clone(),
+        Request::Queued(_, guard) => Some(guard.clone()),
     };
     if let Some(guard) = guard
         && drive.records(&guard.prefix, false)?.iter().any(|record| {
@@ -147,6 +152,25 @@ fn transfer(
                     .send(Event::Preview(slot, id, drive.download(&backup)))
                     .is_err()
                 {
+                    return Ok(());
+                }
+            }
+        }
+        Request::Queued(ids, _) => {
+            let backups = drive.backups(&HashSet::new(), cancel)?;
+            let files = drive.records("", false)?;
+            for id in ids {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let result = if let Some(backup) = backups.get(&id) {
+                    drive.trash_backup(backup)
+                } else if files.iter().any(|f| f.name == format!("{id}.vobj")) {
+                    Err("Ambiguous cloud copies; review Manage backups.")
+                } else {
+                    Ok(())
+                };
+                if send.send(Event::Removed(id, result)).is_err() {
                     return Ok(());
                 }
             }
@@ -362,6 +386,55 @@ impl App {
             prefix,
             known: self.store.sync_entries()?.into_iter().collect(),
         })
+    }
+    pub(super) fn remove_queued_cloud_backups(&mut self) -> Result<()> {
+        if self.managed_backups.job.is_some() {
+            text(
+                self.status,
+                "Drive removal saved. Finish the current backup operation, then retry.",
+            );
+            return Ok(());
+        }
+        let pending = self.store.pending_backup_removals()?;
+        let active: HashSet<_> = self.store.list()?.into_iter().collect();
+        self.store.acknowledge_backup_removals(
+            &pending
+                .iter()
+                .filter(|id| active.contains(*id))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )?;
+        let ids: Vec<_> = pending
+            .into_iter()
+            .filter(|id| !active.contains(id))
+            .collect();
+        self.pending_removal_count = ids.len();
+        if ids.is_empty() {
+            text(
+                self.status,
+                "No pending Drive removals. Restored photos are protected.",
+            );
+            return Ok(());
+        }
+        let guard = self.cleanup_guard()?;
+        if ids.iter().any(|id| !guard.eligible.contains_key(id)) {
+            text(
+                self.status,
+                "Drive removal saved. Finish downloading changes, then retry in More options.",
+            );
+            return Ok(());
+        }
+        self.managed_backups.job = Some(Job::start(
+            self.root.clone(),
+            self.store.cloud_namespace()?,
+            Request::Queued(ids, guard),
+        ));
+        text(
+            self.status,
+            "Local copies deleted. Removing their selected Drive backups…",
+        );
+        self.render();
+        Ok(())
     }
     pub(super) fn open_backup_cleanup(&mut self) -> Result<()> {
         self.drive_page();
@@ -779,28 +852,56 @@ impl App {
                     self.managed_backups.previews[slot] = preview;
                 }
             }
-            Event::Removed(id, result) => match result {
-                Ok(()) => {
-                    job.deleted += 1;
-                    self.managed_backups.selected.remove(&id);
-                    if let Some(index) = self
-                        .managed_backups
-                        .entries
-                        .iter()
-                        .position(|(entry, _)| entry == &id)
-                    {
-                        // Clear all page pixels before changing row positions.
-                        self.managed_backups.previews.clear();
-                        self.managed_backups.entries.remove(index);
+            Event::Removed(id, result) => {
+                match result {
+                    Ok(()) => {
+                        if job.queued {
+                            let _ = self
+                                .store
+                                .acknowledge_backup_removals(std::slice::from_ref(&id));
+                        }
+
+                        job.deleted += 1;
+                        self.managed_backups.selected.remove(&id);
+                        if let Some(index) = self
+                            .managed_backups
+                            .entries
+                            .iter()
+                            .position(|(entry, _)| entry == &id)
+                        {
+                            // Clear all page pixels before changing row positions.
+                            self.managed_backups.previews.clear();
+                            self.managed_backups.entries.remove(index);
+                        }
+                    }
+                    Err(error) => {
+                        job.failed += 1;
+                        text(self.status, error);
                     }
                 }
-                Err(error) => {
-                    job.failed += 1;
-                    text(self.status, error);
-                }
-            },
+            }
             Event::Done(result) => {
                 let job = self.managed_backups.job.take().unwrap();
+                if job.queued {
+                    self.pending_removal_count = self
+                        .store
+                        .pending_backup_removals()
+                        .map_or(0, |ids| ids.len());
+                    self.backup = drive::BackupCheck::default();
+                    self.render();
+                    text(
+                        self.status,
+                        &format!(
+                            "{} cloud copies removed/already absent; {} still pending. {}",
+                            job.deleted,
+                            self.pending_removal_count,
+                            result.err().unwrap_or(
+                                "Retry pending Drive removals in Cloud & Vaults → More options."
+                            )
+                        ),
+                    );
+                    return;
+                }
                 if job.deleting {
                     self.backup = drive::BackupCheck::default();
                     self.managed_backups.notice = match result {

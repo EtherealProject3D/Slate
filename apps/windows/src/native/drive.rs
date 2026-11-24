@@ -1023,12 +1023,12 @@ pub(super) fn compare_backup_changes(uploads: usize, downloads: usize, photos: u
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct SyncFile {
     pub(super) id: String,
     pub(super) name: String,
     #[serde(rename = "md5Checksum", default)]
-    md5_checksum: String,
+    pub(super) md5_checksum: String,
 }
 
 fn sync_file_candidate(file: &SyncFile, prefix: &str) -> bool {
@@ -1050,6 +1050,8 @@ struct SyncFiles {
 pub(super) struct SavedDrive {
     session: Pending,
     folder_id: String,
+    base_folder_id: String,
+    scope_namespace: Option<String>,
 }
 
 impl SavedDrive {
@@ -1072,12 +1074,15 @@ impl SavedDrive {
     }
 
     pub(super) fn scope(&mut self, namespace: &str) -> DriveResult<()> {
+        if self.scope_namespace.as_deref() == Some(namespace) {
+            return Ok(());
+        }
         if namespace.len() != 64 || !namespace.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(REQUEST_FAILED);
         }
         let found: Folders = decode(self.session.agent.get(format!("{DRIVE}/files"))
             .header("Authorization", format!("Bearer {}", self.session.token.access_token))
-            .query("q", format!("trashed = false and '{}' in parents and mimeType = '{FOLDER_TYPE}' and name = '{namespace}'", self.folder_id))
+            .query("q", format!("trashed = false and '{}' in parents and mimeType = '{FOLDER_TYPE}' and name = '{namespace}'", self.base_folder_id))
             .query("fields", "files(id,name),nextPageToken,incompleteSearch").call())?;
         if found.incomplete_search || found.next_page_token.is_some() || found.files.len() > 1 {
             return Err("Duplicate vault folders found. Review Drive before continuing.");
@@ -1088,15 +1093,25 @@ impl SavedDrive {
             decode(self.session.agent.post(format!("{DRIVE}/files"))
                 .header("Authorization", format!("Bearer {}", self.session.token.access_token))
                 .query("fields", "id,name")
-                .send_json(serde_json::json!({"name":namespace,"mimeType":FOLDER_TYPE,"parents":[self.folder_id]})))?
+                .send_json(serde_json::json!({"name":namespace,"mimeType":FOLDER_TYPE,"parents":[self.base_folder_id]})))?
         };
         if !valid_drive_id(&folder.id) {
             return Err(REQUEST_FAILED);
         }
         self.folder_id = folder.id;
+        self.scope_namespace = Some(namespace.into());
         Ok(())
     }
 
+    pub(super) fn parent_records(&self) -> DriveResult<Vec<SyncFile>> {
+        Self {
+            session: self.session.clone(),
+            folder_id: self.base_folder_id.clone(),
+            base_folder_id: self.base_folder_id.clone(),
+            scope_namespace: None,
+        }
+        .records("", false)
+    }
     pub(super) fn records(&self, prefix: &str, root: bool) -> DriveResult<Vec<SyncFile>> {
         if !prefix
             .bytes()
@@ -1196,6 +1211,24 @@ impl SavedDrive {
                 Err("Drive has conflicting copies of this sync record.")
             };
         }
+        self.put_missing_record(name, bytes, root)
+    }
+    pub(super) fn put_missing_record(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        root: bool,
+    ) -> DriveResult<()> {
+        if name.is_empty()
+            || name.len() > 200
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || bytes.len() > MAX_ENVELOPE
+        {
+            return Err(REQUEST_FAILED);
+        }
+        let checksum = format!("{:x}", md5::compute(bytes));
         let mut metadata =
             serde_json::json!({"name": name, "mimeType": "application/octet-stream"});
         if !root {
@@ -1256,6 +1289,8 @@ impl SavedDrive {
         destination.folder = folder;
         destination.save(root)?;
         self.folder_id = id.to_owned();
+        self.base_folder_id = id.to_owned();
+        self.scope_namespace = None;
         Ok(())
     }
 
@@ -1292,6 +1327,8 @@ impl SavedDrive {
         }
         Ok(Some(Self {
             session,
+            base_folder_id: destination.folder.id.clone(),
+            scope_namespace: None,
             folder_id: destination.folder.id,
         }))
     }

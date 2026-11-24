@@ -21,6 +21,8 @@ pub(super) enum Screen {
     Recover,
     SaveRecovery,
     Drive,
+    SyncPreview,
+    SyncOptions,
     DriveRestore,
     DriveManage,
     VaultOptions,
@@ -81,7 +83,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 92],
+    buttons: [HWND; 101],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -285,6 +287,15 @@ impl Flow {
             "Clean up backups",
             "Select all",
             "Review cloud backups",
+            "Sync now",
+            "Start sync",
+            "Upload only",
+            "Download only",
+            "More options",
+            "Full verification",
+            "Retry failed items",
+            "Also remove Drive backup",
+            "Retry Drive removal",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -435,7 +446,11 @@ impl App {
                 Drive => match self.flow.connection {
                     Connection::Idle if self.flow.drive_saved => {
                         if self.vault_ui.connected {
-                            &[43, 49, 50, 58, 61, 71, 72, 76, 12]
+                            if self.shared.retry {
+                                &[93, 97, 99, 49, 61, 71, 72, 76, 12]
+                            } else {
+                                &[93, 97, 49, 61, 71, 72, 76, 12]
+                            }
                         } else {
                             &[11, 71, 72, 12]
                         }
@@ -445,6 +460,8 @@ impl App {
                     Connection::Review(_) => &[13, 12],
                     Connection::Saving(_) => &[],
                 },
+                SyncPreview => &[94, 95, 96, 77],
+                SyncOptions => &[95, 96, 98, 50, 101, 77],
                 DriveRestore if self.drive_restore.busy() => &[52, 4],
                 DriveRestore => &[52, 51, 4],
                 DriveManage => self.manage_buttons(),
@@ -491,6 +508,8 @@ impl App {
             Recover => "Recover your vault",
             SaveRecovery => "Save your recovery key",
             Drive => "Cloud & Vaults",
+            SyncPreview => "Review sync",
+            SyncOptions => "More sync options",
             DriveRestore => "Restore from Google Drive",
             DriveManage if self.backup_cleanup_active() => "Clean up backups",
             DriveManage => "Manage backups",
@@ -704,7 +723,13 @@ impl App {
                 )
             } else if matches!(
                 screen,
-                VaultOptions | VaultPin | VaultWaiting | VaultDelete | DeviceApprove
+                VaultOptions
+                    | VaultPin
+                    | VaultWaiting
+                    | VaultDelete
+                    | DeviceApprove
+                    | SyncPreview
+                    | SyncOptions
             ) {
                 (
                     layout::rect(24, 24, area.right - 240, 36),
@@ -971,6 +996,8 @@ impl App {
                 | Screen::VaultWaiting
                 | Screen::VaultDelete
                 | Screen::DeviceApprove
+                | Screen::SyncPreview
+                | Screen::SyncOptions
         ) {
             theme::paint_background(dc, dirty, None);
         } else if screen == Screen::DriveManage {
@@ -1272,10 +1299,14 @@ impl App {
 
     pub(super) fn drive_page(&mut self) {
         self.refresh_vault_identity();
+        self.pending_removal_count = self
+            .store
+            .pending_backup_removals()
+            .map_or(0, |ids| ids.len());
         let saved = drive::saved_destination(&self.root);
         self.flow.drive_saved = matches!(saved, Ok(Some(_)));
         let message: String = match saved {
-            Ok(Some(_)) => "Upload sends local edits. Download brings cloud edits here. Recover retrieves missing originals.".into(),
+            Ok(Some(_)) => "Sync now previews uploads and downloads before you start. More options includes one-way transfers and full verification. Recover retrieves missing originals.".into(),
             Ok(None) => {
                 "Choose a Google account and a destination for encrypted copies of your photos."
                     .into()
@@ -1552,6 +1583,18 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             60 => rect(24, 236, 300, 38),
             14 => rect(360, area.bottom - 56, 154, 38),
             4 => rect(526, area.bottom - 56, 112, 38),
+            _ => RECT::default(),
+        };
+    }
+    if matches!(screen, Screen::SyncPreview | Screen::SyncOptions) {
+        return match id {
+            94 => rect(24, 200, 220, 40),
+            95 => rect(24, 252, 220, 40),
+            96 => rect(258, 252, 220, 40),
+            98 => rect(24, 304, 220, 40),
+            50 => rect(258, 304, 240, 40),
+            101 => rect(24, 356, 270, 40),
+            77 => rect(24, area.bottom - 58, 150, 36),
             _ => RECT::default(),
         };
     }
