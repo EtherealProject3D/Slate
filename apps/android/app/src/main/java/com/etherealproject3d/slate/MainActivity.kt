@@ -1777,7 +1777,7 @@ class MainActivity : ComponentActivity() {
             OutlinedButton(onClick={val visible=visibleBackups.map{it.fileId}.toSet();selectedBackups=if(selectedBackups==visible) emptySet() else visible},enabled=!busy && visibleBackups.isNotEmpty()){Text(if(selectedBackups.size==visibleBackups.size && visibleBackups.isNotEmpty()) "Clear selection" else "Select all shown")}
         }
         Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick={confirmBackupRestore=true},enabled=!busy && driveBackups.any{it.fileId in selectedBackups && it.photoId !in local}){Text("Restore selected")}
+            OutlinedButton(onClick={confirmBackupRestore=true},enabled=!busy && driveBackups.any{it.fileId in selectedBackups && it.photoId !in local && it.photoId !in restoredSourceIds}){Text("Restore selected")}
             OutlinedButton(onClick={confirmBackupDelete=true},enabled=!busy && selectedBackups.isNotEmpty()){Text("Remove selected from cloud")}
             OutlinedButton(onClick={selectedBackups=visibleBackups.map{it.fileId}.toSet();confirmBackupDelete=true},enabled=!busy && visibleBackups.isNotEmpty()){Text("Remove all shown (${visibleBackups.size})")}
         }
@@ -1786,7 +1786,7 @@ class MainActivity : ComponentActivity() {
             OutlinedButton(onClick={backupHidden=!backupHidden;backupPreviewEpoch.incrementAndGet();backupPreviewVersion++;saveBackupView()},enabled=!busy){Text(if(backupHidden) "Show thumbnails" else "Hide thumbnails")}
         }
         if(confirmBackupRestore) {
-            val copies=driveBackups.filter{it.fileId in selectedBackups && it.photoId !in local}
+            val copies=driveBackups.filter{it.fileId in selectedBackups && it.photoId !in local && it.photoId !in restoredSourceIds}
             AlertDialog(onDismissRequest={confirmBackupRestore=false},title={Text("Restore ${copies.size} photos?")},text={Text("Missing photos return to this vault. Permanently deleted photos are recovered as new copies. Existing device photos are kept.")},confirmButton={TextButton(onClick={confirmBackupRestore=false;requestRestore(copies)}){Text("Restore")}},dismissButton={TextButton(onClick={confirmBackupRestore=false}){Text("Cancel")}})
         }
         if (backupViewOptions && !backupListView) {
@@ -1865,7 +1865,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-            if(backup.photoId !in library.photos && backup.photoId !in library.trash) TextButton(onClick={selectedBackups=setOf(backup.fileId);confirmBackupRestore=true},enabled=!busy){Text("Restore")}
+            if(backup.photoId !in library.photos && backup.photoId !in library.trash && backup.photoId !in restoredSourceIds) TextButton(onClick={selectedBackups=setOf(backup.fileId);confirmBackupRestore=true},enabled=!busy){Text("Restore")}
             TextButton(onClick={selectedBackups=setOf(backup.fileId);confirmBackupDelete=true},enabled=!busy){Text("Remove from cloud")}
         }
         }
