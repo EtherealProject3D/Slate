@@ -137,11 +137,11 @@ impl Picture {
     fn draw_size(&self, area: RECT, zoom: f64) -> (i32, i32) {
         let width = area.right - area.left;
         let height = area.bottom - area.top;
-        let fit = (f64::from(width) / f64::from(self.width))
-            .min(f64::from(height) / f64::from(self.height));
+        let fit = (f64::from(width) / f64::from(self.original.0))
+            .min(f64::from(height) / f64::from(self.original.1));
         (
-            (f64::from(self.width) * fit * zoom).round().max(1.0) as i32,
-            (f64::from(self.height) * fit * zoom).round().max(1.0) as i32,
+            (f64::from(self.original.0) * fit * zoom).round().max(1.0) as i32,
+            (f64::from(self.original.1) * fit * zoom).round().max(1.0) as i32,
         )
     }
 
@@ -2738,6 +2738,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preview_to_full_image_preserves_geometry_at_high_zoom() {
+        let preview = Picture {
+            name: Zeroizing::new(String::new()),
+            pixels: Zeroizing::new(Vec::new()),
+            width: 236,
+            height: 320,
+            original: (5671, 7673),
+        };
+        let full = Picture {
+            name: Zeroizing::new(String::new()),
+            pixels: Zeroizing::new(Vec::new()),
+            width: 5671,
+            height: 7673,
+            original: (5671, 7673),
+        };
+        for zoom in [1.0, 3.5, 10.0] {
+            let a = preview.draw_rect(layout::rect(0, 0, 1280, 800), zoom, (123, -55));
+            let b = full.draw_rect(layout::rect(0, 0, 1280, 800), zoom, (123, -55));
+            assert_eq!(
+                (a.left, a.top, a.right, a.bottom),
+                (b.left, b.top, b.right, b.bottom)
+            );
+        }
+    }
     #[test]
     fn fifty_megapixel_jpeg_decodes_within_the_allocation_budget() {
         let photo = image::GrayImage::new(8192, 6144);
