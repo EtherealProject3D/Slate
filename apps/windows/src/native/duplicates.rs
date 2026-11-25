@@ -7,7 +7,10 @@ pub(super) struct Review {
     fingerprints: Vec<Fingerprint>,
     pairs: Vec<DuplicatePair>,
     at: usize,
-    pictures: Vec<gallery::Picture>,
+    pictures: Vec<Option<std::rc::Rc<gallery::Picture>>>,
+    fingerprint_job: Option<thumbnails::Background<Fingerprint>>,
+    pair_job: Option<thumbnails::Background<Vec<DuplicatePair>>>,
+    preview_failed: std::collections::HashSet<String>,
     scanning: bool,
     removed: bool,
     skipped: usize,
@@ -21,6 +24,7 @@ impl App {
     }
     pub(super) fn duplicate_command(&mut self, id: usize) -> Result<()> {
         if id == 84 {
+            self.pause_image_loading();
             self.duplicates = Review::default();
             self.duplicates.pending = self.store.list()?.into();
             self.duplicates.scanning = true;
@@ -63,9 +67,37 @@ impl App {
             return Ok(false);
         }
         self.activity();
+        if let Some(job) = &self.duplicates.fingerprint_job {
+            let Some(result) = job.poll() else {
+                return Ok(false);
+            };
+            self.duplicates.fingerprint_job = None;
+            match result {
+                Ok(item) => self.duplicates.fingerprints.push(item),
+                Err(_) => self.duplicates.skipped += 1,
+            }
+            text(
+                self.status,
+                &format!(
+                    "Scanning photos · {} checked · {} remaining · {} unreadable",
+                    self.duplicates.fingerprints.len(),
+                    self.duplicates.pending.len(),
+                    self.duplicates.skipped
+                ),
+            );
+            return Ok(true);
+        }
         if let Some(id) = self.duplicates.pending.pop_front() {
-            let result = (|| -> Result<Fingerprint> {
-                let photo = self.store.read(&id)?;
+            let ticket = match self.store.photo_read_ticket(&id, false) {
+                Ok(ticket) => ticket,
+                Err(VaultError::Locked) => return Err(VaultError::Locked),
+                Err(_) => {
+                    self.duplicates.skipped += 1;
+                    return Ok(true);
+                }
+            };
+            self.duplicates.fingerprint_job = Some(thumbnails::Background::start(move || {
+                let photo = ticket.read()?;
                 let exact: [u8; 32] = Sha256::digest(&photo.bytes).into();
                 let image = gallery::decode(&photo.bytes)?;
                 let (width, height) = (image.width(), image.height());
@@ -102,27 +134,25 @@ impl App {
                     height,
                     color: colors.map(|v| (v / 72) as u8),
                 })
-            })();
-            match result {
-                Ok(item) => self.duplicates.fingerprints.push(item),
-                Err(_) => self.duplicates.skipped += 1,
-            }
-            text(
-                self.status,
-                &format!(
-                    "Scanning photos · {} checked · {} remaining · {} unreadable",
-                    self.duplicates.fingerprints.len(),
-                    self.duplicates.pending.len(),
-                    self.duplicates.skipped
-                ),
-            );
-        } else {
-            self.duplicates.pairs =
-                candidates(&self.duplicates.fingerprints, &self.store.albums()?);
-            self.duplicates.fingerprints.clear();
-            self.duplicates.scanning = false;
-            self.load_duplicate_pair()?;
+            }));
+            return Ok(false);
         }
+        if self.duplicates.pair_job.is_none() {
+            let items = std::mem::take(&mut self.duplicates.fingerprints);
+            let catalog = self.store.albums()?;
+            self.duplicates.pair_job = Some(thumbnails::Background::start(move || {
+                Ok(candidates(&items, &catalog))
+            }));
+            text(self.status, "Comparing duplicate candidates…");
+            return Ok(true);
+        }
+        let Some(result) = self.duplicates.pair_job.as_ref().unwrap().poll() else {
+            return Ok(false);
+        };
+        self.duplicates.pair_job = None;
+        self.duplicates.pairs = result?;
+        self.duplicates.scanning = false;
+        self.load_duplicate_pair()?;
         Ok(true)
     }
     fn load_duplicate_pair(&mut self) -> Result<()> {
@@ -140,11 +170,10 @@ impl App {
         } else {
             self.duplicates.at %= count;
             let pair = &self.duplicates.pairs[self.duplicates.at];
-            for id in [&pair.first, &pair.second] {
-                self.duplicates
-                    .pictures
-                    .push(gallery::Picture::load(&mut self.store, id, 1600)?);
-            }
+            let ids = vec![pair.first.clone(), pair.second.clone()];
+            self.duplicates.preview_failed.clear();
+            self.duplicates.pictures = self.detail_previews(&ids, 1600)?;
+            let pair = &self.duplicates.pairs[self.duplicates.at];
             text(
                 self.status,
                 &format!(
@@ -165,20 +194,52 @@ impl App {
         }
         Ok(())
     }
+    pub(super) fn duplicate_preview_ready(
+        &mut self,
+        key: &thumbnails::Key,
+        image: Option<std::rc::Rc<gallery::Picture>>,
+    ) -> bool {
+        let Some(pair) = self.duplicates.pairs.get(self.duplicates.at) else {
+            return false;
+        };
+        let at = if pair.first == key.id {
+            0
+        } else if pair.second == key.id {
+            1
+        } else {
+            return false;
+        };
+        if key.limit != 1600 || at >= self.duplicates.pictures.len() {
+            return false;
+        }
+        if image.is_none() {
+            self.duplicates.preview_failed.insert(key.id.clone());
+        }
+        self.duplicates.pictures[at] = image;
+        true
+    }
     pub(super) fn paint_duplicates(&self, dc: HDC, area: RECT) {
         let width = (area.right - 72) / 2;
         for (index, picture) in self.duplicates.pictures.iter().enumerate() {
-            picture.paint(
-                dc,
-                layout::rect(
-                    24 + (width + 24) * index as i32,
-                    160,
-                    width,
-                    (area.bottom - 274).max(80),
-                ),
-                1.0,
-                (0, 0),
-            );
+            if let Some(picture) = picture {
+                picture.paint(
+                    dc,
+                    layout::rect(
+                        24 + (width + 24) * index as i32,
+                        160,
+                        width,
+                        (area.bottom - 274).max(80),
+                    ),
+                    1.0,
+                    (0, 0),
+                );
+            } else {
+                theme::caption(
+                    dc,
+                    layout::rect(24 + (width + 24) * index as i32, 180, width, 32),
+                    "Loading preview…",
+                );
+            }
         }
         theme::caption(
             dc,

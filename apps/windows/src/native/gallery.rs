@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
 
 use slate_core::AlbumCatalog;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -56,37 +57,41 @@ pub(super) struct Picture {
 }
 
 impl Picture {
+    #[cfg(test)]
     pub(super) fn load(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
         let turns = store.albums()?.rotation(id);
         Self::decode_rotated(store.read(id)?, limit, turns)
     }
 
-    fn load_trashed(store: &mut LocalVault, id: &str, limit: u32) -> Result<Self> {
-        let turns = store.albums()?.rotation(id);
-        Self::decode_rotated(store.read_trashed(id)?, limit, turns)
-    }
-
     pub(super) fn decode_photo(photo: slate_core::Photo, limit: u32) -> Result<Self> {
         Self::decode_rotated(photo, limit, 0)
     }
-    fn decode_rotated(photo: slate_core::Photo, limit: u32, turns: u8) -> Result<Self> {
+    pub(super) fn decode_rotated(photo: slate_core::Photo, limit: u32, turns: u8) -> Result<Self> {
         let image = decode(&photo.bytes)?;
-        let image = if turns == 0 {
+        let original = if turns % 2 == 1 {
+            (image.height(), image.width())
+        } else {
+            (image.width(), image.height())
+        };
+        // Shrink before rotating: never allocate a second full-size photo for a thumbnail.
+        let image = if image.width().max(image.height()) > limit {
+            let small = image.thumbnail(limit, limit);
+            let _wipe = Zeroizing::new(image.into_bytes());
+            small
+        } else {
             image
+        };
+        let scaled = if turns == 0 {
+            image.to_rgba8()
         } else {
             let rotated = match turns {
                 1 => image.rotate90(),
                 2 => image.rotate180(),
                 _ => image.rotate270(),
             };
-            let _wipe = Zeroizing::new(image.into_bytes());
-            rotated
-        };
-        let original = (image.width(), image.height());
-        let scaled = if original.0.max(original.1) > limit {
-            image.thumbnail(limit, limit).into_rgba8()
-        } else {
-            image.to_rgba8()
+            let pixels = rotated.to_rgba8();
+            let _wipe = Zeroizing::new(rotated.into_bytes());
+            pixels
         };
         let _decoded = Zeroizing::new(image.into_bytes());
         let (width, height) = (scaled.width() as i32, scaled.height() as i32);
@@ -103,6 +108,32 @@ impl Picture {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn original_size(&self) -> (u32, u32) {
+        self.original
+    }
+    pub(super) fn byte_len(&self) -> usize {
+        self.pixels.len()
+    }
+    #[cfg(test)]
+    pub(super) fn test_picture(width: i32, height: i32) -> Self {
+        Self {
+            name: Zeroizing::new("test".into()),
+            pixels: Zeroizing::new(vec![0; (width * height * 4) as usize]),
+            width,
+            height,
+            original: (width as u32, height as u32),
+        }
+    }
+    fn placeholder() -> Self {
+        Self {
+            name: Zeroizing::new("Loading…".into()),
+            pixels: Zeroizing::new(vec![0; 4]),
+            width: 1,
+            height: 1,
+            original: (1, 1),
+        }
+    }
     fn draw_size(&self, area: RECT, zoom: f64) -> (i32, i32) {
         let width = area.right - area.left;
         let height = area.bottom - area.top;
@@ -198,11 +229,15 @@ struct Import {
     added: Vec<String>,
     failed: usize,
     total: usize,
+    decoding: Option<thumbnails::Background<(String, Zeroizing<Vec<u8>>)>>,
 }
 
 struct Viewer {
     index: usize,
-    picture: Picture,
+    picture: Rc<Picture>,
+    loading: bool,
+    has_preview: bool,
+    full_size: bool,
     zoom: Option<f64>,
     pan: (i32, i32),
     drag: Option<(i32, i32)>,
@@ -290,6 +325,10 @@ impl Viewer {
         let (width, height) = self.picture.draw_size(area, self.relative_zoom(viewport));
         width > area.right - area.left || height > area.bottom - area.top
     }
+}
+
+fn intersects(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 fn anchored_pan(anchor: i32, old_start: i32, old_end: i32, new_start: i32, new_end: i32) -> i32 {
@@ -448,7 +487,10 @@ pub(super) struct Gallery {
     removing_main: bool,
     album_columns: usize,
     album_visible: usize,
-    tiles: Vec<Option<Picture>>,
+    album_counts: Vec<usize>,
+    album_cover_ids: Vec<Option<String>>,
+    tiles: Vec<Option<Rc<Picture>>>,
+    images: thumbnails::Thumbnails,
     tile_ids: Vec<String>,
     selection: BTreeSet<String>,
     selecting: bool,
@@ -584,6 +626,7 @@ impl Gallery {
 
     pub(super) fn viewer_action_enabled(&self, id: usize, window: HWND) -> bool {
         self.viewer.as_ref().is_none_or(|viewer| match id {
+            22..=24 | 82..=83 if !viewer.has_preview => false,
             6 => viewer.index > 0,
             7 => viewer.index + 1 < self.ids.len(),
             22 | 23 => {
@@ -604,6 +647,15 @@ impl Gallery {
         self.fullscreen.is_some()
     }
 
+    fn album_bucket(album: Album) -> usize {
+        album.slot().map_or(0, |row| row + 1)
+    }
+    fn album_photo_count(&self, album: Album) -> usize {
+        self.album_counts
+            .get(Self::album_bucket(album))
+            .copied()
+            .unwrap_or(0)
+    }
     fn album_count(&self) -> usize {
         self.catalog.names().len() + usize::from(self.catalog.main_visible() && !self.removing_main)
     }
@@ -654,6 +706,7 @@ impl App {
         self.gallery
             .all
             .sort_by_cached_key(|id| std::cmp::Reverse(self.store.photo_created(id).ok()));
+        self.rebuild_album_summaries();
         Ok(())
     }
 
@@ -673,8 +726,22 @@ impl App {
             self.gallery.album = Album::Custom(row);
         }
         self.gallery.catalog = catalog;
+        self.rebuild_album_summaries();
     }
 
+    fn rebuild_album_summaries(&mut self) {
+        self.gallery.album_counts = vec![0; self.gallery.catalog.names().len() + 1];
+        self.gallery.album_cover_ids = vec![None; self.gallery.album_counts.len()];
+        for id in &self.gallery.all {
+            let bucket = self.gallery.catalog.album_for(id).map_or(0, |row| row + 1);
+            if let Some(count) = self.gallery.album_counts.get_mut(bucket) {
+                *count += 1;
+                if self.gallery.album_cover_ids[bucket].is_none() {
+                    self.gallery.album_cover_ids[bucket] = Some(id.clone());
+                }
+            }
+        }
+    }
     fn open_album(&mut self, album: Album) {
         let album = if matches!(album, Album::Main) {
             self.gallery
@@ -727,40 +794,65 @@ impl App {
         self.gallery.columns = cols;
         self.gallery.visible = visible;
         self.gallery.page = self.gallery.page.min(self.gallery.max_row());
-        let mut cached: std::collections::HashMap<_, _> =
-            std::mem::take(&mut self.gallery.tile_ids)
-                .into_iter()
-                .zip(std::mem::take(&mut self.gallery.tiles))
-                .filter_map(|(id, image)| image.map(|image| (id, image)))
-                .collect();
         let ids: Vec<_> = self
             .gallery
             .ids
             .iter()
             .skip(self.gallery.first_index())
-            .take(self.gallery.visible)
+            .take(visible)
             .cloned()
             .collect();
+        self.queue_gallery_tiles(ids);
+    }
+    fn image_key(&self, id: &str, limit: u32) -> thumbnails::Key {
+        thumbnails::Key {
+            id: id.into(),
+            trash: self.gallery.in_trash,
+            turns: self.gallery.catalog.rotation(id),
+            limit,
+        }
+    }
+    fn queue_gallery_tiles(&mut self, ids: Vec<String>) {
+        if self.gallery.view.hidden {
+            self.gallery.images = thumbnails::Thumbnails::default();
+            self.gallery.tiles = ids.iter().map(|_| None).collect();
+            self.gallery.tile_ids = ids;
+            return;
+        }
+        let limit = if self.gallery.view.list {
+            96
+        } else if self.gallery.view.size <= 160 {
+            160
+        } else {
+            320
+        };
+        let mut wanted = Vec::new();
+        self.gallery.tiles.clear();
         for id in &ids {
-            let picture = if self.gallery.view.hidden {
+            if id.is_empty() {
                 self.gallery.tiles.push(None);
                 continue;
-            } else if let Some(cached) = cached.remove(id) {
-                self.gallery.tiles.push(Some(cached));
-                continue;
-            } else if self.gallery.in_trash {
-                Picture::load_trashed(&mut self.store, id, 320)
-            } else {
-                Picture::load(&mut self.store, id, 320)
-            };
-            self.gallery.tiles.push(picture.ok());
+            }
+            let key = self.image_key(id, limit);
+            self.gallery.tiles.push(self.gallery.images.get(&key));
+            wanted.push(key);
         }
         self.gallery.tile_ids = ids;
+        if matches!(self.flow.screen, Screen::Photos | Screen::Trash) {
+            let first = self.gallery.first_index();
+            let end = (first + self.gallery.visible + self.gallery.columns * 2)
+                .min(self.gallery.ids.len());
+            for index in (first + self.gallery.visible..end)
+                .chain(first.saturating_sub(self.gallery.columns)..first)
+            {
+                wanted.push(self.image_key(&self.gallery.ids[index], limit));
+            }
+        }
+        self.gallery.images.plan(self.window, wanted);
     }
-
     fn load_album_covers(&mut self) {
-        self.gallery.tile_ids.clear();
         self.gallery.view = self.gallery_view;
+        self.gallery.in_trash = false;
         let (cols, visible, _, _) = photo_geometry(layout::bounds(self.window), self.gallery_view);
         if self.gallery.album_columns > 0 && self.gallery.album_columns != cols {
             self.gallery.album_page = self.gallery.first_album() / cols;
@@ -768,30 +860,103 @@ impl App {
         self.gallery.album_columns = cols;
         self.gallery.album_visible = visible;
         self.gallery.album_page = self.gallery.album_page.min(self.gallery.max_album_row());
-        self.gallery.tiles.clear();
-        if self.gallery.view.hidden {
-            let count = self
-                .gallery
-                .album_count()
-                .saturating_sub(self.gallery.first_album())
-                .min(self.gallery.album_visible);
-            self.gallery.tiles = (0..count).map(|_| None).collect();
+        let ids = (self.gallery.first_album()..self.gallery.album_count())
+            .take(visible)
+            .map(|index| {
+                let album = self.gallery.album_tile(index);
+                self.gallery
+                    .album_cover_ids
+                    .get(Gallery::album_bucket(album))
+                    .and_then(Clone::clone)
+                    .unwrap_or_default()
+            })
+            .collect();
+        self.queue_gallery_tiles(ids);
+    }
+    pub(super) fn poll_gallery_images(&mut self) {
+        if !self.was_unlocked || !self.store.vault.is_unlocked() {
             return;
         }
-        for index in (self.gallery.first_album()..self.gallery.album_count())
-            .take(self.gallery.album_visible)
-        {
-            let album = self.gallery.album_tile(index);
-            let cover = self
-                .gallery
-                .all
-                .iter()
-                .find(|id| album.contains(self.gallery.catalog.album_for(id)))
-                .and_then(|id| Picture::load(&mut self.store, id, 320).ok());
-            self.gallery.tiles.push(cover);
+        let ready = self.gallery.images.poll(&mut self.store);
+        if ready.is_empty() {
+            return;
+        }
+        let mut updated = false;
+        let mut viewer_updated = false;
+        for (key, image) in ready {
+            if self.flow.screen == Screen::Duplicates {
+                updated |= self.duplicate_preview_ready(&key, image);
+                continue;
+            }
+            if self.flow.screen == Screen::Viewer
+                && let Some(viewer) = &mut self.gallery.viewer
+                && self.gallery.ids.get(viewer.index) == Some(&key.id)
+                && self.gallery.catalog.rotation(&key.id) == key.turns
+                && key.trash == self.gallery.in_trash
+            {
+                if key.limit == MAX_IMAGE_EDGE {
+                    viewer.loading = false;
+                    viewer_updated = true;
+                    if let Some(image) = image {
+                        viewer.picture = image;
+                        viewer.has_preview = true;
+                        viewer.full_size = true;
+                        viewer_updated = true;
+                    }
+                }
+                updated = true;
+            } else if key.trash == self.gallery.in_trash
+                && self.gallery.catalog.rotation(&key.id) == key.turns
+            {
+                for (slot, id) in self.gallery.tile_ids.iter().enumerate() {
+                    if id == &key.id && slot < self.gallery.tiles.len() {
+                        self.gallery.tiles[slot] = image.clone();
+                        let tile =
+                            self.gallery
+                                .tile(layout::bounds(self.window), slot, self.flow.screen);
+                        unsafe {
+                            InvalidateRect(self.window, &tile, 0);
+                        }
+                    }
+                }
+            }
+        }
+        if viewer_updated {
+            self.viewer_status();
+            self.render();
+        }
+        if updated {
+            unsafe {
+                InvalidateRect(self.window, std::ptr::null(), 0);
+            }
         }
     }
 
+    pub(super) fn detail_previews(
+        &mut self,
+        ids: &[String],
+        limit: u32,
+    ) -> Result<Vec<Option<Rc<Picture>>>> {
+        self.gallery.catalog = self.store.albums()?;
+        let keys: Vec<_> = ids
+            .iter()
+            .map(|id| thumbnails::Key {
+                id: id.clone(),
+                trash: false,
+                turns: self.gallery.catalog.rotation(id),
+                limit,
+            })
+            .collect();
+        let images = keys
+            .iter()
+            .map(|key| self.gallery.images.get(key))
+            .collect();
+        self.gallery.images.plan(self.window, keys);
+        Ok(images)
+    }
+    pub(super) fn pause_image_loading(&mut self) {
+        self.gallery.images.plan(self.window, Vec::new());
+    }
     fn open_trash(&mut self) -> Result<()> {
         self.store.purge_expired_trash()?;
         self.gallery.ids = self.store.recently_deleted()?;
@@ -852,7 +1017,10 @@ impl App {
             match action {
                 RemovePhoto::Trash => self.store.trash_photo(id)?,
                 RemovePhoto::Restore => self.store.restore_trashed_photo(id)?,
-                RemovePhoto::Purge => self.store.permanently_delete_trashed(id)?,
+                RemovePhoto::Purge => {
+                    self.store.permanently_delete_trashed(id)?;
+                    self.gallery.images.forget(id);
+                }
             }
             self.gallery.selection.remove(id);
             completed += 1;
@@ -1552,6 +1720,7 @@ impl App {
             self.open_album(Album::Main);
         }
         let total = paths.len();
+        self.gallery.images.plan(self.window, Vec::new());
         self.gallery.import = Some(Import {
             paths: paths.into(),
             target: self
@@ -1562,6 +1731,7 @@ impl App {
             added: Vec::new(),
             failed: 0,
             total,
+            decoding: None,
         });
         self.render();
         text(self.status, &format!("Importing {total} photos…"));
@@ -1572,16 +1742,12 @@ impl App {
         let Some(import) = &mut self.gallery.import else {
             return Ok(false);
         };
-        if let Some(path) = import.paths.pop_front() {
-            let result = (|| {
-                let name = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or(VaultError::InvalidFormat)?;
-                let bytes = Zeroizing::new(read_bounded(&path, MAX_MEDIA)?);
-                let _decoded = Zeroizing::new(decode(&bytes)?.into_bytes());
-                self.store.import(name, &bytes)
-            })();
+        if let Some(job) = &import.decoding {
+            let Some(result) = job.poll() else {
+                return Ok(false);
+            };
+            import.decoding = None;
+            let result = result.and_then(|(name, bytes)| self.store.import(&name, &bytes));
             match result {
                 Ok(id) => import.added.push(id),
                 Err(VaultError::Locked) => return Err(VaultError::Locked),
@@ -1590,12 +1756,25 @@ impl App {
             text(
                 self.status,
                 &format!(
-                    "Importing photos  |  {} of {}",
+                    "Importing photos | {} of {}",
                     import.total - import.paths.len(),
                     import.total
                 ),
             );
             return Ok(true);
+        }
+        if let Some(path) = import.paths.pop_front() {
+            import.decoding = Some(thumbnails::Background::start(move || {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or(VaultError::InvalidFormat)?
+                    .to_owned();
+                let bytes = Zeroizing::new(read_bounded(&path, MAX_MEDIA)?);
+                let _wipe = Zeroizing::new(decode(&bytes)?.into_bytes());
+                Ok((name, bytes))
+            }));
+            return Ok(false);
         }
         let import = self.gallery.import.take().unwrap();
         let assigned = match import.target.as_ref() {
@@ -1638,21 +1817,32 @@ impl App {
     }
 
     fn view_photo(&mut self, index: usize) -> Result<()> {
-        let id = &self.gallery.ids[index];
-        let picture = if self.gallery.in_trash {
-            Picture::load_trashed(&mut self.store, id, MAX_IMAGE_EDGE)?
-        } else {
-            Picture::load(&mut self.store, id, MAX_IMAGE_EDGE)?
-        };
-        self.gallery.tiles.clear();
+        let id = self.gallery.ids[index].clone();
+        let mut preview = None;
+        for limit in [320, 160, 96] {
+            let key = self.image_key(&id, limit);
+            if let Some(image) = self.gallery.images.get(&key) {
+                preview = Some(image);
+                break;
+            }
+        }
+        let full_key = self.image_key(&id, MAX_IMAGE_EDGE);
+        let loading = !self.gallery.images.failed(&full_key);
+        let has_preview = preview.is_some();
+        let picture = preview.unwrap_or_else(|| Rc::new(Picture::placeholder()));
         self.gallery.viewer = Some(Viewer {
             index,
             picture,
+            loading,
+            has_preview,
+            full_size: false,
             zoom: None,
             pan: (0, 0),
             drag: None,
             pressed_on_photo: false,
         });
+        let key = self.image_key(&id, MAX_IMAGE_EDGE);
+        self.gallery.images.plan(self.window, vec![key]);
         self.page(Screen::Viewer, "");
         self.viewer_status();
         Ok(())
@@ -1684,6 +1874,9 @@ impl App {
     }
 
     fn zoom_photo(&mut self, id: usize) {
+        if self.gallery.viewer.as_ref().is_some_and(|v| !v.has_preview) {
+            return;
+        }
         self.change_zoom(
             match id {
                 22 => 0.8,
@@ -1695,6 +1888,9 @@ impl App {
     }
 
     fn change_zoom(&mut self, factor: f64, anchor: Option<(i32, i32)>) {
+        if self.gallery.viewer.as_ref().is_some_and(|v| !v.has_preview) {
+            return;
+        }
         let viewport = viewer_viewport(self.window, self.gallery.fullscreen());
         if let Some(viewer) = &mut self.gallery.viewer {
             let fit = viewer.fit_scale(viewport);
@@ -1706,6 +1902,9 @@ impl App {
     }
 
     pub(super) fn double_click_photo(&mut self, x: i32, y: i32) -> bool {
+        if self.gallery.viewer.as_ref().is_some_and(|v| !v.has_preview) {
+            return false;
+        }
         if self.gallery.actions_open() {
             return false;
         }
@@ -1937,7 +2136,6 @@ impl App {
             self.gallery.album_page = next;
             self.gallery.clear_tile_focus();
             self.load_album_covers();
-            self.render();
         }
     }
     fn scroll_photo_rows(&mut self, delta: isize) {
@@ -1950,8 +2148,6 @@ impl App {
             self.gallery.page = next;
             self.gallery.clear_tile_focus();
             self.load_tiles();
-            self.photo_status();
-            self.render();
         }
     }
     pub(super) fn resize_photo_grid(&mut self) {
@@ -2172,7 +2368,7 @@ impl App {
         }
     }
 
-    pub(super) fn paint_gallery(&self, dc: HDC) {
+    pub(super) fn paint_gallery(&self, dc: HDC, dirty: RECT) {
         let area = layout::bounds(self.window);
         if self.flow.screen == Screen::Duplicates {
             self.paint_duplicates(dc, area);
@@ -2190,12 +2386,45 @@ impl App {
                 let footer_width = area.right - 24;
                 let viewport = viewer_viewport(self.window, gallery.fullscreen());
                 let area = viewport.area;
-                viewer
-                    .picture
-                    .paint(dc, area, viewer.relative_zoom(viewport), viewer.pan);
-                let zoom = viewer.zoom_label(viewport);
+                if viewer.has_preview {
+                    viewer
+                        .picture
+                        .paint(dc, area, viewer.relative_zoom(viewport), viewer.pan);
+                } else {
+                    theme::caption(
+                        dc,
+                        layout::rect(
+                            area.left,
+                            (area.top + area.bottom) / 2 - 16,
+                            area.right - area.left,
+                            32,
+                        ),
+                        if viewer.loading {
+                            "Loading photo…"
+                        } else {
+                            "Could not open this photo"
+                        },
+                    );
+                }
+                let zoom = if viewer.has_preview {
+                    viewer.zoom_label(viewport)
+                } else {
+                    "Loading…".into()
+                };
                 let (width, height) = viewer.picture.original;
+                let resolution = if viewer.has_preview {
+                    format!("{width} × {height} px")
+                } else {
+                    "Resolution pending".into()
+                };
                 let backup = self.backup.status(&gallery.ids[viewer.index]).label();
+                let loading = if viewer.loading {
+                    " · Loading full image…"
+                } else if !viewer.full_size {
+                    " · Preview only"
+                } else {
+                    ""
+                };
                 let position = if gallery.fullscreen() {
                     format!("{} / {}   ·   ", viewer.index + 1, gallery.ids.len())
                 } else {
@@ -2209,7 +2438,7 @@ impl App {
                 theme::caption(
                     dc,
                     layout::rect(12, area.bottom + 1, footer_width, 24),
-                    &format!("{position}{width} × {height} px   ·   {zoom}   ·   {backup}"),
+                    &format!("{position}{resolution}   ·   {zoom}   ·   {backup}{loading}"),
                 );
                 theme::caption(
                     dc,
@@ -2257,6 +2486,9 @@ impl App {
                 for (slot, picture) in gallery.tiles.iter().enumerate() {
                     let index = gallery.first_index() + slot;
                     let tile = self.gallery.tile(area, slot, self.flow.screen);
+                    if !intersects(tile, dirty) {
+                        continue;
+                    }
                     let selected = gallery.selection.contains(&gallery.ids[index]);
                     let focused =
                         gallery.focused_tile == Some(slot) && unsafe { GetFocus() } == self.window;
@@ -2282,8 +2514,19 @@ impl App {
                     let name = picture.as_ref().map_or(
                         if gallery.view.hidden {
                             "Photo (preview hidden)"
-                        } else {
+                        } else if self.gallery.images.failed(&self.image_key(
+                            &gallery.ids[index],
+                            if gallery.view.list {
+                                96
+                            } else if gallery.view.size <= 160 {
+                                160
+                            } else {
+                                320
+                            },
+                        )) {
                             "Preview unavailable"
+                        } else {
+                            "Loading preview…"
                         },
                         |photo| photo.name.as_str(),
                     );
@@ -2328,11 +2571,10 @@ impl App {
                     let album = self.gallery.album_tile(index);
                     let slot = index - first;
                     let tile = self.gallery.tile(area, slot, self.flow.screen);
-                    let count = gallery
-                        .all
-                        .iter()
-                        .filter(|id| album.contains(gallery.catalog.album_for(id)))
-                        .count();
+                    if !intersects(tile, dirty) {
+                        continue;
+                    }
+                    let count = gallery.album_photo_count(album);
                     let focused =
                         gallery.focused_tile == Some(slot) && unsafe { GetFocus() } == self.window;
                     theme::card(dc, &tile, false, focused);
@@ -2479,13 +2721,16 @@ mod tests {
     fn test_viewer() -> Viewer {
         Viewer {
             index: 0,
-            picture: Picture {
+            loading: false,
+            has_preview: true,
+            full_size: true,
+            picture: Rc::new(Picture {
                 name: Zeroizing::new(String::new()),
                 pixels: Zeroizing::new(Vec::new()),
                 width: 500,
                 height: 500,
                 original: (500, 500),
-            },
+            }),
             zoom: None,
             pan: (0, 0),
             drag: None,
@@ -2561,7 +2806,7 @@ mod tests {
             original: (MAX_IMAGE_EDGE, 16),
         };
         let viewer = Viewer {
-            picture,
+            picture: Rc::new(picture),
             zoom: Some(MAX_ZOOM),
             ..test_viewer()
         };

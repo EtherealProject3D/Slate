@@ -204,3 +204,30 @@ including photos in Trash, move to the replacement; new imports default there.
 The replacement default travels with manual library sync and stays private to
 that vault. No photos are deleted. If the replacement is later deleted while
 empty, Main Album becomes available again as a safe fallback.
+
+
+### Windows 0.7.1 — responsive image loading
+
+Windows gallery, album covers, Trash, full-size viewer, cloud previews, import
+validation, and duplicate analysis now decode images in background work. Wheel
+handlers update the viewport and queue only the latest needed images; obsolete
+requests are discarded. A memory-only LRU thumbnail cache (up to 128 entries /
+48 MiB retained cache data) is shared across gallery and album covers, with nearby
+rows prefetched. Large-image decode jobs are serialized to limit peak memory.
+Thumbnail rotation happens after shrinking instead of rotating a full-size
+original first. Album counts and cover choices are computed when the library
+changes, rather than rescanning the library while painting. Grid scrolling avoids
+control re-layout, and gallery paints use a back buffer and dirty-tile clipping.
+
+Full-size viewing opens immediately, reusing an available thumbnail while the
+original loads. Imports and duplicate checks retain progress/cancel behavior.
+Photo read permits are bound to one authenticated object, hold only its data key,
+and are revoked on vault lock, session expiry, replacement, or drop. Cached
+pixels and pending work are cleared when locking; purging removes the photo's
+thumbnail cache entries. No plaintext thumbnail files are created.
+
+Performance regression checks cover latest-viewport coalescing, cache bounds and
+reuse, rotation/Trash separation, skipped canceled work, real background decode,
+and read-permit authentication/revocation. An opt-in generated-photo timing check
+is available with `cargo test -p slate-windows compare_synchronous_decoding_with_coalesced_scroll_scheduling -- --ignored --nocapture`.
+This is a Windows performance update; vault and cloud data formats are unchanged.

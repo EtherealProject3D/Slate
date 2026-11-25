@@ -417,6 +417,18 @@ impl App {
     }
 
     pub(super) fn page(&mut self, screen: Screen, message: &str) {
+        if !matches!(
+            screen,
+            Screen::Photos
+                | Screen::Trash
+                | Screen::Albums
+                | Screen::MovePhotos
+                | Screen::Viewer
+                | Screen::Duplicates
+        ) {
+            self.pause_image_loading();
+        }
+
         self.dismiss_gallery_actions();
         self.flow.screen = screen;
         self.gallery.clear_tile_focus();

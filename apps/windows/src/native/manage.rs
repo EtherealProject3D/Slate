@@ -55,7 +55,16 @@ enum Request {
 enum Event {
     Inventory(Vec<(String, drive::RemoteBackup)>, usize),
     Recovered(String, std::result::Result<Vec<u8>, &'static str>),
-    Preview(usize, String, std::result::Result<Vec<u8>, &'static str>),
+    Preview(
+        usize,
+        String,
+        std::result::Result<gallery::Picture, &'static str>,
+    ),
+    Permit(
+        String,
+        Vec<u8>,
+        mpsc::SyncSender<std::result::Result<slate_core::PhotoReadPermit, &'static str>>,
+    ),
     Removed(String, std::result::Result<(), &'static str>),
     Done(std::result::Result<(), &'static str>),
 }
@@ -165,10 +174,39 @@ fn transfer(
                 if skip.contains(&id) {
                     continue;
                 }
-                if send
-                    .send(Event::Preview(slot, id, drive.download(&backup)))
-                    .is_err()
-                {
+                let image = drive.download(&backup).and_then(|blob| {
+                    let prefix = blob.get(..112).ok_or("Invalid backup header.")?.to_vec();
+                    let (reply, receive) = mpsc::sync_channel(1);
+                    send.send(Event::Permit(id.clone(), prefix, reply))
+                        .map_err(|_| "Preview canceled.")?;
+                    let permit = loop {
+                        match receive.recv_timeout(std::time::Duration::from_millis(50)) {
+                            Ok(permit) => break permit?,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return Err("Preview canceled.");
+                            }
+                            Err(_) => {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err("Preview canceled.");
+                                }
+                            }
+                        }
+                    };
+                    let _decode = thumbnails::decode_guard();
+                    if cancel.load(Ordering::Relaxed) || !permit.is_valid() {
+                        return Err("Preview canceled.");
+                    }
+                    let photo = permit
+                        .decrypt(&blob)
+                        .map_err(|_| "Could not authenticate backup.")?;
+                    let image = gallery::Picture::decode_photo(photo, 320)
+                        .map_err(|_| "Could not decode backup.")?;
+                    if cancel.load(Ordering::Relaxed) || !permit.is_valid() {
+                        return Err("Preview canceled.");
+                    }
+                    Ok(image)
+                });
+                if send.send(Event::Preview(slot, id, image)).is_err() {
                     return Ok(());
                 }
             }
@@ -977,20 +1015,20 @@ impl App {
                 self.managed_backups.entries = entries;
                 self.managed_backups.page = page;
             }
-            Event::Preview(slot, id, result) => {
-                let preview = match result {
-                    Ok(bytes) => match self.store.read_encrypted_backup(&id, &bytes) {
-                        Ok(photo) => gallery::Picture::decode_photo(photo, 320).ok(),
-                        Err(VaultError::Locked) => {
-                            self.lock();
-                            return;
-                        }
-                        Err(_) => None,
-                    },
-                    Err(_) => None,
+            Event::Permit(id, prefix, reply) => {
+                let permit = if self.was_unlocked {
+                    self.store
+                        .vault
+                        .photo_read_permit(&id, &prefix)
+                        .map_err(|_| "Unlock this vault to load previews.")
+                } else {
+                    Err("Vault locked.")
                 };
+                let _ = reply.send(permit);
+            }
+            Event::Preview(slot, _id, decoded) => {
                 if slot < self.managed_backups.previews.len() {
-                    self.managed_backups.previews[slot] = preview;
+                    self.managed_backups.previews[slot] = decoded.ok();
                 }
             }
             Event::Removed(id, result) => {

@@ -34,12 +34,14 @@ mod security;
 mod shared;
 mod smart_sync;
 mod theme;
+mod thumbnails;
 mod vault_ui;
 
 use onboarding::{Flow, Screen};
 
 static MUST_LOCK: AtomicBool = AtomicBool::new(false);
 const NAVIGATION_KEY: u32 = WM_APP + 1;
+const IMAGE_READY: u32 = WM_APP + 2;
 struct App {
     store: LocalVault,
     root: PathBuf,
@@ -436,7 +438,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     return 0;
                 }
+                IMAGE_READY => {
+                    app.poll_gallery_images();
+                    return 0;
+                }
                 WM_TIMER => {
+                    app.poll_gallery_images();
                     let timed_out = app.security.minutes != 0
                         && app.last_activity.elapsed()
                             >= std::time::Duration::from_secs(u64::from(app.security.minutes) * 60);
@@ -598,7 +605,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     let draw = |target| {
                         let previous = unsafe { SelectObject(target, app.body_font) };
                         app.paint_shell(target, &paint.rcPaint);
-                        app.paint_gallery(target);
+                        app.paint_gallery(target, paint.rcPaint);
                         app.paint_gallery_actions(target);
                         if !previous.is_null() {
                             unsafe {
@@ -606,7 +613,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                             }
                         }
                     };
-                    if app.flow.screen == Screen::Viewer {
+                    if matches!(
+                        app.flow.screen,
+                        Screen::Viewer | Screen::Photos | Screen::Trash | Screen::Albums
+                    ) {
                         theme::paint_frame(dc, paint.rcPaint, draw);
                     } else {
                         draw(dc);
@@ -671,8 +681,17 @@ pub fn run() {
         }
         theme::style_caption(window);
         // Debug-only synthetic vault for UI testing. Screenshots are allowed.
+        let scroll_smoke = cfg!(debug_assertions)
+            && std::env::current_exe()
+                .ok()
+                .and_then(|p| {
+                    p.file_stem()
+                        .map(|s| s.to_string_lossy().eq_ignore_ascii_case("SlateScrollSmoke"))
+                })
+                .unwrap_or(false);
         let smoke = cfg!(debug_assertions)
-            && (std::env::args().any(|a| a == "--smoke-test")
+            && (scroll_smoke
+                || std::env::args().any(|a| a == "--smoke-test")
                 || std::env::current_exe()
                     .ok()
                     .and_then(|p| {
@@ -718,7 +737,14 @@ pub fn run() {
         };
         let root = if smoke {
             SetWindowTextW(window, wide("Slate — Synthetic UI test").as_ptr());
-            std::env::temp_dir().join(format!("slate-ui-smoke-{}", std::process::id()))
+            std::env::temp_dir().join(format!(
+                "slate-ui-smoke-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ))
         } else {
             // Keep the existing on-disk vault location across the rename.
             PathBuf::from(local).join("EtherealProject3D").join("Valt")
@@ -812,6 +838,19 @@ pub fn run() {
                         .write_to(&mut output, image::ImageFormat::Png)
                         .map_err(|_| VaultError::InvalidFormat)?;
                     app.store.import(name, &output.into_inner())?;
+                }
+                if scroll_smoke {
+                    let image = image::RgbImage::from_fn(1920, 1080, |x, y| {
+                        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+                    });
+                    let mut bytes = Vec::new();
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+                        .encode_image(&image)
+                        .map_err(|_| VaultError::InvalidFormat)?;
+                    for index in 0..150 {
+                        app.store
+                            .import(&format!("Generated photo {index:03}"), &bytes)?;
+                    }
                 }
                 app.was_unlocked = true;
                 app.open_library("Synthetic UI test. No personal vaults are open.")

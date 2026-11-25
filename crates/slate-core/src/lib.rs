@@ -12,7 +12,9 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use std::time::{Duration, Instant};
-pub use store::{AlbumCatalog, LocalVault, PlanInput, SyncPlan, read_bounded};
+pub use store::{
+    AlbumCatalog, LocalVault, PhotoReadPermit, PhotoReadTicket, PlanInput, SyncPlan, read_bounded,
+};
 use zeroize::Zeroizing;
 pub const ABI_VERSION: u32 = 2;
 pub const MAX_MEDIA: usize = 20 * 1024 * 1024;
@@ -221,6 +223,7 @@ pub struct Photo {
     pub bytes: Zeroizing<Vec<u8>>,
 }
 struct Session {
+    reads: std::sync::Arc<store::reader::ReadSession>,
     master: Zeroizing<[u8; 32]>,
     vault_id: [u8; 16],
     touched: Instant,
@@ -260,6 +263,7 @@ impl Vault {
             .map_err(|_| VaultError::InvalidFormat)?;
         Ok(Self {
             session: Some(Session {
+                reads: std::sync::Arc::new(store::reader::ReadSession::new()),
                 master,
                 vault_id,
                 touched: Instant::now(),
@@ -346,6 +350,9 @@ impl Vault {
     pub fn set_timeout(&mut self, minutes: u32) {
         if let Some(session) = &mut self.session {
             session.timeout = (minutes != 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+            session
+                .reads
+                .deadline(session.timeout.map(|t| session.touched + t));
         }
         self.expire();
     }
@@ -353,6 +360,9 @@ impl Vault {
         self.expire();
         if let Some(session) = &mut self.session {
             session.touched = Instant::now();
+            session
+                .reads
+                .deadline(session.timeout.map(|t| session.touched + t));
         }
     }
     pub fn is_unlocked(&mut self) -> bool {
@@ -371,6 +381,7 @@ impl Vault {
         self.expire();
         let s = self.session.as_mut().ok_or(VaultError::Locked)?;
         s.touched = Instant::now();
+        s.reads.deadline(s.timeout.map(|t| s.touched + t));
         Ok(s)
     }
     pub fn import(&mut self, name: &str, media: &[u8]) -> Result<EncryptedObject> {
@@ -429,21 +440,30 @@ impl Vault {
                 .map_err(|_| VaultError::InvalidFormat)?,
         );
         let payload = open(&key, &blob[112..], &blob[..112])?;
-        if payload.len() < 2 {
-            return Err(VaultError::InvalidFormat);
-        }
-        let len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-        if len > 255 || payload.len() <= len + 2 {
-            return Err(VaultError::InvalidFormat);
-        }
-        let name = std::str::from_utf8(&payload[2..2 + len])
-            .map_err(|_| VaultError::InvalidFormat)?
-            .to_owned();
-        Ok(Photo {
-            name: Zeroizing::new(name),
-            bytes: Zeroizing::new(payload[2 + len..].to_vec()),
-        })
+        photo_payload(&payload)
     }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.reads.revoke();
+    }
+}
+fn photo_payload(payload: &[u8]) -> Result<Photo> {
+    if payload.len() < 2 {
+        return Err(VaultError::InvalidFormat);
+    }
+    let len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    if len > 255 || payload.len() <= len + 2 {
+        return Err(VaultError::InvalidFormat);
+    }
+    let name = std::str::from_utf8(&payload[2..2 + len])
+        .map_err(|_| VaultError::InvalidFormat)?
+        .to_owned();
+    Ok(Photo {
+        name: Zeroizing::new(name),
+        bytes: Zeroizing::new(payload[2 + len..].to_vec()),
+    })
 }
 
 pub mod duplicates;

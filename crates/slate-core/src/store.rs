@@ -8,6 +8,8 @@ use std::{
 
 mod albums;
 mod journal;
+pub(crate) mod reader;
+pub use reader::{PhotoReadPermit, PhotoReadTicket};
 mod transfer;
 pub use albums::AlbumCatalog;
 pub use transfer::{PlanInput, SyncPlan};
