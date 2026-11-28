@@ -108,6 +108,58 @@ impl Picture {
         })
     }
 
+    pub(super) fn cache_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut bytes =
+            Zeroizing::new(Vec::with_capacity(self.pixels.len() + self.name.len() + 24));
+        for n in [
+            self.width as u32,
+            self.height as u32,
+            self.original.0,
+            self.original.1,
+            self.name.len() as u32,
+        ] {
+            bytes.extend_from_slice(&n.to_le_bytes());
+        }
+        bytes.extend_from_slice(self.name.as_bytes());
+        bytes.extend_from_slice(&self.pixels);
+        bytes
+    }
+    pub(super) fn from_cache(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 20 {
+            return Err(VaultError::InvalidFormat);
+        }
+        let n: Vec<_> = bytes[..20]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|n| u32::from_le_bytes(*n))
+            .collect();
+        if n[0] == 0
+            || n[1] == 0
+            || n[0] > 320
+            || n[1] > 320
+            || n[2] == 0
+            || n[3] == 0
+            || n[2] > MAX_IMAGE_EDGE
+            || n[3] > MAX_IMAGE_EDGE
+            || n[4] > 255
+            || bytes.len() != 20 + n[4] as usize + (n[0] * n[1] * 4) as usize
+        {
+            return Err(VaultError::InvalidFormat);
+        }
+        let end = 20 + n[4] as usize;
+        Ok(Self {
+            name: Zeroizing::new(
+                std::str::from_utf8(&bytes[20..end])
+                    .map_err(|_| VaultError::InvalidFormat)?
+                    .to_owned(),
+            ),
+            pixels: Zeroizing::new(bytes[end..].to_vec()),
+            width: n[0] as i32,
+            height: n[1] as i32,
+            original: (n[2], n[3]),
+        })
+    }
     #[cfg(test)]
     pub(super) fn original_size(&self) -> (u32, u32) {
         self.original
@@ -473,6 +525,51 @@ fn photo_geometry(area: RECT, view: ViewPreferences) -> (usize, usize, i32, i32)
         height,
     )
 }
+struct ReorderDrag {
+    id: String,
+    start: (i32, i32),
+    cursor: (i32, i32),
+    moved: bool,
+    scrolled: Instant,
+    preview: Option<Rc<Picture>>,
+}
+// Resolve both halves of tiles and the gaps between them to an insertion boundary.
+fn insertion_slot(
+    area: RECT,
+    view: ViewPreferences,
+    count: usize,
+    x: i32,
+    y: i32,
+) -> Option<usize> {
+    if count == 0 || x < layout::CONTENT || x >= area.right - 10 || y < 152 || y >= area.bottom - 48
+    {
+        return None;
+    }
+    let (cols, visible, width, height) = photo_geometry(area, view);
+    let row = ((y - 152 + 7) / (height + 14)) as usize;
+    let col = ((x - layout::CONTENT + 7) / (width + 14)).max(0) as usize;
+    let count = count.min(visible);
+    let raw = row * cols + col.min(cols - 1);
+    if raw >= count {
+        return Some(count);
+    }
+    let slot = raw;
+    let left = layout::CONTENT + (slot % cols) as i32 * (width + 14);
+    let top = 152 + (slot / cols) as i32 * (height + 14);
+    let after = if view.list {
+        y >= top + height / 2
+    } else {
+        x >= left + width / 2 || y >= top + height + 7
+    };
+    Some(slot + usize::from(after))
+}
+fn insertion_target(ids: &[String], source: &str, at: usize) -> String {
+    ids.iter()
+        .skip(at)
+        .find(|id| id.as_str() != source)
+        .cloned()
+        .unwrap_or_default()
+}
 #[derive(Default)]
 pub(super) struct Gallery {
     catalog: AlbumCatalog,
@@ -499,7 +596,8 @@ pub(super) struct Gallery {
     focused_tile: Option<usize>,
     import: Option<Import>,
     viewer: Option<Viewer>,
-    reorder: Option<(String, (i32, i32), bool)>,
+    reorder: Option<ReorderDrag>,
+    preload: Vec<thumbnails::Key>,
     wheel_delta: i32,
     fullscreen: Option<WindowState>,
 }
@@ -707,6 +805,22 @@ impl App {
             .all
             .sort_by_cached_key(|id| std::cmp::Reverse(self.store.photo_created(id).ok()));
         self.rebuild_album_summaries();
+        self.gallery.images.configure(&mut self.store);
+        self.gallery.preload = self
+            .gallery
+            .all
+            .iter()
+            .map(|id| self.image_key(id, 320))
+            .map(|mut key| {
+                key.trash = false;
+                key
+            })
+            .collect();
+        for id in self.store.recently_deleted()? {
+            let mut key = self.image_key(&id, 320);
+            key.trash = true;
+            self.gallery.preload.push(key);
+        }
         Ok(())
     }
 
@@ -814,7 +928,7 @@ impl App {
     }
     fn queue_gallery_tiles(&mut self, ids: Vec<String>) {
         if self.gallery.view.hidden {
-            self.gallery.images = thumbnails::Thumbnails::default();
+            self.gallery.images.plan(self.window, Vec::new());
             self.gallery.tiles = ids.iter().map(|_| None).collect();
             self.gallery.tile_ids = ids;
             return;
@@ -848,7 +962,19 @@ impl App {
                 wanted.push(self.image_key(&self.gallery.ids[index], limit));
             }
         }
-        self.gallery.images.plan(self.window, wanted);
+        let background = self
+            .gallery
+            .preload
+            .iter()
+            .cloned()
+            .map(|mut key| {
+                key.turns = self.gallery.catalog.rotation(&key.id);
+                key
+            })
+            .collect();
+        self.gallery
+            .images
+            .plan_background(self.window, wanted, background);
     }
     fn load_album_covers(&mut self) {
         self.gallery.view = self.gallery_view;
@@ -1985,6 +2111,10 @@ impl App {
     }
 
     pub(super) fn navigation_key(&mut self, key: u16) -> Result<bool> {
+        if key == VK_ESCAPE && self.gallery.reorder.is_some() {
+            self.end_drag();
+            return Ok(true);
+        }
         if self.shared_busy() || self.cloud_removal_busy() {
             return Ok(true);
         }
@@ -2283,7 +2413,15 @@ impl App {
                     .get(self.gallery.first_index() + slot)
                     .cloned()
             {
-                self.gallery.reorder = Some((id, (x, y), false));
+                let preview = self.gallery.images.get(&self.image_key(&id, 320));
+                self.gallery.reorder = Some(ReorderDrag {
+                    preview,
+                    id,
+                    start: (x, y),
+                    cursor: (x, y),
+                    moved: false,
+                    scrolled: Instant::now(),
+                });
                 unsafe {
                     SetCapture(self.window);
                 }
@@ -2306,15 +2444,16 @@ impl App {
     }
 
     pub(super) fn drag_photo(&mut self, x: i32, y: i32) -> bool {
-        if let Some((_, start, moved)) = &mut self.gallery.reorder {
-            *moved |= (x - start.0).abs() + (y - start.1).abs() > 8;
-            if *moved {
+        if let Some(drag) = &mut self.gallery.reorder {
+            drag.cursor = (x, y);
+            drag.moved |= (x - drag.start.0).abs() + (y - drag.start.1).abs() > 8;
+            if drag.moved {
                 text(
                     self.status,
-                    "Drag to your preferred position; release over a photo to place it before that photo.",
+                    "Release at the blue insertion marker to move this photo.",
                 );
             }
-            return *moved;
+            return drag.moved;
         }
         if let Some(viewer) = &mut self.gallery.viewer
             && let Some(last) = viewer.drag.as_mut()
@@ -2332,19 +2471,25 @@ impl App {
     }
 
     pub(super) fn finish_reorder(&mut self, x: i32, y: i32) -> Result<bool> {
-        let Some((id, _, moved)) = self.gallery.reorder.take() else {
+        let Some(ReorderDrag { id, moved, .. }) = self.gallery.reorder.take() else {
             return Ok(false);
         };
         if !moved {
             return Ok(false);
         }
         let area = layout::bounds(self.window);
-        if x >= layout::CONTENT && x < area.right && y >= 152 && y < area.bottom - 48 {
-            let target = (0..self.gallery.visible)
-                .find(|slot| layout::contains(self.gallery.tile(area, *slot, Screen::Photos), x, y))
-                .and_then(|slot| self.gallery.ids.get(self.gallery.first_index() + slot))
-                .cloned()
-                .unwrap_or_default();
+        if let Some(slot) = insertion_slot(
+            area,
+            self.gallery.view,
+            self.gallery
+                .ids
+                .len()
+                .saturating_sub(self.gallery.first_index()),
+            x,
+            y,
+        ) {
+            let target =
+                insertion_target(&self.gallery.ids, &id, self.gallery.first_index() + slot);
             self.store
                 .reorder_photo(&id, &target, matches!(self.gallery.album, Album::All))?;
             self.gallery.catalog = self.store.albums()?;
@@ -2356,8 +2501,114 @@ impl App {
         }
         Ok(true)
     }
+    pub(super) fn tick_reorder(&mut self) {
+        let area = layout::bounds(self.window);
+        let Some(drag) = &mut self.gallery.reorder else {
+            return;
+        };
+        if !drag.moved
+            || drag.scrolled.elapsed() < std::time::Duration::from_millis(150)
+            || drag.cursor.0 < layout::CONTENT
+            || drag.cursor.0 >= area.right
+        {
+            return;
+        }
+        let previous = self.gallery.page;
+        if (152..188).contains(&drag.cursor.1) {
+            self.gallery.page = self.gallery.page.saturating_sub(1);
+        } else if drag.cursor.1 >= area.bottom - 90 && drag.cursor.1 < area.bottom - 48 {
+            self.gallery.page += 1;
+        }
+        drag.scrolled = Instant::now();
+        self.gallery.page = self.gallery.page.min(self.gallery.max_row());
+        if previous != self.gallery.page {
+            self.load_tiles();
+            unsafe {
+                InvalidateRect(self.window, std::ptr::null(), 0);
+            }
+        }
+    }
+    pub(super) fn paint_reorder(&self, dc: HDC) {
+        if self.flow.screen != Screen::Photos {
+            return;
+        }
+        let Some(drag) = &self.gallery.reorder else {
+            return;
+        };
+        if !drag.moved {
+            return;
+        }
+        let area = layout::bounds(self.window);
+        if let Some(slot) = insertion_slot(
+            area,
+            self.gallery.view,
+            self.gallery
+                .ids
+                .len()
+                .saturating_sub(self.gallery.first_index()),
+            drag.cursor.0,
+            drag.cursor.1,
+        ) {
+            let count = self
+                .gallery
+                .ids
+                .len()
+                .saturating_sub(self.gallery.first_index())
+                .min(self.gallery.visible);
+            let tile = self.gallery.tile(area, slot.min(count - 1), Screen::Photos);
+            let marker = if self.gallery.view.list {
+                layout::rect(
+                    tile.left,
+                    if slot == count {
+                        tile.bottom + 5
+                    } else {
+                        tile.top - 7
+                    },
+                    tile.right - tile.left,
+                    4,
+                )
+            } else {
+                layout::rect(
+                    if slot == count {
+                        tile.right + 5
+                    } else {
+                        tile.left - 7
+                    },
+                    tile.top,
+                    4,
+                    tile.bottom - tile.top,
+                )
+            };
+            theme::insertion_marker(dc, marker);
+        }
+        let preview = layout::rect(
+            (drag.cursor.0 + 18).clamp(layout::CONTENT, (area.right - 150).max(layout::CONTENT)),
+            (drag.cursor.1 + 18).clamp(152, (area.bottom - 158).max(152)),
+            140,
+            100,
+        );
+        theme::card(dc, &preview, true, true);
+        if !self.gallery.view.hidden {
+            if let Some(picture) = &drag.preview {
+                picture.paint(
+                    dc,
+                    layout::rect(preview.left + 4, preview.top + 4, 132, 92),
+                    1.0,
+                    (0, 0),
+                );
+            } else {
+                theme::caption(dc, preview, "Moving photo");
+            }
+        } else {
+            theme::backup_placeholder(dc, preview);
+        }
+    }
     pub(super) fn end_drag(&mut self) {
-        self.gallery.reorder = None;
+        if self.gallery.reorder.take().is_some() {
+            unsafe {
+                InvalidateRect(self.window, std::ptr::null(), 0);
+            }
+        }
         if let Some(viewer) = &mut self.gallery.viewer {
             viewer.drag = None;
         }
@@ -2489,7 +2740,11 @@ impl App {
                     if !intersects(tile, dirty) {
                         continue;
                     }
-                    let selected = gallery.selection.contains(&gallery.ids[index]);
+                    let selected = gallery.selection.contains(&gallery.ids[index])
+                        || gallery
+                            .reorder
+                            .as_ref()
+                            .is_some_and(|drag| drag.moved && drag.id == gallery.ids[index]);
                     let focused =
                         gallery.focused_tile == Some(slot) && unsafe { GetFocus() } == self.window;
                     theme::card(dc, &tile, selected, focused);
@@ -2717,6 +2972,36 @@ fn export_path(window: HWND, name: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drag_insertion_handles_tile_halves_gaps_partial_rows_and_list_rows() {
+        let area = layout::rect(0, 0, 1100, 800);
+        let view = ViewPreferences::default();
+        let (cols, _, width, height) = photo_geometry(area, view);
+        let x = layout::CONTENT;
+        assert_eq!(insertion_slot(area, view, cols + 1, x + 4, 160), Some(0));
+        assert_eq!(
+            insertion_slot(area, view, cols + 1, x + width - 4, 160),
+            Some(1)
+        );
+        assert_eq!(
+            insertion_slot(area, view, cols + 1, x + width + 7, 160),
+            Some(1)
+        );
+        assert_eq!(
+            insertion_slot(area, view, cols + 1, x + width + 20, 152 + height + 30),
+            Some(cols + 1)
+        );
+        assert_eq!(insertion_slot(area, view, cols + 1, x - 1, 160), None);
+        assert_eq!(insertion_slot(area, view, cols + 1, x + 4, 120), None);
+        let list = ViewPreferences { list: true, ..view };
+        assert_eq!(insertion_slot(area, list, 3, x + 80, 160), Some(0));
+        assert_eq!(insertion_slot(area, list, 3, x + 80, 210), Some(1));
+        let ids = ["a", "b", "c", "d"].map(String::from);
+        assert_eq!(insertion_target(&ids, "b", 3), "d");
+        assert_eq!(insertion_target(&ids, "d", 1), "b");
+        assert_eq!(insertion_target(&ids, "b", 1), "c");
+        assert_eq!(insertion_target(&ids, "a", 4), "");
+    }
 
     fn test_viewer() -> Viewer {
         Viewer {

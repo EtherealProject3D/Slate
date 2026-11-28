@@ -574,6 +574,10 @@ fn nav_icon(dc: HDC, id: u32, x: i32, y: i32) {
     }
 }
 
+pub(super) fn insertion_marker(dc: HDC, rect: RECT) {
+    fill(dc, &rect, FOCUS);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

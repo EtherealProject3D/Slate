@@ -1,4 +1,4 @@
-//! One background decoder, coalesced viewport requests, and a bounded memory-only cache.
+//! Priority decoding, session-retained previews, and vault-encrypted persistent thumbnails.
 use super::gallery::Picture;
 use super::*;
 use std::{
@@ -61,6 +61,8 @@ struct Queue {
     active: Option<Key>,
     completed: HashSet<Key>,
     stop: bool,
+    urgent: HashSet<Key>,
+    defer_until: Option<Instant>,
 }
 impl Queue {
     fn replace(&mut self, wanted: Vec<Key>, missing: Vec<Key>) {
@@ -80,9 +82,146 @@ enum Event {
     Permit(Key, mpsc::SyncSender<Result<slate_core::PhotoReadTicket>>),
     Ready(Key, Option<Picture>),
 }
+#[derive(Clone)]
+struct DiskCache {
+    root: PathBuf,
+    key: Arc<Zeroizing<[u8; 32]>>,
+}
+impl DiskCache {
+    fn open(store: &mut LocalVault) -> Result<Self> {
+        let root = store.storage_root().join("windows-thumbnails-v1");
+        fs::create_dir_all(&root)?;
+        let path = root.join("key");
+        let key = if path.exists() {
+            let photo = store.vault.decrypt(&read_bounded(&path, 1024)?)?;
+            Zeroizing::new(
+                photo
+                    .bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| VaultError::InvalidFormat)?,
+            )
+        } else {
+            let key = random_secret()?;
+            let wrapped = store.vault.import("Windows thumbnail cache", &key[..])?;
+            // Never replace another process's cache key.
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => file.write_all(wrapped.envelope())?,
+                Err(_) => {
+                    let photo = store.vault.decrypt(&read_bounded(&path, 1024)?)?;
+                    return Ok(Self {
+                        root,
+                        key: Arc::new(Zeroizing::new(
+                            photo
+                                .bytes
+                                .as_slice()
+                                .try_into()
+                                .map_err(|_| VaultError::InvalidFormat)?,
+                        )),
+                    });
+                }
+            }
+            key
+        };
+        Ok(Self {
+            root,
+            key: Arc::new(key),
+        })
+    }
+    fn path(&self, key: &Key) -> PathBuf {
+        self.root.join(format!("{}-{}.thumb", key.id, key.turns))
+    }
+    fn signature(&self, key: &Key) -> Result<Vec<u8>> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let parent = self.root.parent().ok_or(VaultError::Io)?;
+        let source = if key.trash {
+            parent.join("recently-deleted")
+        } else {
+            parent.to_owned()
+        }
+        .join(format!("{}.vobj", key.id));
+        let mut file = fs::File::open(source)?;
+        let meta = file.metadata()?;
+        let mut prefix = [0; 112];
+        file.read_exact(&mut prefix)?;
+        let mut hash = Sha256::new();
+        hash.update(prefix);
+        hash.update(meta.len().to_le_bytes());
+        hash.update(
+            meta.modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| VaultError::Io)?
+                .as_nanos()
+                .to_le_bytes(),
+        );
+        hash.update([key.turns]);
+        Ok(hash.finalize().to_vec())
+    }
+    fn read(&self, key: &Key, signature: &[u8]) -> Option<Picture> {
+        use chacha20poly1305::{
+            KeyInit, XChaCha20Poly1305, XNonce,
+            aead::{Aead, Payload},
+        };
+        let bytes = read_bounded(&self.path(key), 420_000).ok()?;
+        if bytes.len() < 40 {
+            return None;
+        }
+        let clear = Zeroizing::new(
+            XChaCha20Poly1305::new_from_slice(&self.key[..])
+                .ok()?
+                .decrypt(
+                    XNonce::from_slice(&bytes[..24]),
+                    Payload {
+                        msg: &bytes[24..],
+                        aad: signature,
+                    },
+                )
+                .ok()?,
+        );
+        Picture::from_cache(&clear).ok()
+    }
+    fn write(&self, key: &Key, signature: &[u8], picture: &Picture) -> Result<()> {
+        use chacha20poly1305::{
+            KeyInit, XChaCha20Poly1305, XNonce,
+            aead::{Aead, Payload},
+        };
+        let nonce = random_secret()?;
+        let clear = picture.cache_bytes();
+        let encrypted = XChaCha20Poly1305::new_from_slice(&self.key[..])
+            .map_err(|_| VaultError::Io)?
+            .encrypt(
+                XNonce::from_slice(&nonce[..24]),
+                Payload {
+                    msg: &clear,
+                    aad: signature,
+                },
+            )
+            .map_err(|_| VaultError::Io)?;
+        let path = self.path(key);
+        let temp = path.with_extension(format!("{}.tmp", slate_core::hex(&nonce[..8])));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(&nonce[..24])?;
+        file.write_all(&encrypted)?;
+        drop(file);
+        if fs::rename(&temp, path).is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        Ok(())
+    }
+}
 struct Worker {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     events: mpsc::Receiver<Event>,
+}
+fn canonical(mut key: Key) -> Key {
+    if key.limit <= 320 {
+        key.limit = 320;
+    }
+    key
 }
 fn notify(window: usize) {
     if window != 0 {
@@ -92,7 +231,7 @@ fn notify(window: usize) {
     }
 }
 impl Worker {
-    fn new(window: usize) -> Self {
+    fn new(window: usize, disk: Option<DiskCache>) -> Self {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let state = Arc::clone(&queue);
         let (send, events) = mpsc::sync_channel(2);
@@ -106,6 +245,13 @@ impl Worker {
                     }
                     if q.stop {
                         return;
+                    }
+                    if q.pending.front().is_some_and(|key| !q.urgent.contains(key))
+                        && let Some(until) = q.defer_until
+                        && let Some(delay) = until.checked_duration_since(Instant::now())
+                    {
+                        drop(changed.wait_timeout(q, delay).unwrap());
+                        continue;
                     }
                     let key = q.pending.pop_front().unwrap();
                     q.active = Some(key.clone());
@@ -136,6 +282,14 @@ impl Worker {
                                 return Err(VaultError::Locked);
                             }
                         }
+                        let signature = disk.as_ref().and_then(|disk| disk.signature(&key).ok());
+                        if key.limit <= 320
+                            && let (Some(disk), Some(signature)) = (&disk, &signature)
+                            && let Some(image) = disk.read(&key, signature)
+                            && ticket.is_valid()
+                        {
+                            return Ok(image);
+                        }
                         let photo = ticket.read()?;
                         if !ticket.is_valid() {
                             return Err(VaultError::Locked);
@@ -143,6 +297,11 @@ impl Worker {
                         let image = Picture::decode_rotated(photo, key.limit, key.turns)?;
                         if !ticket.is_valid() {
                             return Err(VaultError::Locked);
+                        }
+                        if key.limit <= 320
+                            && let (Some(disk), Some(signature)) = (&disk, &signature)
+                        {
+                            let _ = disk.write(&key, signature, &image);
                         }
                         Ok(image)
                     })
@@ -182,17 +341,19 @@ impl Drop for Worker {
 #[derive(Default)]
 pub(super) struct Thumbnails {
     cache: HashMap<Key, Rc<Picture>>,
-    order: VecDeque<Key>,
     bytes: usize,
+    disk: Option<DiskCache>,
     failed: HashMap<Key, Instant>,
     worker: Option<Worker>,
 }
 impl Thumbnails {
+    pub fn configure(&mut self, store: &mut LocalVault) {
+        if self.disk.is_none() && self.worker.is_none() {
+            self.disk = DiskCache::open(store).ok();
+        }
+    }
     pub fn get(&mut self, key: &Key) -> Option<Rc<Picture>> {
-        let image = self.cache.get(key)?.clone();
-        self.order.retain(|k| k != key);
-        self.order.push_back(key.clone());
-        Some(image)
+        self.cache.get(&canonical(key.clone())).cloned()
     }
     pub fn failed(&self, key: &Key) -> bool {
         self.failed
@@ -208,22 +369,20 @@ impl Thumbnails {
             self.bytes -= old.byte_len();
         }
         self.bytes += image.byte_len();
-        self.order.retain(|k| k != &key);
-        self.order.push_back(key.clone());
         self.cache.insert(key, image.clone());
-        while self.bytes > 48 * 1024 * 1024 || self.cache.len() > 128 {
-            if let Some(key) = self.order.pop_front() {
-                if let Some(old) = self.cache.remove(&key) {
-                    self.bytes -= old.byte_len();
-                }
-            } else {
-                break;
-            }
-        }
         image
     }
     pub fn forget(&mut self, id: &str) {
-        self.order.retain(|key| key.id != id);
+        if let Some(disk) = &self.disk {
+            for turns in 0..4 {
+                let _ = fs::remove_file(disk.path(&Key {
+                    id: id.into(),
+                    trash: false,
+                    turns,
+                    limit: 320,
+                }));
+            }
+        }
         self.failed.retain(|key, _| key.id != id);
         self.cache.retain(|key, image| {
             if key.id == id {
@@ -240,6 +399,15 @@ impl Thumbnails {
         }
     }
     pub fn plan(&mut self, window: HWND, wanted: Vec<Key>) {
+        self.plan_background(window, wanted, Vec::new());
+    }
+    pub fn plan_background(&mut self, window: HWND, wanted: Vec<Key>, background: Vec<Key>) {
+        let urgent: HashSet<_> = wanted.iter().cloned().map(canonical).collect();
+        let wanted: Vec<_> = wanted
+            .into_iter()
+            .chain(background)
+            .map(canonical)
+            .collect();
         if wanted.is_empty() && self.worker.is_none() {
             return;
         }
@@ -250,8 +418,13 @@ impl Thumbnails {
             .collect();
         let worker = self
             .worker
-            .get_or_insert_with(|| Worker::new(window as usize));
-        worker.queue.0.lock().unwrap().replace(wanted, missing);
+            .get_or_insert_with(|| Worker::new(window as usize, self.disk.clone()));
+        {
+            let mut queue = worker.queue.0.lock().unwrap();
+            queue.replace(wanted, missing);
+            queue.urgent = urgent;
+            queue.defer_until = Some(Instant::now() + Duration::from_millis(300));
+        }
         worker.queue.1.notify_one();
     }
     pub fn poll(&mut self, store: &mut LocalVault) -> Vec<(Key, Option<Rc<Picture>>)> {
@@ -322,14 +495,14 @@ mod tests {
         assert!(q.pending.is_empty());
     }
     #[test]
-    fn cache_is_reused_bounded_and_distinguishes_rotation_and_trash() {
+    fn cache_retains_all_previews_and_distinguishes_rotation_and_trash() {
         let mut cache = Thumbnails::default();
         for n in 0..150 {
             cache.insert(key(&n.to_string()), Picture::test_picture(320, 320));
         }
-        assert!(cache.cache.len() <= 128);
-        assert!(cache.bytes <= 48 * 1024 * 1024);
-        assert!(cache.get(&key("0")).is_none());
+        assert_eq!(cache.cache.len(), 150);
+        assert_eq!(cache.bytes, 150 * 320 * 320 * 4);
+        assert!(cache.get(&key("0")).is_some());
         let a = cache.get(&key("149")).unwrap();
         let b = cache.get(&key("149")).unwrap();
         assert!(Rc::ptr_eq(&a, &b));
@@ -341,6 +514,78 @@ mod tests {
         assert!(cache.get(&rotated).is_none());
         cache.forget("149");
         assert!(cache.get(&key("149")).is_none());
+    }
+    #[test]
+    fn foreground_requests_precede_preloads_and_small_views_share_one_preview() {
+        let mut cache = Thumbnails::default();
+        let mut small = key("visible");
+        small.limit = 96;
+        cache.plan_background(
+            std::ptr::null_mut(),
+            vec![small.clone()],
+            vec![key("later"), key("visible")],
+        );
+        let worker = cache.worker.as_ref().unwrap();
+        let q = worker.queue.0.lock().unwrap();
+        assert!(q.urgent.contains(&key("visible")));
+        assert!(!q.urgent.contains(&key("later")));
+        assert_eq!(q.pending.back(), Some(&key("later")));
+        assert!(q.defer_until.is_some());
+        drop(q);
+        let image = cache.insert(key("visible"), Picture::test_picture(320, 240));
+        assert!(Rc::ptr_eq(&image, &cache.get(&small).unwrap()));
+        cache.plan(std::ptr::null_mut(), Vec::new());
+        assert!(cache.get(&small).is_some());
+    }
+    #[test]
+    fn encrypted_previews_survive_reopen_reject_tampering_and_require_the_vault() {
+        let (root, mut vault, ids) = fixture();
+        let disk = DiskCache::open(&mut vault).unwrap();
+        assert_eq!(vault.list().unwrap().len(), ids.len());
+        let key = key(&ids[0]);
+        let signature = disk.signature(&key).unwrap();
+        let image = Picture::load(&mut vault, &ids[0], 320).unwrap();
+        disk.write(&key, &signature, &image).unwrap();
+        let raw = fs::read(disk.path(&key)).unwrap();
+        assert!(
+            !raw.windows(b"generated.jpg".len())
+                .any(|w| w == b"generated.jpg")
+        );
+        let reopened = DiskCache::open(&mut vault).unwrap();
+        let original_path = root.join(format!("{}.vobj", ids[0]));
+        let original = fs::read(&original_path).unwrap();
+        let mut changed = original.clone();
+        changed.push(0);
+        fs::write(&original_path, changed).unwrap();
+        assert!(
+            reopened
+                .read(&key, &reopened.signature(&key).unwrap())
+                .is_none()
+        );
+        fs::write(original_path, original).unwrap();
+        let cached = reopened.read(&key, &signature).unwrap();
+        assert_eq!(
+            cached.cache_bytes().as_slice(),
+            image.cache_bytes().as_slice()
+        );
+        let mut wrong = signature.clone();
+        wrong[0] ^= 1;
+        assert!(reopened.read(&key, &wrong).is_none());
+        let mut damaged = raw;
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        fs::write(disk.path(&key), damaged).unwrap();
+        assert!(disk.read(&key, &signature).is_none());
+        // A corrupt preview is replaced, never treated as a damaged original.
+        disk.write(&key, &signature, &image).unwrap();
+        assert!(disk.read(&key, &signature).is_some());
+        assert!(Picture::from_cache(&[0; 20]).is_err());
+        vault.vault.lock();
+        assert!(DiskCache::open(&mut vault).is_err());
+        drop(disk);
+        drop(reopened);
+        drop(vault);
+        let _ = fs::remove_dir_all(root);
     }
     fn fixture() -> (std::path::PathBuf, LocalVault, Vec<String>) {
         let root = std::env::temp_dir().join(format!(
@@ -408,6 +653,20 @@ mod tests {
             drop(Picture::load(&mut vault, id, 320).unwrap());
         }
         let synchronous = start.elapsed();
+        let disk = DiskCache::open(&mut vault).unwrap();
+        let mut signatures = Vec::new();
+        for id in &ids {
+            let k = key(id);
+            let signature = disk.signature(&k).unwrap();
+            disk.write(&k, &signature, &Picture::load(&mut vault, id, 320).unwrap())
+                .unwrap();
+            signatures.push((k, signature));
+        }
+        let start = Instant::now();
+        for (k, signature) in &signatures {
+            drop(disk.read(k, signature).unwrap());
+        }
+        let encrypted_previews = start.elapsed();
         let mut cache = Thumbnails::default();
         let keys: Vec<_> = ids.iter().map(|id| key(id)).collect();
         let start = Instant::now();
@@ -425,7 +684,7 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         eprintln!(
-            "10 generated 1920x1080 JPEGs: synchronous load+decode={synchronous:?}; 1000 scroll plans={scheduled:?}; longest UI result/permit poll={max_poll:?}; cached={}",
+            "10 generated 1920x1080 JPEGs: synchronous load+decode={synchronous:?}; encrypted preview reads={encrypted_previews:?}; 1000 scroll plans={scheduled:?}; longest UI result/permit poll={max_poll:?}; cached={}",
             cache.cache.len()
         );
         vault.vault.lock();

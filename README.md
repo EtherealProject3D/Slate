@@ -231,3 +231,29 @@ reuse, rotation/Trash separation, skipped canceled work, real background decode,
 and read-permit authentication/revocation. An opt-in generated-photo timing check
 is available with `cargo test -p slate-windows compare_synchronous_decoding_with_coalesced_scroll_scheduling -- --ignored --nocapture`.
 This is a Windows performance update; vault and cloud data formats are unchanged.
+
+
+### Windows 0.7.2 — precise dragging and retained thumbnails
+
+Windows-only update; Android and shared-vault/Drive formats are unchanged.
+Drag either half of a thumbnail (or list row) to choose before/after, with a blue
+insertion marker and a floating preview. Gaps resolve to the nearest insertion
+position. Holding a drag near the gallery top/bottom scrolls through the library;
+Escape cancels without saving. Changes still use the existing manual order sync.
+
+Visible previews load first. After a short idle delay, Slate preloads the remaining
+photos in the unlocked vault, including Trash. Scrolling reprioritizes visible work;
+opening the viewer, importing, or leaving the gallery pauses queued preloading.
+One 320-pixel preview serves grid/list sizes and remains in memory until locking,
+switching vaults, or closing Slate. This replaces the previous 128-entry/48 MiB
+retention limit. Memory use grows with the library (up to 400 KiB per square preview);
+full-resolution viewer frames are still loaded on demand.
+
+Windows stores disposable encrypted previews in each local vault's
+`windows-thumbnails-v1` directory. A separate random cache key is wrapped by that
+vault; it is available only after unlocking. Authenticated previews bind to source
+object header, size, modification time, and rotation. Cache corruption or a changed
+source falls back to the original; no plaintext preview files are written. This
+local cache is excluded from cloud synchronization and permanent deletion removes
+cached rotation variants. First-use generation still reads the originals; later
+launches can load the small encrypted previews instead.

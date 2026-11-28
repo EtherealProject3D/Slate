@@ -443,6 +443,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     return 0;
                 }
                 WM_TIMER => {
+                    app.tick_reorder();
                     app.poll_gallery_images();
                     let timed_out = app.security.minutes != 0
                         && app.last_activity.elapsed()
@@ -606,6 +607,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         let previous = unsafe { SelectObject(target, app.body_font) };
                         app.paint_shell(target, &paint.rcPaint);
                         app.paint_gallery(target, paint.rcPaint);
+                        app.paint_reorder(target);
                         app.paint_gallery_actions(target);
                         if !previous.is_null() {
                             unsafe {
