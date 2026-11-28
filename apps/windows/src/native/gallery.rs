@@ -1145,6 +1145,7 @@ impl App {
                 RemovePhoto::Restore => self.store.restore_trashed_photo(id)?,
                 RemovePhoto::Purge => {
                     self.store.permanently_delete_trashed(id)?;
+                    self.gallery.preload.retain(|key| key.id != *id);
                     self.gallery.images.forget(id);
                 }
             }
