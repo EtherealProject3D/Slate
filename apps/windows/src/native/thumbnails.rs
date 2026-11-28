@@ -301,7 +301,12 @@ impl Worker {
                         if key.limit <= 320
                             && let (Some(disk), Some(signature)) = (&disk, &signature)
                         {
-                            let _ = disk.write(&key, signature, &image);
+                            // Serialize the final cache write with forget(): a deleted photo
+                            // must not leave a preview behind when an in-flight decode finishes.
+                            let q = state.0.lock().unwrap();
+                            if !q.stop && q.wanted.contains(&key) && ticket.is_valid() {
+                                let _ = disk.write(&key, signature, &image);
+                            }
                         }
                         Ok(image)
                     })
@@ -373,6 +378,11 @@ impl Thumbnails {
         image
     }
     pub fn forget(&mut self, id: &str) {
+        if let Some(worker) = &self.worker {
+            let mut q = worker.queue.0.lock().unwrap();
+            q.wanted.retain(|key| key.id != id);
+            q.pending.retain(|key| key.id != id);
+        }
         if let Some(disk) = &self.disk {
             for turns in 0..4 {
                 let _ = fs::remove_file(disk.path(&Key {
@@ -392,11 +402,6 @@ impl Thumbnails {
                 true
             }
         });
-        if let Some(worker) = &self.worker {
-            let mut q = worker.queue.0.lock().unwrap();
-            q.wanted.retain(|key| key.id != id);
-            q.pending.retain(|key| key.id != id);
-        }
     }
     pub fn plan(&mut self, window: HWND, wanted: Vec<Key>) {
         self.plan_background(window, wanted, Vec::new());
@@ -584,6 +589,38 @@ mod tests {
         assert!(DiskCache::open(&mut vault).is_err());
         drop(disk);
         drop(reopened);
+        drop(vault);
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn forgetting_a_photo_removes_disk_and_queued_previews() {
+        let (root, mut vault, ids) = fixture();
+        let mut cache = Thumbnails::default();
+        cache.configure(&mut vault);
+        let disk = cache.disk.clone().unwrap();
+        let k = key(&ids[0]);
+        let signature = disk.signature(&k).unwrap();
+        disk.write(&k, &signature, &Picture::test_picture(320, 240))
+            .unwrap();
+        let guard = DECODE.lock().unwrap();
+        cache.plan(std::ptr::null_mut(), vec![k.clone()]);
+        cache.forget(&ids[0]);
+        assert!(!disk.path(&k).exists());
+        drop(guard);
+        let start = Instant::now();
+        loop {
+            cache.poll(&mut vault);
+            let q = cache.worker.as_ref().unwrap().queue.0.lock().unwrap();
+            if q.active.is_none() && q.pending.is_empty() {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            drop(q);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!disk.path(&k).exists());
+        assert!(cache.get(&k).is_none());
+        drop(cache);
         drop(vault);
         let _ = fs::remove_dir_all(root);
     }
