@@ -36,8 +36,10 @@ try {
         $android -cne [Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo())) {
         throw 'Signing key differs from the keys trusted by the applications.'
     }
-    $signature = $rsa.SignData($bytes,'SHA256','Pkcs1')
-    if (!$rsa.VerifyData($bytes, $signature, 'SHA256', 'Pkcs1')) { throw 'Signature verification failed.' }
+    $hash = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+    $padding = [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
+    $signature = $rsa.SignData($bytes, $hash, $padding)
+    if (!$rsa.VerifyData($bytes, $signature, $hash, $padding)) { throw 'Signature verification failed.' }
     [IO.File]::WriteAllBytes((Join-Path $directory 'slate-update.json'),$bytes)
     [IO.File]::WriteAllBytes((Join-Path $directory 'slate-update.sig'),$signature)
 } finally {
