@@ -5,6 +5,12 @@ use crate::*;
 impl LocalVault {
     pub fn replication_command(&mut self, op: u32, name: &str, data: &[u8]) -> Result<Vec<u8>> {
         match op {
+            96 => self.pack_catalog(data),
+            97 => self.stage_catalog(data),
+            98 => self.staged_ids(),
+            99 => self.stage_delta(data),
+            100 => self.commit_staged(data),
+            101..=104 => self.android_preview_command(op, name, data),
             95 => Ok(vec![u8::from(self.recover_cloud_photo(name, data)?)]),
             94 => {
                 self.remove_main_album(name)?;

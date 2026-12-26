@@ -7,6 +7,8 @@ use std::{
 };
 
 mod albums;
+mod android_previews;
+mod catalog;
 mod journal;
 pub(crate) mod reader;
 pub use reader::{PhotoReadPermit, PhotoReadTicket};
@@ -428,6 +430,7 @@ impl LocalVault {
         }
         let _verified = self.vault.decrypt(&blob)?;
         fs::remove_file(path)?;
+        self.remove_android_previews(id);
         let _ = fs::remove_file(
             self.root
                 .join("recently-deleted")
@@ -526,6 +529,23 @@ pub fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+/// Disposable ciphertext can be regenerated after a crash, so avoid a
+/// storage barrier for each cached item. Never expose partial contents.
+fn write_cache(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = path.with_extension(format!("{}.partial", hex(&random::<16>()?)));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let write = file.write_all(bytes);
+    drop(file);
+    let result = write.and_then(|()| replace_metadata_file(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result.map_err(Into::into)
+}
+
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension(format!("{}.partial", hex(&random::<16>()?)));
     let mut options = OpenOptions::new();

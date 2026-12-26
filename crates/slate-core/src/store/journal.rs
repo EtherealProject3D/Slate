@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 const DIRECTORY: &str = "sync-journal";
-const MAX_ENTRIES: usize = 100_000;
+pub(super) const MAX_ENTRIES: usize = 100_000;
 const SNAPSHOT: &str = "sync-snapshot";
 const SNAPSHOT_DOMAIN: &[u8] = b"slate-local-sync-snapshot-v1";
 
@@ -405,7 +405,7 @@ impl LocalVault {
         Ok(())
     }
 
-    fn store_sync_blob(&self, blob: &[u8]) -> Result<String> {
+    pub(super) fn store_sync_blob(&self, blob: &[u8]) -> Result<String> {
         let id = change_id(blob);
         let dir = self.root.join(DIRECTORY);
         fs::create_dir_all(&dir)?;
@@ -426,11 +426,11 @@ impl LocalVault {
     }
 }
 
-fn change_id(blob: &[u8]) -> String {
+pub(super) fn change_id(blob: &[u8]) -> String {
     hex(&Sha256::digest(blob))
 }
 
-fn valid_change_id(id: &str) -> bool {
+pub(super) fn valid_change_id(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()

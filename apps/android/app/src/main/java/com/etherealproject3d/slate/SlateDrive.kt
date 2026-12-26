@@ -25,11 +25,16 @@ internal data class DriveRecord(val fileId: String, val name: String, val checks
 
 internal class SlateDrive(private val token: String) {
     @Volatile private var cancelled = false
-    @Volatile private var active: HttpURLConnection? = null
+    // A bounded set of readers may be fetching records or photos concurrently.
+    private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<HttpURLConnection>()
+    @Volatile var retryNotice: ((String) -> Unit)? = null
 
     fun cancel() {
         cancelled = true
-        active?.disconnect()
+        val pending = active.toList()
+        if (pending.isNotEmpty()) kotlin.concurrent.thread(name = "Slate Drive cancel") {
+            pending.forEach { runCatching { it.disconnect() } }
+        }
     }
 
     fun freshConnection() = SlateDrive(token)
@@ -65,11 +70,15 @@ internal class SlateDrive(private val token: String) {
         return DriveFolder(folder.getString("id"), folder.getString("name"))
     }
 
-    fun vaultFolder(parent: DriveFolder, namespace: String): DriveFolder {
+    fun findVaultFolder(parent: DriveFolder, namespace: String): DriveFolder? {
         require(Regex("[a-f0-9]{64}").matches(namespace) && driveId.matches(parent.id))
         val matches = list("trashed = false and '${parent.id}' in parents and mimeType = '$FOLDER_TYPE' and name = '$namespace'", "id,name")
         check(matches.size <= 1) { "Duplicate vault folders found. Review Drive before continuing." }
-        if (matches.isNotEmpty()) return DriveFolder(matches[0].getString("id"), namespace)
+        return matches.firstOrNull()?.let { DriveFolder(it.getString("id"), namespace) }
+    }
+
+    fun vaultFolder(parent: DriveFolder, namespace: String): DriveFolder {
+        findVaultFolder(parent, namespace)?.let { return it }
         val metadata = JSONObject().put("name", namespace).put("mimeType", FOLDER_TYPE).put("parents", JSONArray().put(parent.id))
         val created = postJson("$DRIVE_API/files", mapOf("fields" to "id,name"), metadata)
         val id = created.getString("id")
@@ -209,7 +218,7 @@ internal class SlateDrive(private val token: String) {
             val files = response.optJSONArray("files") ?: JSONArray()
             for (i in 0 until files.length()) result.add(files.getJSONObject(i))
             val next = response.optString("nextPageToken")
-            check(result.size <= 10_000 && (next.isEmpty() || next != page)) { "Google Drive returned too many files." }
+            check(result.size <= 120_000 && (next.isEmpty() || next != page)) { "Google Drive returned too many files." }
             page = next
         } while (page.isNotEmpty())
         return result
@@ -226,10 +235,33 @@ internal class SlateDrive(private val token: String) {
 
     private fun request(url: String, params: Map<String, String>, limit: Int = 2 * 1024 * 1024,
                         contentType: String? = null, length: Int = 0, method: String = "POST", write: ((OutputStream) -> Unit)? = null): ByteArray {
+        // Only repeat reads. A failed response to a write can mean Drive already committed it.
+        if (write != null) return requestOnce(url, params, limit, contentType, length, method, write)
+        var attempt = 1
+        while (true) {
+            try {
+                return requestOnce(url, params, limit, null, 0, method, null)
+            } catch (error: java.io.IOException) {
+                check(!cancelled) { "Transfer paused." }
+                if (attempt >= 3) throw IllegalStateException(
+                    "Drive stopped responding after 3 attempts. Check your connection and try again.", error)
+                retryNotice?.invoke("Waiting for Drive · attempt ${attempt + 1} of 3")
+                repeat(5 * attempt) {
+                    check(!cancelled) { "Transfer paused." }
+                    Thread.sleep(100)
+                }
+                attempt++
+            }
+        }
+    }
+
+    private fun requestOnce(url: String, params: Map<String, String>, limit: Int,
+                            contentType: String?, length: Int, method: String,
+                            write: ((OutputStream) -> Unit)?): ByteArray {
         check(!cancelled)
         val query = params.entries.joinToString("&") { (key, value) -> "$key=${URLEncoder.encode(value, "UTF-8")}" }
         val connection = URL("$url?$query").openConnection() as HttpURLConnection
-        active = connection
+        active.add(connection)
         try {
             check(!cancelled)
             connection.instanceFollowRedirects = false
@@ -244,6 +276,7 @@ internal class SlateDrive(private val token: String) {
                 connection.outputStream.use(write)
             }
             val code = connection.responseCode
+            if (code == 408 || code == 429 || code in 500..599) throw java.io.IOException("Drive temporarily unavailable (HTTP $code).")
             if (code !in 200..299) error(when (code) {
                 401 -> "Drive access expired. Reconnect to Google Drive."
                 403 -> "Google Drive refused access. Check the account, Drive API, and Android registration."
@@ -251,6 +284,21 @@ internal class SlateDrive(private val token: String) {
                 else -> "Google Drive could not complete the request (HTTP $code)."
             })
             return connection.inputStream.use { input ->
+                // Avoid a second 20 MiB array for large photos with a known length.
+                val expected = connection.contentLengthLong
+                check(expected <= limit) { "Google Drive response exceeded Slate’s size limit." }
+                if (expected >= 0 && connection.contentEncoding.isNullOrEmpty()) {
+                    val bytes = ByteArray(expected.toInt())
+                    var offset = 0
+                    while (offset < bytes.size) {
+                        check(!cancelled)
+                        val count = input.read(bytes, offset, minOf(65_536, bytes.size - offset))
+                        if (count < 0) throw java.io.EOFException("Incomplete Drive response.")
+                        offset += count
+                    }
+                    check(input.read() == -1) { "Unexpected Drive file length." }
+                    return@use bytes
+                }
                 val output = ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
                 while (true) {
@@ -263,7 +311,7 @@ internal class SlateDrive(private val token: String) {
                 output.toByteArray()
             }
         } finally {
-            active = null
+            active.remove(connection)
             connection.disconnect()
         }
     }

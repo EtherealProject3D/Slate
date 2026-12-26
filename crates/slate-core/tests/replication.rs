@@ -676,3 +676,241 @@ fn recovering_permanently_deleted_backup_creates_a_syncable_copy_and_preserves_e
         b"pixels"
     );
 }
+
+fn link_for_catalog(source: &mut LocalVault, destination: &VaultSet, pin: &[u8]) -> LocalVault {
+    let offer = PairingOffer::new().unwrap();
+    let join = PairingJoin::from_qr(&offer.qr_text()).unwrap();
+    let approval = offer
+        .approve(source, &join.request().unwrap(), pin, &[1; 32])
+        .unwrap();
+    destination
+        .accept_link(join, &approval, pin, &[2; 32])
+        .unwrap()
+}
+
+fn catalog_plan(vault: &mut LocalVault, relay: &Relay) -> slate_core::Result<slate_core::SyncPlan> {
+    let input = slate_core::PlanInput {
+        remote_ids: relay.changes.keys().cloned().collect(),
+        changes: Vec::new(),
+        photos: relay
+            .photos
+            .iter()
+            .map(|(id, bytes)| (id.clone(), format!("{:x}", md5::compute(bytes))))
+            .collect(),
+    };
+    let reply = vault.replication_command(82, "", &serde_json::to_vec(&input).unwrap())?;
+    Ok(serde_json::from_slice(&reply).unwrap())
+}
+
+#[test]
+fn packed_catalog_resumes_two_new_vaults_and_downloads_only_missing_photos() {
+    let root = Root::new();
+    let sources = VaultSet::new(root.0.join("desktop"));
+    let tablets = VaultSet::new(root.0.join("tablet"));
+    let mut other_catalog = Vec::new();
+    for pin in [b"2345", b"6789"] {
+        let (mut source, _) = sources.create_pin(pin, &[1; 32]).unwrap();
+        let mut tablet = link_for_catalog(&mut source, &tablets, pin);
+        let first = source.import("first", b"first photo").unwrap();
+        source.add_album("Private album").unwrap();
+        source
+            .move_to_named_album(std::slice::from_ref(&first), "Private album")
+            .unwrap();
+        let mut relay = Relay::default();
+        relay.exchange(&mut source);
+        let uploaded = source.sync_entries().unwrap().join("\n");
+        let bundle = source
+            .replication_command(96, "", uploaded.as_bytes())
+            .unwrap();
+        assert_eq!(&bundle[..8], b"SLTCAT01");
+        assert!(!bundle.windows(13).any(|w| w == b"Private album"));
+        assert_eq!(
+            source
+                .replication_command(96, "", uploaded.as_bytes())
+                .unwrap(),
+            bundle
+        );
+        // Pending changes must not be published via the catalog. Older catalogs
+        // can still accelerate a first sync after other devices add changes.
+        let second = source.import("second", b"second photo").unwrap();
+        source.capture_sync_changes().unwrap();
+        assert!(
+            source
+                .replication_command(96, "", uploaded.as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+        relay.exchange(&mut source);
+        let mut damaged = bundle.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        for invalid in [
+            &other_catalog[..],
+            &damaged,
+            &bundle[..bundle.len() - 1],
+            b"SLTCAT01",
+        ] {
+            assert!(
+                tablet
+                    .replication_command(97, "", invalid)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(tablet.replication_command(98, "", &[]).unwrap().is_empty());
+        }
+        assert_eq!(
+            tablet.replication_command(97, "", &bundle).unwrap(),
+            uploaded.as_bytes()
+        );
+        assert!(catalog_plan(&mut tablet, &relay).is_err());
+        assert!(tablet.sync_entries().unwrap().is_empty());
+        drop(tablet);
+        let mut tablet = tablets.unlock_pin(pin, &[2; 32]).unwrap();
+        assert_eq!(
+            tablet.replication_command(98, "", &[]).unwrap(),
+            uploaded.as_bytes()
+        );
+        for (id, blob) in &relay.changes {
+            if !uploaded.lines().any(|existing| existing == id) {
+                assert_eq!(
+                    tablet.replication_command(99, "", blob).unwrap(),
+                    id.as_bytes()
+                );
+            }
+        }
+        let plan = catalog_plan(&mut tablet, &relay).unwrap();
+        assert_eq!(plan.download_photos.len(), 2);
+        assert_eq!(plan.download_records, relay.changes.len());
+        assert!(tablet.list().unwrap().is_empty());
+        assert!(tablet.albums().unwrap().names().is_empty());
+        // A staged item not in the rechecked inventory has no effect.
+        let mut old = Relay::default();
+        for id in uploaded.lines() {
+            old.changes.insert(id.into(), relay.changes[id].clone());
+        }
+        old.photos = relay.photos.clone();
+        assert_eq!(
+            catalog_plan(&mut tablet, &old).unwrap().download_photos,
+            std::slice::from_ref(&first)
+        );
+        let ids: Vec<_> = relay.changes.keys().cloned().collect();
+        tablet
+            .replication_command(100, "", ids[0].as_bytes())
+            .unwrap();
+        drop(tablet);
+        let mut tablet = tablets.unlock_pin(pin, &[2; 32]).unwrap();
+        assert_eq!(
+            catalog_plan(&mut tablet, &relay).unwrap().download_records,
+            ids.len() - 1
+        );
+        tablet
+            .replication_command(100, "", ids.join("\n").as_bytes())
+            .unwrap();
+        assert!(tablet.replication_command(98, "", &[]).unwrap().is_empty());
+        tablet.begin_sync_apply().unwrap();
+        tablet
+            .restore_encrypted_object(&first, &relay.photos[&first])
+            .unwrap();
+        drop(tablet);
+        let mut tablet = tablets.unlock_pin(pin, &[2; 32]).unwrap();
+        let resumed = catalog_plan(&mut tablet, &relay).unwrap();
+        assert_eq!(resumed.download_photos, std::slice::from_ref(&second));
+        assert_eq!(resumed.download_records, 0);
+        assert!(resumed.upload_records.is_empty());
+        tablet.begin_sync_apply().unwrap();
+        tablet
+            .restore_encrypted_object(&second, &relay.photos[&second])
+            .unwrap();
+        tablet.finish_sync().unwrap();
+        assert!(
+            catalog_plan(&mut tablet, &relay)
+                .unwrap()
+                .download_photos
+                .is_empty()
+        );
+        assert_eq!(tablet.albums().unwrap().album_for(&first), Some(0));
+        assert_eq!(
+            tablet.read(&second).unwrap().bytes.as_slice(),
+            b"second photo"
+        );
+        other_catalog = bundle;
+    }
+}
+
+#[test]
+fn individual_legacy_records_resume_and_corrupt_staging_never_mutates_the_library() {
+    let root = Root::new();
+    let (mut source, _) = VaultSet::new(root.0.join("pc"))
+        .create_pin(b"2345", &[1; 32])
+        .unwrap();
+    let mut tablet = link_for_catalog(&mut source, &VaultSet::new(root.0.join("tablet")), b"2345");
+    let photo = source.import("sample", b"original").unwrap();
+    let mut relay = Relay::default();
+    relay.exchange(&mut source);
+    let (id, blob) = relay.changes.first_key_value().unwrap();
+    tablet.replication_command(99, "", blob).unwrap();
+    let stage = tablet.storage_root().join("sync-staging-v1").join(id);
+    std::fs::write(&stage, b"damaged").unwrap();
+    assert!(catalog_plan(&mut tablet, &relay).is_err());
+    assert!(tablet.replication_command(100, "", id.as_bytes()).is_err());
+    assert!(tablet.replication_command(98, "", &[]).unwrap().is_empty());
+    assert!(tablet.sync_entries().unwrap().is_empty());
+    assert!(
+        tablet
+            .replication_command(100, "", b"../vault.header")
+            .is_err()
+    );
+    for _ in 0..2 {
+        tablet.replication_command(99, "", blob).unwrap();
+    }
+    assert_eq!(
+        catalog_plan(&mut tablet, &relay).unwrap().download_photos,
+        [photo]
+    );
+    tablet.replication_command(100, "", id.as_bytes()).unwrap();
+    assert!(tablet.replication_command(98, "", &[]).unwrap().is_empty());
+    assert_eq!(tablet.sync_entries().unwrap(), std::slice::from_ref(id));
+}
+
+#[test]
+fn android_previews_are_encrypted_bound_to_rotation_and_purged_with_the_original() {
+    let root = Root::new();
+    let set = VaultSet::new(&root.0);
+    let (mut vault, _) = set.create_pin(b"2345", &[1; 32]).unwrap();
+    let a = vault.import("a", b"original").unwrap();
+    let b = vault.import("b", b"other").unwrap();
+    let directory = vault.storage_root().join("android-thumbnails-v1");
+    let path = directory.join(format!("{a}-1.thumb"));
+    assert!(vault.replication_command(101, &a, &[1]).unwrap().is_empty());
+    vault
+        .replication_command(102, &a, b"\x01private thumbnail")
+        .unwrap();
+    let encrypted = std::fs::read(&path).unwrap();
+    assert!(!encrypted.windows(17).any(|v| v == b"private thumbnail"));
+    vault.vault.lock();
+    assert!(vault.replication_command(101, &a, &[1]).is_err());
+    let mut vault = set.unlock_pin(b"2345", &[1; 32]).unwrap();
+    assert_eq!(
+        vault.replication_command(101, &a, &[1]).unwrap(),
+        b"private thumbnail"
+    );
+    std::fs::write(directory.join(format!("{a}-0.thumb")), &encrypted).unwrap();
+    std::fs::write(directory.join(format!("{b}-1.thumb")), &encrypted).unwrap();
+    assert!(vault.replication_command(101, &a, &[0]).unwrap().is_empty());
+    assert!(vault.replication_command(101, &b, &[1]).unwrap().is_empty());
+    vault.trash_photo(&a).unwrap();
+    assert_eq!(
+        vault.replication_command(104, &a, &[]).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        vault.replication_command(101, &a, &[1]).unwrap(),
+        b"private thumbnail"
+    );
+    vault.permanently_delete_trashed(&a).unwrap();
+    vault
+        .replication_command(102, &a, b"\x01late preview")
+        .unwrap();
+    assert!(!path.exists());
+    assert!(vault.replication_command(104, &a, &[]).unwrap().is_empty());
+    assert_eq!(vault.replication_command(104, &b, &[]).unwrap(), b"other");
+}

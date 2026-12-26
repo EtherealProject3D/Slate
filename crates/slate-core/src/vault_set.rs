@@ -217,7 +217,13 @@ impl VaultSet {
                         fs::remove_file(entry.path())?;
                     }
                 }
-                for directory in ["recently-deleted", "sync-journal"] {
+                for directory in [
+                    "recently-deleted",
+                    "sync-journal",
+                    "sync-staging-v1",
+                    "android-thumbnails-v1",
+                    "windows-thumbnails-v1",
+                ] {
                     let directory = root.join(directory);
                     if directory.try_exists()? {
                         fs::remove_dir_all(directory)?;

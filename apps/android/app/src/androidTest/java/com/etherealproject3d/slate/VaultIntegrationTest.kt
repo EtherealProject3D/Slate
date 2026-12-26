@@ -14,6 +14,16 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class VaultIntegrationTest {
     @Test fun pinCreationAndPassphraseRecovery() {
+        val orderIds = listOf("a", "b", "c", "d", "e")
+        val cells = orderIds.indices.map { GalleryCell(it, it % 3 * 110, it / 3 * 110, 100, 100) }
+        fun drop(x: Float, y: Float) = requireNotNull(galleryDrop(cells, x, y, list = false, rtl = false))
+        assertEquals("c", drop(208f, 25f).before(orderIds, "a"))
+        assertEquals("a", drop(1f, 2f).before(orderIds, "e"))
+        assertEquals("", drop(274f, 124f).before(orderIds, "b"))
+        assertNull(drop(138f, 24f).before(orderIds, "b"))
+        val lastRows = listOf(GalleryCell(3, 0, -25, 300, 60), GalleryCell(4, 0, 45, 300, 60))
+        assertEquals("e", galleryDrop(lastRows, 4f, 29f, list = true, rtl = false)?.before(orderIds, "a"))
+
         assertTrue(supportedPhotoDimensions(8192, 6144))
         assertTrue(supportedPhotoDimensions(10000, 5000))
         assertFalse(supportedPhotoDimensions(8192, 8192))
@@ -58,12 +68,23 @@ class VaultIntegrationTest {
                 }
             } finally { source.recycle() }
             val photoId = call(fresh, 3, data = png, name = "sample.png").toString(Charsets.UTF_8)
+            assertArrayEquals(png, call(fresh, 104, name = photoId))
+            val smallFrame = requireNotNull(decodePhoto(png, 320))
+            val thumbnail = try {
+                ByteArrayOutputStream().use { output ->
+                    assertTrue(smallFrame.bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+                    output.toByteArray()
+                }
+            } finally { smallFrame.wipe() }
+            call(fresh, 102, data = byteArrayOf(0) + thumbnail, name = photoId)
+            assertEquals(0, call(fresh, 101, data = byteArrayOf(1), name = photoId).size)
             val backup = call(fresh, 23, name = photoId)
             val namespace = call(fresh, 47).toString(Charsets.UTF_8)
             assertTrue(Regex("[a-f0-9]{64}").matches(namespace))
             assertArrayEquals(byteArrayOf(1), call(fresh, 48, data = backup, name = photoId))
             call(fresh, 6)
             call(fresh, CoreBridge.UNLOCK, pin, freshDevice)
+            assertArrayEquals(thumbnail, call(fresh, 101, data = byteArrayOf(0), name = photoId))
             val decrypted = call(fresh, 5, name = photoId)
             for ((maxSide, expectedWidth) in listOf(320 to 256, 1600 to 1024)) {
                 val photo = requireNotNull(decodePhoto(decrypted, maxSide))
@@ -86,11 +107,16 @@ class VaultIntegrationTest {
             call(fresh, 17, name = photoId)
             assertEquals(photoId, call(fresh, 15).toString(Charsets.UTF_8))
             assertArrayEquals(decrypted, call(fresh, 16, name = photoId))
+            assertArrayEquals(thumbnail, call(fresh, 101, data = byteArrayOf(0), name = photoId))
+            assertArrayEquals(decrypted, call(fresh, 104, name = photoId))
             call(fresh, 18, name = photoId)
             assertArrayEquals(decrypted, call(fresh, 5, name = photoId))
             assertEquals("A\tTest album\nP\t$photoId\t0\n", call(fresh, 11).toString(Charsets.UTF_8))
             call(fresh, 17, name = photoId)
             call(fresh, 19, name = photoId)
+            assertEquals(0, call(fresh, 101, data = byteArrayOf(0), name = photoId).size)
+            assertEquals(0, call(fresh, 104, name = photoId).size)
+            assertArrayEquals(byteArrayOf(1), call(fresh, 7))
             call(fresh, 13, name = "Test album")
             assertEquals(0, call(fresh, 11).size)
             assertFalse(File(fresh, "$photoId.vobj").exists())

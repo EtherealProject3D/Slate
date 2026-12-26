@@ -182,8 +182,13 @@ impl LocalVault {
             }
             index.apply(self.vault.decrypt_change(blob)?)?;
         }
-        if input.changes.len() != input.remote_ids.difference(&local).count() {
-            return Err(VaultError::InvalidFormat);
+        // New transports stage encrypted records before preview. The current
+        // Drive inventory, never a cached catalog, determines the exact set.
+        for id in input.remote_ids.difference(&local) {
+            if !incoming.contains(id) {
+                let blob = self.staged_change(id)?;
+                index.apply(self.vault.decrypt_change(&blob)?)?;
+            }
         }
         let manifest = self.backup_manifest(false)?;
         let present: BTreeSet<_> = self
@@ -193,7 +198,7 @@ impl LocalVault {
             .collect();
         let mut plan = SyncPlan {
             upload_records: local.difference(&input.remote_ids).cloned().collect(),
-            download_records: input.changes.len(),
+            download_records: input.remote_ids.difference(&local).count(),
             ..SyncPlan::default()
         };
         for (id, state) in index.photo_states() {
