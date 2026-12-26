@@ -195,6 +195,7 @@ class MainActivity : ComponentActivity() {
     private var moreSyncOptions by mutableStateOf(false)
     private var resumeMode by mutableStateOf<String?>(null)
     private var syncProgress by mutableStateOf<Float?>(null)
+    private var networkBytes by mutableStateOf(0L)
     private var lastProgressAt = 0L
     private var lastSessionTouch = 0L
     private var transferStalled = false
@@ -510,8 +511,13 @@ class MainActivity : ComponentActivity() {
                 if (libraryTransfer) {
                     libraryTransfer = false
                     client.retryNotice = null
+                    client.traffic = null
                     syncProgress = null
-                    if (cancelLibraryTransfer) {
+                    if (cancelLibraryTransfer && result.isSuccess) {
+                        cancelLibraryTransfer = false
+                        driveClient = client.freshConnection()
+                    }
+                    if (cancelLibraryTransfer && result.isFailure) {
                         cancelLibraryTransfer = false
                         driveClient = client.freshConnection()
                         repaired?.let(::applyLibrary)
@@ -705,6 +711,23 @@ class MainActivity : ComponentActivity() {
         syncProgress = null
         lastProgressAt = SystemClock.elapsedRealtime()
         status = "Checking the backup for this vault…"
+        networkBytes = 0L
+        val epochAtStart = epoch.get()
+        val traffic = java.util.concurrent.atomic.AtomicLong()
+        val lastReport = java.util.concurrent.atomic.AtomicLong()
+        driveClient?.traffic = { count ->
+            val bytes = traffic.addAndGet(count.toLong())
+            val now = SystemClock.elapsedRealtime()
+            val previous = lastReport.get()
+            if (now - previous >= 300L && lastReport.compareAndSet(previous, now)) {
+                runOnUiThread {
+                    if (libraryTransfer && epochAtStart == epoch.get() && !cancelLibraryTransfer) {
+                        networkBytes = bytes
+                        lastProgressAt = now
+                    }
+                }
+            }
+        }
         driveClient?.retryNotice = { message ->
             runOnUiThread { if (libraryTransfer && !cancelLibraryTransfer) status = message }
         }
@@ -718,7 +741,8 @@ class MainActivity : ComponentActivity() {
             driveVaultFolder = preview.folder
             cloudComparison = preview.summary()
             status = if (preview.empty) cloudComparison else "Backup checked. Review the changes below."
-            if (preview.empty && resumeMode != "initial") saveResume(null)
+            if (preview.empty && resumeMode != "initial" &&
+                (resumeMode != "download" || preview.rows.any { it.name.startsWith(preview.prefix) })) saveResume(null)
             if (review && !preview.empty && preview.conflicts == 0) {
                 syncMode = mode
                 syncPreview = preview
@@ -1369,6 +1393,7 @@ class MainActivity : ComponentActivity() {
                 Text("Sync this vault", style = MaterialTheme.typography.titleLarge)
                 if (libraryTransfer) {
                     Text(status, style = MaterialTheme.typography.titleMedium)
+                    if (networkBytes > 0) Text("Transferred " + android.text.format.Formatter.formatFileSize(this@MainActivity, networkBytes))
                     val fraction = syncProgress
                     if (fraction == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                     else LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
@@ -1377,12 +1402,18 @@ class MainActivity : ComponentActivity() {
                     }
                 } else {
                     Text(cloudComparison)
-                    if (first) Text("Bring this vault’s photos, albums and order to this device. Nothing will be uploaded.")
+                    if (first) {
+                        Text("Bring this vault’s photos, albums and order to this device. Nothing will be uploaded.")
+                        if (driveBackups.isNotEmpty() && driveBackups.all { it.size > 0 }) {
+                            val size = android.text.format.Formatter.formatFileSize(this@MainActivity, driveBackups.sumOf { it.size })
+                            Text("On Drive · " + driveBackups.size + " photo backups · " + size)
+                        }
+                    }
                     else if (resumeMode != null) Text("Slate will check what’s left and keep completed work.")
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(enabled = driveReady && !busy, onClick = {
                             when {
-                                first -> runSmartSync("download")
+                                first || (resumeMode == "download" && library.photos.isEmpty() && library.trash.isEmpty()) -> runSmartSync("download")
                                 resumeMode != null -> previewSmartSync(resumeMode ?: "sync")
                                 else -> previewSmartSync("sync")
                             }
@@ -1550,7 +1581,7 @@ class MainActivity : ComponentActivity() {
         driveOperation({ client, token ->
             val descriptors = try { client.records("slate-device-").take(8).map { client.record(it, 1024) }.filter { it.size == 32 } } catch (error: Throwable) { credential.fill(0); throw error }
             if (descriptors.isEmpty()) credential.fill(0)
-            check(descriptors.isNotEmpty()) { "Open Slate on Windows, unlock a vault, and open Google Drive first. Then try again." }
+            check(descriptors.isNotEmpty()) { "Open Slate on Windows, unlock a vault, and open Cloud & Vaults first. Then try again." }
             val raw = try { driveVaultCall(token) { native(61, pass = credential, name = descriptors.joinToString("\n") { bytes -> bytes.joinToString("") { "%02x".format(it) } }) } } finally { credential.fill(0) }
             val requests = raw.toString(Charsets.UTF_8).lineSequence().filter(String::isNotBlank).map { row ->
                 val parts = row.split(' ')
@@ -1562,7 +1593,7 @@ class MainActivity : ComponentActivity() {
         }, failed = { credential.fill(0); vaultWizard = "pin" }) { requests ->
             vaultApprovalRequests = requests; vaultWizard = "waiting"; nextVaultApprovalPoll = 0
             approvalDeadline = SystemClock.elapsedRealtime() + 300_000L
-            status = "Approve the matching code in Google Drive on Windows. The first download starts automatically."
+            status = "Approve the matching code in Cloud & Vaults on Windows."
         }
     }
     private fun pollVaultApproval() {
@@ -2100,7 +2131,10 @@ class MainActivity : ComponentActivity() {
         Surface(
             (if (galleryListView) Modifier.fillMaxWidth().height(64.dp) else Modifier.aspectRatio(1f)).clip(RoundedCornerShape(12.dp))
                 .then(if (draggedPhotoId == id) Modifier.border(3.dp,MaterialTheme.colorScheme.primary,RoundedCornerShape(12.dp)) else Modifier)
-                .combinedClickable(enabled = !busy && !manualOrder, onClick = onClick, onLongClick = onLongClick),
+                // Let the grid own the entire long press when placing photos.
+                .then(if (manualOrder) Modifier else Modifier.combinedClickable(
+                    enabled = !busy, onClick = onClick, onLongClick = onLongClick,
+                )),
             color = MaterialTheme.colorScheme.surfaceContainer,
         ) {
             Box(Modifier.fillMaxSize()) {

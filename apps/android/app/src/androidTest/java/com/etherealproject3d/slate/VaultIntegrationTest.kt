@@ -14,6 +14,16 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class VaultIntegrationTest {
     @Test fun pinCreationAndPassphraseRecovery() {
+        val accepted = mutableListOf<Int>()
+        readBatches((0..10).toList(), 4, {}, { item ->
+            if (item == 4) error("simulated offline file")
+            byteArrayOf(item.toByte())
+        }) { item, data ->
+            if (item == 4) assertTrue(data.isFailure)
+            else assertArrayEquals(byteArrayOf(item.toByte()), data.getOrThrow())
+            accepted.add(item)
+        }
+        assertEquals((0..10).toList(), accepted)
         val orderIds = listOf("a", "b", "c", "d", "e")
         val cells = orderIds.indices.map { GalleryCell(it, it % 3 * 110, it / 3 * 110, 100, 100) }
         fun drop(x: Float, y: Float) = requireNotNull(galleryDrop(cells, x, y, list = false, rtl = false))
@@ -186,8 +196,14 @@ class VaultIntegrationTest {
             val migrated = call(fresh, 4).toString(Charsets.UTF_8).lines().single { it != backedUpId }
             assertNotEquals(id, migrated)
             assertArrayEquals(pixels, call(fresh, 5, name = migrated))
+            val journal = call(fresh, 34)
+            assertTrue(journal.isNotEmpty())
+            val catalog = call(fresh, 96, data = journal)
+            assertTrue(catalog.size > 12)
             val secondaryPin = "4628".toByteArray()
             call(fresh, CoreBridge.CREATE_ADDITIONAL_PIN, secondaryPin, freshDevice).fill(0)
+            assertEquals(0, call(fresh, 97, data = catalog).size)
+            assertEquals(0, call(fresh, 98).size)
             val privateId = call(fresh, 3, data = pixels, name = "private.jpg").toString(Charsets.UTF_8)
             call(fresh, 6)
             call(fresh, CoreBridge.UNLOCK, pin, freshDevice)

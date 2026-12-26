@@ -69,8 +69,8 @@ struct SyncJob {
 #[derive(Clone, Copy)]
 pub(super) enum Transfer {
     Upload,
-    Download,
     Preview,
+    Status,
     Sync,
     UploadOnly,
     DownloadOnly,
@@ -82,6 +82,17 @@ impl Drop for SyncJob {
     }
 }
 
+// Wake the UI immediately for core operations instead of paying a timer
+// interval for every journal record. Only the owning worker posts messages.
+thread_local! { static SYNC_WINDOW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+fn wake_sync() {
+    let window = SYNC_WINDOW.get();
+    if window != 0 {
+        unsafe {
+            PostMessageW(window as HWND, SYNC_READY, 0, 0);
+        }
+    }
+}
 pub(super) fn ask(
     send: &mpsc::Sender<SyncCall>,
     canceled: &AtomicBool,
@@ -100,6 +111,7 @@ pub(super) fn ask(
         reply,
     })
     .map_err(|_| "Sync canceled.")?;
+    wake_sync();
     loop {
         if canceled.load(Ordering::Relaxed) {
             return Err("Sync canceled.");
@@ -127,7 +139,9 @@ pub(super) fn progress(
         bytes: vec![],
         reply,
     })
-    .map_err(|_| "Transfer canceled.")
+    .map_err(|_| "Transfer canceled.")?;
+    wake_sync();
+    Ok(())
 }
 
 fn lines(raw: Vec<u8>) -> CloudResult<Vec<String>> {
@@ -148,10 +162,9 @@ fn transfer(
     parent: String,
     prepared: Option<Vec<u8>>,
 ) -> CloudResult<Vec<u8>> {
-    if !matches!(direction, Transfer::Upload | Transfer::Download) {
+    if !matches!(direction, Transfer::Upload) {
         return super::smart_sync::transfer(root, send, canceled, direction, parent, prepared);
     }
-    let upload = matches!(direction, Transfer::Upload);
     progress(send, canceled, "Connecting to Google Drive…".into())?;
     let mut drive =
         drive::SavedDrive::connect(root)?.ok_or("Connect Google Drive before syncing.")?;
@@ -172,7 +185,6 @@ fn transfer(
     let namespace = String::from_utf8(ask(send, canceled, 47, "", vec![])?)
         .map_err(|_| "Invalid vault folder.")?;
     progress(send, canceled, "Reading the existing backup folder…".into())?;
-    let legacy = drive.records("", false)?;
     progress(
         send,
         canceled,
@@ -184,8 +196,10 @@ fn transfer(
         .iter()
         .any(|file| file.name == "slate-migration-v1")
     {
+        let legacy = drive.parent_records("")?;
+        let relevant = legacy.iter().any(|file| file.name.starts_with(&prefix));
         let total = legacy.len();
-        for (index, file) in legacy.into_iter().enumerate() {
+        for (index, file) in legacy.into_iter().filter(|_| relevant).enumerate() {
             progress(
                 send,
                 canceled,
@@ -223,7 +237,7 @@ fn transfer(
         .into_iter()
         .map(|file| (file.name[prefix.len()..].to_owned(), file))
         .collect();
-    if upload {
+    {
         for (index, id) in local
             .iter()
             .filter(|id| !remote.contains_key(*id))
@@ -244,39 +258,7 @@ fn transfer(
             }
         }
     }
-    if !upload {
-        for (index, (id, record)) in remote
-            .iter()
-            .filter(|(id, _)| !local.contains(*id))
-            .enumerate()
-        {
-            progress(
-                send,
-                canceled,
-                format!(
-                    "Downloading library changes: {} of {}…",
-                    index + 1,
-                    remote.len()
-                ),
-            )?;
-            if !local.contains(id) {
-                let blob = drive.record(record, 1024)?;
-                if ask(send, canceled, 36, "", blob)? != id.as_bytes() {
-                    return Err("Sync record ID did not match.");
-                }
-            }
-        }
-    }
-    if !upload {
-        ask(send, canceled, 44, "", vec![])?;
-    }
-    let wanted = lines(ask(
-        send,
-        canceled,
-        if upload { 78 } else { 37 },
-        "",
-        vec![],
-    )?)?;
+    let wanted = lines(ask(send, canceled, 78, "", vec![])?)?;
     let existing: HashSet<_> = lines(ask(send, canceled, 40, "", vec![])?)?
         .into_iter()
         .collect();
@@ -294,15 +276,11 @@ fn transfer(
     let wanted: Vec<_> = wanted
         .into_iter()
         .filter(|id| {
-            if upload {
-                photos.get(id).is_none_or(|files| {
-                    files.len() != 1
-                        || checksums.get(id).and_then(|v| v.as_str())
-                            != Some(files[0].md5_checksum.as_str())
-                })
-            } else {
-                !existing.contains(id)
-            }
+            photos.get(id).is_none_or(|files| {
+                files.len() != 1
+                    || checksums.get(id).and_then(|v| v.as_str())
+                        != Some(files[0].md5_checksum.as_str())
+            })
         })
         .collect();
     let total = wanted.len();
@@ -310,34 +288,19 @@ fn transfer(
         progress(
             send,
             canceled,
-            format!(
-                "{} photo {} of {total}…",
-                if upload {
-                    "Uploading/checking"
-                } else {
-                    "Downloading/checking"
-                },
-                index + 1
-            ),
+            format!("Uploading photo {} of {total}…", index + 1),
         )?;
-        if upload && existing.contains(&id) {
+        if existing.contains(&id) {
             let blob = ask(send, canceled, 38, &id, vec![])?;
             drive.put_record(&format!("{id}.vobj"), &blob, false)?;
-        } else if !upload
-            && !existing.contains(&id)
-            && let Some(files) = photos.get(&id)
-        {
-            if files.len() != 1 {
-                return Err(
-                    "Drive contains duplicate photo backups. Review the folder before syncing.",
-                );
-            }
-            let blob = drive.record(&files[0], slate_core::MAX_ENVELOPE)?;
-            ask(send, canceled, 41, &id, blob)?;
         }
     }
-    if !upload {
-        ask(send, canceled, 39, "", vec![])?;
+    {
+        let mut known: Vec<_> = local.into_iter().collect();
+        known.extend(remote.into_keys());
+        known.sort_unstable();
+        known.dedup();
+        smart_sync::publish_catalog(&drive, send, canceled, known);
     }
     if let Some((name, _)) = approval {
         drive.put_record(
@@ -368,6 +331,7 @@ impl App {
     }
     pub(super) fn refresh_vault_identity(&mut self) {
         self.shared.namespace = self.store.cloud_namespace().ok();
+        self.shared.retry = self.interrupted_transfer().is_some();
         self.shared.label = self
             .store
             .vault
@@ -463,7 +427,7 @@ impl App {
             }
             57 => self.confirm_shared()?,
             58 => {
-                self.start_shared_transfer(Transfer::Download);
+                self.start_shared_transfer(Transfer::DownloadOnly);
             }
             59 => {
                 self.cancel_shared();
@@ -644,7 +608,7 @@ impl App {
             }
             if let Ok(result) = job.done.try_recv() {
                 let direction = job.direction;
-                if !matches!(direction, Transfer::Upload | Transfer::Download) {
+                if !matches!(direction, Transfer::Upload) {
                     self.shared.sync = None;
                     self.complete_smart_sync(result, direction);
                     return;
@@ -657,14 +621,7 @@ impl App {
                         .unwrap_or_default()
                         .as_secs();
                     let _ = fs::write(
-                        self.root.join(format!(
-                            "backup-{namespace}-{}",
-                            if matches!(direction, Transfer::Upload) {
-                                "upload"
-                            } else {
-                                "download"
-                            }
-                        )),
+                        self.root.join(format!("backup-{namespace}-upload")),
                         seconds.to_string(),
                     );
                 }
@@ -682,7 +639,6 @@ impl App {
                         }
                         match direction {
                             Transfer::Upload => "Library backup uploaded.",
-                            Transfer::Download => "Library synced from backup.",
                             _ => "Sync finished.",
                         }
                         .to_owned()
@@ -828,8 +784,26 @@ impl App {
         self.refresh_vault_identity();
         let root = self.root.clone();
         let parent = self.vault_ui.parent.clone();
-        let prepared = self.shared.prepared.clone();
+        let prepared = self.shared.prepared.take();
+        let window = self.window as usize;
+        if !matches!(direction, Transfer::Upload) {
+            if let Some(path) = self.transfer_marker() {
+                let mode = match direction {
+                    Transfer::UploadOnly => Some("upload"),
+                    Transfer::DownloadOnly => Some("download"),
+                    Transfer::Sync => Some("sync"),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    let _ = fs::write(path, mode);
+                }
+            }
+            if self.flow.screen != Screen::Drive {
+                self.page(Screen::Drive, "Preparing transfer…");
+            }
+        }
         thread::spawn(move || {
+            SYNC_WINDOW.set(window);
             let _ = send.send(transfer(
                 &root, &calls, &cancel, direction, approval, parent, prepared,
             ));
@@ -850,7 +824,6 @@ impl App {
             self.status,
             match direction {
                 Transfer::Upload => "Uploading library backup…",
-                Transfer::Download => "Syncing from backup…",
                 _ => "Checking changes…",
             },
         );

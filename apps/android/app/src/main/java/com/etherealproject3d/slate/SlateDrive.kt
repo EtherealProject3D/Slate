@@ -19,7 +19,7 @@ private val objectId = Regex("[a-f0-9]{32}")
 
 internal data class DriveAccount(val id: String, val label: String)
 internal data class DriveFolder(val id: String, val name: String)
-internal data class DriveBackup(val fileId: String, val photoId: String, val checksum: String)
+internal data class DriveBackup(val fileId: String, val photoId: String, val checksum: String, val size: Long = 0)
 internal data class DriveDestination(val account: DriveAccount, val folder: DriveFolder)
 internal data class DriveRecord(val fileId: String, val name: String, val checksum: String)
 
@@ -27,6 +27,7 @@ internal class SlateDrive(private val token: String) {
     @Volatile private var cancelled = false
     // A bounded set of readers may be fetching records or photos concurrently.
     private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<HttpURLConnection>()
+    @Volatile var traffic: ((Int) -> Unit)? = null
     @Volatile var retryNotice: ((String) -> Unit)? = null
 
     fun cancel() {
@@ -88,7 +89,7 @@ internal class SlateDrive(private val token: String) {
 
     fun backups(folder: DriveFolder): List<DriveBackup> {
         require(driveId.matches(folder.id))
-        return list("trashed = false and '${folder.id}' in parents", "id,name,md5Checksum,appProperties")
+        return list("trashed = false and '${folder.id}' in parents", "id,name,md5Checksum,appProperties,size")
             .mapNotNull { file ->
                 val fileId = file.optString("id")
                 val name = file.optString("name")
@@ -96,7 +97,7 @@ internal class SlateDrive(private val token: String) {
                     ?: name.removeSuffix(".vobj").takeIf { name.endsWith(".vobj") }
                 val checksum = file.optString("md5Checksum")
                 if (photoId != null && objectId.matches(photoId) && driveId.matches(fileId) && objectId.matches(checksum)) {
-                    DriveBackup(fileId, photoId, checksum)
+                    DriveBackup(fileId, photoId, checksum, file.optLong("size", 0L))
                 } else null
             }
     }
@@ -119,7 +120,9 @@ internal class SlateDrive(private val token: String) {
             it.write(head)
             for (start in ciphertext.indices step 65_536) {
                 check(!cancelled)
-                it.write(ciphertext, start, minOf(65_536, ciphertext.size - start))
+                val count = minOf(65_536, ciphertext.size - start)
+                it.write(ciphertext, start, count)
+                traffic?.invoke(count)
             }
             it.write(tail)
         }.toString(Charsets.UTF_8))
@@ -295,6 +298,7 @@ internal class SlateDrive(private val token: String) {
                         val count = input.read(bytes, offset, minOf(65_536, bytes.size - offset))
                         if (count < 0) throw java.io.EOFException("Incomplete Drive response.")
                         offset += count
+                        traffic?.invoke(count)
                     }
                     check(input.read() == -1) { "Unexpected Drive file length." }
                     return@use bytes
@@ -307,6 +311,7 @@ internal class SlateDrive(private val token: String) {
                     if (read < 0) break
                     check(output.size() + read <= limit) { "Google Drive response exceeded Slate’s size limit." }
                     output.write(buffer, 0, read)
+                    traffic?.invoke(read)
                 }
                 output.toByteArray()
             }

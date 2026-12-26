@@ -311,7 +311,7 @@ impl App {
                         Screen::Drive,
                         "Windows backup is ready. Downloading photos…",
                     );
-                    self.start_shared_transfer(shared::Transfer::Download);
+                    self.start_shared_transfer(shared::Transfer::DownloadOnly);
                 }
                 Ok(Event::Approvals(approvals)) => {
                     for (selector, packet) in approvals {

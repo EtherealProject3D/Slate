@@ -35,6 +35,7 @@ mod shared;
 mod smart_sync;
 mod theme;
 mod thumbnails;
+mod updates;
 mod vault_ui;
 
 use onboarding::{Flow, Screen};
@@ -42,6 +43,7 @@ use onboarding::{Flow, Screen};
 static MUST_LOCK: AtomicBool = AtomicBool::new(false);
 const NAVIGATION_KEY: u32 = WM_APP + 1;
 const IMAGE_READY: u32 = WM_APP + 2;
+const SYNC_READY: u32 = WM_APP + 3;
 struct App {
     store: LocalVault,
     root: PathBuf,
@@ -61,6 +63,7 @@ struct App {
     last_activity: Instant,
     pending_removal_count: usize,
     shared: shared::Shared,
+    updates: updates::Updates,
     vault_ui: vault_ui::VaultUi,
 }
 fn wide(s: &str) -> Zeroizing<Vec<u16>> {
@@ -144,6 +147,10 @@ impl App {
                     || matches!(
                         screen,
                         Screen::Settings
+                            | Screen::Updates
+                            | Screen::SyncOptions
+                            | Screen::SyncPreview
+                            | Screen::Drive
                             | Screen::DriveRestore
                             | Screen::DriveManage
                             | Screen::VaultOptions
@@ -179,7 +186,8 @@ impl App {
             84..=89 => self.duplicate_command(id)?,
             90..=91 => self.manage_command(id)?,
             92 => self.open_backup_cleanup()?,
-            93..=99 => self.sync_flow_command(id)?,
+            106..=112 => self.update_command(id),
+            93..=99 | 113 => self.sync_flow_command(id)?,
             101 => self.remove_queued_cloud_backups()?,
             102 | 103 | 105 => self.manage_command(id)?,
             71..=79 => self.vault_ui_command(id)?,
@@ -438,6 +446,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     return 0;
                 }
+                SYNC_READY => {
+                    if app.shared_busy() {
+                        app.poll_shared();
+                    }
+                    return 0;
+                }
                 IMAGE_READY => {
                     app.poll_gallery_images();
                     return 0;
@@ -465,6 +479,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     app.poll_drive_restore();
                     app.poll_managed_backups();
                     app.poll_shared();
+                    app.poll_updates();
                     app.poll_vault_ui();
                     if app.backup.poll() {
                         if app.flow.screen == Screen::Drive {
@@ -811,6 +826,7 @@ pub fn run() {
             was_unlocked: false,
             security,
             shared: shared::Shared::default(),
+            updates: updates::Updates::new(&root),
             vault_ui: vault_ui::VaultUi::default(),
             last_activity: Instant::now(),
             pending_removal_count: 0,

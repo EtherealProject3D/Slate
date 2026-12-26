@@ -23,6 +23,7 @@ pub(super) enum Screen {
     Drive,
     SyncPreview,
     SyncOptions,
+    Updates,
     DriveRestore,
     DriveManage,
     VaultOptions,
@@ -83,7 +84,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 105],
+    buttons: [HWND; 113],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -293,13 +294,21 @@ impl Flow {
             "Download only",
             "More options",
             "Full verification",
-            "Retry failed items",
+            "Resume transfer",
             "Also remove Drive backup",
             "Retry Drive removal",
             "All backups",
             "Not on this device",
             "Reserved",
             "Restore selected",
+            "Slate updates",
+            "Back to settings",
+            "Check for updates",
+            "Download and restart",
+            "Check on startup",
+            "Connect and check",
+            "Disconnect",
+            "Check status",
         ];
         let buttons = std::array::from_fn(|i| {
             control(
@@ -390,6 +399,7 @@ impl App {
             (Screen::Recover, VK_ESCAPE) => Some(9),
             (Screen::Create, VK_ESCAPE) if self.flow.additional_vault => Some(9),
             (Screen::NewAlbum, VK_ESCAPE) => Some(17),
+            (Screen::Updates, VK_ESCAPE) => Some(107),
             (Screen::DriveRestore, VK_ESCAPE) => Some(52),
             (Screen::DriveManage, VK_ESCAPE) => Some(67),
             (
@@ -463,9 +473,9 @@ impl App {
                     Connection::Idle if self.flow.drive_saved => {
                         if self.vault_ui.connected {
                             if self.shared.retry {
-                                &[93, 97, 99, 61, 71, 72, 76, 12]
+                                &[93, 113, 97, 99, 61, 71, 72, 76, 12]
                             } else {
-                                &[93, 97, 61, 71, 72, 76, 12]
+                                &[93, 113, 97, 61, 71, 72, 76, 12]
                             }
                         } else {
                             &[11, 71, 72, 12]
@@ -497,8 +507,11 @@ impl App {
                 Trash => &[],
                 MovePhotos => &[26, 20, 21],
                 Viewer => &[26, 6, 7, 22, 24, 23, 25, 82, 83],
-                Settings if pin => &[40, 41, 42, 53, 54, 55, 58, 4],
-                Settings => &[40, 41, 42, 4],
+                Settings if pin => &[40, 41, 42, 53, 54, 55, 58, 106, 4],
+                Settings => &[40, 41, 42, 106, 4],
+                Updates if !self.updates.connected => &[107, 111],
+                Updates if self.updates.available() => &[107, 108, 109, 110, 112],
+                Updates => &[107, 108, 110, 112],
                 Link => &[54, 55, 56, 57, 58, 59, 14, 4, 60],
             }
         };
@@ -540,10 +553,27 @@ impl App {
             NewAlbum => "New album",
             MovePhotos => "Move photos",
             Viewer => "Photo viewer",
-            Settings => "Security settings",
+            Settings => "Settings",
+            Updates => "Slate updates · 0.8.0",
             Link => "Link devices and sync",
         };
         text(self.title, heading);
+        text(
+            self.flow.buttons[105],
+            if self.updates.available() {
+                "Update available"
+            } else {
+                "Slate updates"
+            },
+        );
+        text(
+            self.flow.buttons[109],
+            if self.updates.auto {
+                "Check on startup · On"
+            } else {
+                "Check on startup · Off"
+            },
+        );
         text(self.flow.buttons[89], "Deleted in Slate");
         text(
             self.flow.buttons[90],
@@ -617,7 +647,7 @@ impl App {
             text(
                 self.flow.buttons[11],
                 if self.shared_busy() {
-                    "Cancel transfer"
+                    "Pause transfer"
                 } else if matches!(self.flow.connection, Connection::Idle) {
                     if self.flow.drive_saved {
                         "Back to albums"
@@ -741,6 +771,7 @@ impl App {
                     | DeviceApprove
                     | SyncPreview
                     | SyncOptions
+                    | Updates
             ) {
                 (
                     layout::rect(24, 24, area.right - 240, 36),
@@ -789,6 +820,9 @@ impl App {
                     || matches!(
                         screen,
                         Settings
+                            | Updates
+                            | SyncPreview
+                            | SyncOptions
                             | DriveRestore
                             | DriveManage
                             | Drive
@@ -820,14 +854,28 @@ impl App {
                 EM_SETLIMITTEXT,
                 if screen == Link && self.receiving_link() {
                     4
-                } else if screen == Link {
+                } else if matches!(screen, Link | Updates) {
                     512
                 } else {
                     120
                 },
                 0,
             );
-            if screen == Link {
+            if screen == Updates {
+                text(self.flow.album_label, "GitHub update token");
+                layout::position(
+                    self.flow.album_label,
+                    layout::rect(24, 166, 420, 24),
+                    std::ptr::null_mut(),
+                    SWP_NOZORDER,
+                );
+                layout::position(
+                    self.flow.album_name,
+                    layout::rect(24, 196, 420, 36),
+                    std::ptr::null_mut(),
+                    SWP_NOZORDER,
+                );
+            } else if screen == Link {
                 text(
                     self.flow.album_label,
                     if self.receiving_link() {
@@ -872,7 +920,7 @@ impl App {
             SendMessageW(
                 self.flow.album_name,
                 EM_SETPASSWORDCHAR,
-                if screen == Link && self.receiving_link() {
+                if screen == Updates || (screen == Link && self.receiving_link()) {
                     0x25cf
                 } else {
                     0
@@ -900,8 +948,16 @@ impl App {
                 (self.flow.confirmation, confirm),
                 (self.flow.recovery_label, recovery),
                 (self.flow.recovery, recovery),
-                (self.flow.album_label, matches!(screen, NewAlbum | Link)),
-                (self.flow.album_name, matches!(screen, NewAlbum | Link)),
+                (
+                    self.flow.album_label,
+                    matches!(screen, NewAlbum | Link)
+                        || screen == Updates && !self.updates.connected,
+                ),
+                (
+                    self.flow.album_name,
+                    matches!(screen, NewAlbum | Link)
+                        || screen == Updates && !self.updates.connected,
+                ),
                 (self.flow.restore_list, screen == DriveRestore),
             ] {
                 ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
@@ -936,6 +992,7 @@ impl App {
             for (position, id) in controls().filter(|id| visible(*id)).enumerate() {
                 let button = self.flow.buttons[id - 1];
                 let enabled = self.shared_control_enabled(id)
+                    && (!matches!(id, 108..=112) || !self.updates.busy())
                     && self.vault_ui_enabled(id)
                     && self.duplicate_action_enabled(id)
                     && self.manage_enabled(id)
@@ -974,7 +1031,7 @@ impl App {
             }
             if credential {
                 SetFocus(self.flow.pass);
-            } else if screen == NewAlbum {
+            } else if screen == NewAlbum || (screen == Updates && !self.updates.connected) {
                 SetFocus(self.flow.album_name);
             } else if !keep_focus {
                 if let Some(button) = first_enabled {
@@ -1009,6 +1066,7 @@ impl App {
                 | Screen::DeviceApprove
                 | Screen::SyncPreview
                 | Screen::SyncOptions
+                | Screen::Updates
         ) {
             theme::paint_background(dc, dirty, None);
         } else if screen == Screen::DriveManage {
@@ -1317,7 +1375,7 @@ impl App {
         let saved = drive::saved_destination(&self.root);
         self.flow.drive_saved = matches!(saved, Ok(Some(_)));
         let message: String = match saved {
-            Ok(Some(_)) => "Sync now previews uploads and downloads. Browse cloud backups to inspect, restore, or remove copies. Vault management is separate.".into(),
+            Ok(Some(_)) => "Sync now reviews changes before you apply them. Use More options for one-way transfers. Browse backups to recover or remove copies.".into(),
             Ok(None) => {
                 "Choose a Google account and a destination for encrypted copies of your photos."
                     .into()
@@ -1521,7 +1579,8 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             71 => rect(54, 244, 212, 38),
             72 => rect(278, 244, 212, 38),
             93 => rect(54, 354, 212, 38),
-            97 => rect(278, 354, 170, 38),
+            113 => rect(278, 354, 158, 38),
+            97 => rect(448, 354, 162, 38),
             43 => rect(54, 354, 190, 38),
             58 => rect(256, 354, 190, 38),
             61 => rect(54, 398, 248, 38),
@@ -1575,9 +1634,21 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             _ => RECT::default(),
         };
     }
+    if screen == Screen::Updates {
+        return match id {
+            107 => rect(area.right - 214, 24, 190, 38),
+            108 => rect(24, 180, 220, 40),
+            109 => rect(258, 180, 230, 40),
+            110 => rect(24, 236, 240, 40),
+            111 => rect(24, 252, 220, 40),
+            112 => rect(24, 300, 184, 40),
+            _ => RECT::default(),
+        };
+    }
     if screen == Screen::Settings {
         let panel = preferences_panel(area, screen);
         return match id {
+            106 => rect(panel.left + 168, area.bottom - 62, 210, 42),
             40 => rect(area.right - 186, 23, 154, 38),
             41 => rect(panel.right - 176, panel.top + 68, 154, 38),
             42 => rect(panel.right - 176, panel.top + 139, 154, 38),

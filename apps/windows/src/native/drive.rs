@@ -1074,8 +1074,18 @@ impl SavedDrive {
     }
 
     pub(super) fn scope(&mut self, namespace: &str) -> DriveResult<()> {
+        self.open_scope(namespace, true).map(|_| ())
+    }
+
+    /// A missing vault folder is a normal result when reading legacy backups.
+    /// Never substitute the shared parent as the vault's private inventory.
+    pub(super) fn find_scope(&mut self, namespace: &str) -> DriveResult<bool> {
+        self.open_scope(namespace, false)
+    }
+
+    fn open_scope(&mut self, namespace: &str, create: bool) -> DriveResult<bool> {
         if self.scope_namespace.as_deref() == Some(namespace) {
-            return Ok(());
+            return Ok(true);
         }
         if namespace.len() != 64 || !namespace.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(REQUEST_FAILED);
@@ -1089,6 +1099,8 @@ impl SavedDrive {
         }
         let folder = if let Some(folder) = found.files.into_iter().next() {
             folder
+        } else if !create {
+            return Ok(false);
         } else {
             decode(self.session.agent.post(format!("{DRIVE}/files"))
                 .header("Authorization", format!("Bearer {}", self.session.token.access_token))
@@ -1100,17 +1112,17 @@ impl SavedDrive {
         }
         self.folder_id = folder.id;
         self.scope_namespace = Some(namespace.into());
-        Ok(())
+        Ok(true)
     }
 
-    pub(super) fn parent_records(&self) -> DriveResult<Vec<SyncFile>> {
+    pub(super) fn parent_records(&self, prefix: &str) -> DriveResult<Vec<SyncFile>> {
         Self {
             session: self.session.clone(),
             folder_id: self.base_folder_id.clone(),
             base_folder_id: self.base_folder_id.clone(),
             scope_namespace: None,
         }
-        .records("", false)
+        .records(prefix, false)
     }
     pub(super) fn records(&self, prefix: &str, root: bool) -> DriveResult<Vec<SyncFile>> {
         if !prefix

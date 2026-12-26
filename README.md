@@ -1,7 +1,27 @@
 # Slate
 
 Private Windows and Android photo vault. Product name **Slate**, private repository
-**EtherealProject3D/Slate**. Development milestone: Stage 2 local encrypted photos.
+**EtherealProject3D/Slate**. Current release **0.8.0**.
+
+## Slate 0.8.0 for Windows and Android
+
+Install both files from [the private release](https://github.com/EtherealProject3D/Slate/releases/tag/v0.8.0). Install the signed Android APK over the existing app. Keep the existing installation and app data. Windows uses a portable executable.
+
+### Moving photos between devices
+
+1. Unlock one vault on the source device. Open **Cloud & Vaults → Sync now**, review the counts and choose **Start sync**. Use **More options → Upload only** to send changes in one direction.
+2. Unlock the matching vault on the other device. On a newly linked or empty tablet use **Download vault**. On a device that already has photos, use **Sync now** to review both directions, or **More options → Download only**. **Check status** compares the two libraries without transferring photos.
+3. Let Slate stay open and unlocked. If interrupted, reopen that vault and choose Resume. A fresh comparison skips completed photos. An interrupted file can restart from its beginning. Repeat separately for the second vault.
+
+Sync is manual. Bulk photo recovery and cloud deletion remain separate under **Browse cloud backups**. The first upload can add an encrypted catalog of existing library records to speed up first downloads. Earlier backups still work. Each incoming record is authenticated for the unlocked vault. If the catalog is missing or invalid, Slate reads individual records. Android keeps encrypted previews on disk and a bounded set of decoded images in memory.
+
+### Optional private updates
+
+Open **Settings → Slate updates** on Windows or the version card in **Settings** on Android. Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) for just **EtherealProject3D/Slate** with **Contents** set to **Read-only**. Enter it in Slate on that device. Use a separate expiring token per device. Access is stored using Windows DPAPI or Android Keystore. **Disconnect** removes the saved access. Revoke a lost device's token on GitHub.
+
+Check manually or enable **Check on startup**. Installation always requires your action. Both clients verify the signature on the release details and the package size and SHA-256 before installation. Windows keeps the previous executable alongside Slate. Android uses the system installer and may ask you to allow installation from Slate. A GitHub token is optional for photo backup, Drive sync and manual release downloads through a signed-in browser.
+
+For maintainers, sign the APK using the existing tablet identity, place both versioned packages in a clean release folder, and run `tools/sign-update.ps1` with Version, AndroidCode, Notes and Folder. Publish both files and the generated JSON and signature together under the matching v-prefixed tag. The Windows user’s private release signing key stays outside this checkout.
 
 ## Implemented
 
@@ -18,8 +38,7 @@ Private Windows and Android photo vault. Product name **Slate**, private reposit
 uploads and shared-vault sync are available in the shared-vault development build.
 Windows and Android can authorize Google Drive. Device pairing and setup are
 described in [the Android guide](apps/android/README.md#link-devices-and-sync-a-vault).
-Video, export, persistent thumbnails, biometric unlock, recovery-kit export
-are not implemented. Keep original photos and independent backups.
+Keep original photos and independent backups.
 
 ## Try the milestone
 
