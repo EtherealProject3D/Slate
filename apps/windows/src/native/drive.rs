@@ -3,9 +3,9 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -296,9 +296,11 @@ fn callback(stream: &mut TcpStream, state: &str) -> Option<DriveResult<Zeroizing
     result
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Token {
     access_token: String,
+    #[serde(default = "token_lifetime")]
+    expires_in: u64,
     #[serde(default)]
     scope: String,
     #[serde(default)]
@@ -319,14 +321,14 @@ struct About {
     user: Account,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Account {
     email_address: String,
     permission_id: String,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct Folder {
     id: String,
     name: String,
@@ -341,8 +343,86 @@ struct Folders {
     incomplete_search: bool,
 }
 
+fn token_lifetime() -> u64 {
+    3600
+}
+struct CachedSession {
+    session: Pending,
+    expires: Instant,
+}
+static CONNECTION_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSession>>> = OnceLock::new();
+fn cached_session(root: &Path, account: &str, folder: &str) -> Option<Pending> {
+    let mut cache = CONNECTION_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()?;
+    let entry = cache.get(root)?;
+    if entry.expires <= Instant::now()
+        || entry.session.user.permission_id != account
+        || entry.session.folder.as_ref().is_none_or(|f| f.id != folder)
+    {
+        cache.remove(root);
+        return None;
+    }
+    Some(entry.session.clone())
+}
+fn cache_session(root: &Path, session: &Pending) {
+    if let Ok(mut cache) = CONNECTION_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        if cache.len() >= 8 {
+            cache.clear();
+        }
+        cache.insert(
+            root.to_owned(),
+            CachedSession {
+                session: session.clone(),
+                expires: Instant::now()
+                    + Duration::from_secs(session.token.expires_in.saturating_sub(60).min(3300)),
+            },
+        );
+    }
+}
+fn clear_connection_cache() {
+    if let Some(cache) = CONNECTION_CACHE.get()
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.clear();
+    }
+}
+
+fn request_error(error: ureq::Error) -> &'static str {
+    if matches!(error, ureq::Error::StatusCode(401)) {
+        clear_connection_cache();
+    }
+    match error {
+        ureq::Error::StatusCode(401) => {
+            "Google Drive access expired. Reconnect Google Drive and try again."
+        }
+        ureq::Error::StatusCode(403) => {
+            "Google Drive denied access. Check the selected account, file permissions, or available storage."
+        }
+        ureq::Error::StatusCode(404) => {
+            "The selected Drive folder or backup is unavailable. Reconnect or refresh the backup list."
+        }
+        ureq::Error::StatusCode(429) => {
+            "Google Drive is limiting requests. Wait a moment and try again."
+        }
+        ureq::Error::StatusCode(400) => {
+            "Google Drive rejected a request (HTTP 400). Please report which Slate action failed."
+        }
+        _ => "Could not reach Google Drive. Check your connection and try again.",
+    }
+}
 fn decode<T: DeserializeOwned>(response: Result<Response<Body>, ureq::Error>) -> DriveResult<T> {
-    let mut response = response.map_err(|_| REQUEST_FAILED)?;
+    decode_limited(response, 64 * 1024)
+}
+fn decode_limited<T: DeserializeOwned>(
+    response: Result<Response<Body>, ureq::Error>,
+    limit: u64,
+) -> DriveResult<T> {
+    let mut response = response.map_err(request_error)?;
     if !response.status().is_success() {
         return Err(REQUEST_FAILED);
     }
@@ -350,11 +430,15 @@ fn decode<T: DeserializeOwned>(response: Result<Response<Body>, ureq::Error>) ->
         response
             .body_mut()
             .with_config()
-            .limit(64 * 1024)
+            .limit(limit)
             .read_to_vec()
-            .map_err(|_| REQUEST_FAILED)?,
+            .map_err(
+                |_| "Google Drive returned incomplete or oversized file details. Try again.",
+            )?,
     );
-    serde_json::from_slice(&bytes).map_err(|_| REQUEST_FAILED)
+    serde_json::from_slice(&bytes).map_err(
+        |_| "Slate could not read the Drive file details. Please report which action failed.",
+    )
 }
 
 fn find_folder(agent: &Agent, token: &Token) -> DriveResult<Option<Folder>> {
@@ -451,13 +535,18 @@ pub(super) fn refresh(root: &Path, client: Client) -> DriveResult<Pending> {
         ("grant_type", "refresh_token"),
         ("refresh_token", &saved.token),
     ]));
-    let token: Token = decode(
-        agent
-            .post(TOKEN)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .send(form.as_str()),
-    )
-    .map_err(|_| "Google authorization expired or was revoked. Reconnect Google Drive.")?;
+    let response = agent
+        .post(TOKEN)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(form.as_str());
+    let response = match response {
+        Err(ureq::Error::StatusCode(400 | 401)) => {
+            return Err("Google authorization expired or was revoked. Sign in to Google again.");
+        }
+        Err(error) => return Err(request_error(error)),
+        Ok(response) => response,
+    };
+    let token: Token = decode(Ok(response))?;
     if token.access_token.is_empty() {
         return Err("Google returned an empty access token. Reconnect Google Drive.");
     }
@@ -480,6 +569,7 @@ pub(super) fn refresh(root: &Path, client: Client) -> DriveResult<Pending> {
     })
 }
 
+#[derive(Clone)]
 pub(super) struct Pending {
     agent: Agent,
     token: Token,
@@ -507,6 +597,7 @@ impl Pending {
         root: &Path,
         objects: &[(String, Vec<u8>)],
     ) -> DriveResult<String> {
+        clear_connection_cache();
         if find_folder(&self.agent, &self.token)? != self.folder {
             return Err("The Drive destination changed. Connect again to review it.");
         }
@@ -772,7 +863,7 @@ type BackupInventory = HashMap<String, BackupStatus>;
 
 struct BackupWorker {
     cancel: Arc<AtomicBool>,
-    reply: mpsc::Receiver<DriveResult<Option<BackupInventory>>>,
+    reply: mpsc::Receiver<DriveResult<Option<(BackupInventory, String)>>>,
 }
 
 impl Drop for BackupWorker {
@@ -784,8 +875,8 @@ impl Drop for BackupWorker {
 #[derive(Default)]
 pub(super) struct BackupCheck {
     inventory: Option<BackupInventory>,
+    comparison: String,
     worker: Option<BackupWorker>,
-    checked_at: Option<Instant>,
 }
 
 impl BackupCheck {
@@ -797,39 +888,48 @@ impl BackupCheck {
             })
     }
 
-    pub(super) fn summary(&self) -> &'static str {
+    pub(super) fn summary(&self) -> &str {
         if self.worker.is_some() {
             "Checking backup status…"
-        } else if self.inventory.is_some() {
-            "Backup status checked"
+        } else if !self.comparison.is_empty() {
+            &self.comparison
         } else {
             "Backup status unverified"
         }
     }
 
-    pub(super) fn poll(&mut self, root: &Path, automatic: bool) -> bool {
+    pub(super) fn poll(&mut self) -> bool {
         if let Some(worker) = &self.worker {
             self.inventory = match worker.reply.try_recv() {
-                Ok(result) => result.ok().flatten(),
+                Ok(Ok(Some((inventory, comparison)))) => {
+                    self.comparison = comparison;
+                    Some(inventory)
+                }
+                Ok(Err(message)) => {
+                    self.comparison = format!("Couldn’t check: {message}");
+                    None
+                }
+                Ok(Ok(None)) => {
+                    self.comparison = "Couldn’t check: connect Google Drive first.".into();
+                    None
+                }
                 Err(mpsc::TryRecvError::Disconnected) => None,
                 Err(mpsc::TryRecvError::Empty) => return false,
             };
             self.worker = None;
-            self.checked_at = Some(Instant::now());
-            return true;
-        }
-        if automatic
-            && self
-                .checked_at
-                .is_none_or(|time| time.elapsed() >= Duration::from_secs(300))
-        {
-            self.start(root);
             return true;
         }
         false
     }
 
-    pub(super) fn start(&mut self, root: &Path) {
+    pub(super) fn start(
+        &mut self,
+        root: &Path,
+        storage: PathBuf,
+        namespace: String,
+        vault: String,
+        local_changes: Vec<String>,
+    ) {
         if self.worker.is_some() {
             return;
         }
@@ -838,16 +938,31 @@ impl BackupCheck {
         let canceled = Arc::clone(&cancel);
         let root = root.to_owned();
         thread::spawn(move || {
-            let _ = send.send(check_backups(&root, &canceled));
+            let _ = send.send(check_backups(
+                &root,
+                &storage,
+                &namespace,
+                &vault,
+                &local_changes,
+                &canceled,
+            ));
         });
         self.worker = Some(BackupWorker { cancel, reply });
     }
 }
 
-fn check_backups(root: &Path, canceled: &AtomicBool) -> DriveResult<Option<BackupInventory>> {
-    let Some(drive) = SavedDrive::connect(root)? else {
+fn check_backups(
+    root: &Path,
+    storage: &Path,
+    namespace: &str,
+    vault: &str,
+    local_changes: &[String],
+    canceled: &AtomicBool,
+) -> DriveResult<Option<(BackupInventory, String)>> {
+    let Some(mut drive) = SavedDrive::connect(root)? else {
         return Ok(None);
     };
+    drive.scope(namespace)?;
     let mut inventory = HashMap::new();
     for remote in drive.list(canceled)? {
         if canceled.load(Ordering::Relaxed) {
@@ -857,25 +972,357 @@ fn check_backups(root: &Path, canceled: &AtomicBool) -> DriveResult<Option<Backu
             inventory
                 .entry(id.to_owned())
                 .and_modify(|status| *status = BackupStatus::Unverified)
-                .or_insert_with(|| backup_status(root, id, remote.md5_checksum.as_deref()));
+                .or_insert_with(|| backup_status(storage, id, remote.md5_checksum.as_deref()));
         }
     }
-    Ok(Some(inventory))
+    let prefix = format!("slate-sync-{vault}-change-");
+    let remote: std::collections::HashSet<_> = drive
+        .records(&prefix, false)?
+        .into_iter()
+        .map(|item| item.name.strip_prefix(&prefix).unwrap_or("").to_owned())
+        .collect();
+    let local: std::collections::HashSet<_> = local_changes.iter().cloned().collect();
+    let uploads = local.difference(&remote).count();
+    let downloads = remote.difference(&local).count();
+    let missing = local_objects(storage)?
+        .into_iter()
+        .filter(|id| inventory.get(id) != Some(&BackupStatus::BackedUp))
+        .count();
+    let comparison = compare_backup_changes(uploads, downloads, missing);
+    Ok(Some((inventory, comparison)))
+}
+
+fn local_objects(storage: &Path) -> DriveResult<Vec<String>> {
+    let mut ids = Vec::new();
+    for directory in [storage.to_owned()] {
+        if !directory.is_dir() {
+            continue;
+        }
+        for item in std::fs::read_dir(directory).map_err(|_| REQUEST_FAILED)? {
+            let item = item.map_err(|_| REQUEST_FAILED)?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            if let Some(id) = name.strip_suffix(".vobj")
+                && valid_object_id(id)
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    Ok(ids)
+}
+
+pub(super) fn compare_backup_changes(uploads: usize, downloads: usize, photos: usize) -> String {
+    let label = match (uploads > 0 || photos > 0, downloads > 0) {
+        (false, false) => "Up to date",
+        (true, false) => "Upload needed",
+        (false, true) => "Download needed",
+        (true, true) => "Changes on both devices",
+    };
+    format!(
+        "{label} · {uploads} local changes · {downloads} cloud changes · {photos} photos need backup"
+    )
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct SyncFile {
+    pub(super) id: String,
+    pub(super) name: String,
+    #[serde(rename = "md5Checksum", default)]
+    pub(super) md5_checksum: String,
+}
+
+fn sync_file_candidate(file: &SyncFile, prefix: &str) -> bool {
+    valid_drive_id(&file.id)
+        && file.name.starts_with(prefix)
+        && file.md5_checksum.len() == 32
+        && file.md5_checksum.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncFiles {
+    files: Vec<SyncFile>,
+    next_page_token: Option<String>,
+    #[serde(default)]
+    incomplete_search: bool,
 }
 
 pub(super) struct SavedDrive {
     session: Pending,
     folder_id: String,
+    base_folder_id: String,
+    scope_namespace: Option<String>,
 }
 
 impl SavedDrive {
+    pub(super) fn check_connection(&self) -> DriveResult<()> {
+        let about: About = decode(
+            self.session
+                .agent
+                .get(format!("{DRIVE}/about"))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .query("fields", "user(emailAddress,permissionId)")
+                .call(),
+        )?;
+        if about.user.permission_id != self.session.user.permission_id {
+            return Err("The Google account changed. Sign in again.");
+        }
+        Ok(())
+    }
+
+    pub(super) fn scope(&mut self, namespace: &str) -> DriveResult<()> {
+        self.open_scope(namespace, true).map(|_| ())
+    }
+
+    /// A missing vault folder is a normal result when reading legacy backups.
+    /// Never substitute the shared parent as the vault's private inventory.
+    pub(super) fn find_scope(&mut self, namespace: &str) -> DriveResult<bool> {
+        self.open_scope(namespace, false)
+    }
+
+    fn open_scope(&mut self, namespace: &str, create: bool) -> DriveResult<bool> {
+        if self.scope_namespace.as_deref() == Some(namespace) {
+            return Ok(true);
+        }
+        if namespace.len() != 64 || !namespace.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(REQUEST_FAILED);
+        }
+        let found: Folders = decode(self.session.agent.get(format!("{DRIVE}/files"))
+            .header("Authorization", format!("Bearer {}", self.session.token.access_token))
+            .query("q", format!("trashed = false and '{}' in parents and mimeType = '{FOLDER_TYPE}' and name = '{namespace}'", self.base_folder_id))
+            .query("fields", "files(id,name),nextPageToken,incompleteSearch").call())?;
+        if found.incomplete_search || found.next_page_token.is_some() || found.files.len() > 1 {
+            return Err("Duplicate vault folders found. Review Drive before continuing.");
+        }
+        let folder = if let Some(folder) = found.files.into_iter().next() {
+            folder
+        } else if !create {
+            return Ok(false);
+        } else {
+            decode(self.session.agent.post(format!("{DRIVE}/files"))
+                .header("Authorization", format!("Bearer {}", self.session.token.access_token))
+                .query("fields", "id,name")
+                .send_json(serde_json::json!({"name":namespace,"mimeType":FOLDER_TYPE,"parents":[self.base_folder_id]})))?
+        };
+        if !valid_drive_id(&folder.id) {
+            return Err(REQUEST_FAILED);
+        }
+        self.folder_id = folder.id;
+        self.scope_namespace = Some(namespace.into());
+        Ok(true)
+    }
+
+    pub(super) fn parent_records(&self, prefix: &str) -> DriveResult<Vec<SyncFile>> {
+        Self {
+            session: self.session.clone(),
+            folder_id: self.base_folder_id.clone(),
+            base_folder_id: self.base_folder_id.clone(),
+            scope_namespace: None,
+        }
+        .records(prefix, false)
+    }
+    pub(super) fn records(&self, prefix: &str, root: bool) -> DriveResult<Vec<SyncFile>> {
+        if !prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || prefix.len() > 200
+        {
+            return Err(REQUEST_FAILED);
+        }
+        let parent = if root { "root" } else { &self.folder_id };
+        let query = if prefix.is_empty() {
+            format!("trashed = false and '{parent}' in parents")
+        } else {
+            format!("trashed = false and '{parent}' in parents and name contains '{prefix}'")
+        };
+        let mut files = Vec::new();
+        let mut page_token = None::<String>;
+        for _ in 0..200 {
+            let mut request = self
+                .session
+                .agent
+                .get(format!("{DRIVE}/files"))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .query("q", &query)
+                .query("pageSize", "1000")
+                .query(
+                    "fields",
+                    "nextPageToken,incompleteSearch,files(id,name,md5Checksum)",
+                );
+            if let Some(token) = &page_token {
+                request = request.query("pageToken", token);
+            }
+            let response: SyncFiles = decode_limited(request.call(), 2 * 1024 * 1024)?;
+            if response.incomplete_search {
+                return Err(REQUEST_FAILED);
+            }
+            files.extend(
+                response
+                    .files
+                    .into_iter()
+                    .filter(|file| sync_file_candidate(file, prefix)),
+            );
+            if files.len() > 100_000 {
+                return Err(REQUEST_FAILED);
+            }
+            match response.next_page_token {
+                Some(next) if page_token.as_ref() != Some(&next) => page_token = Some(next),
+                None => return Ok(files),
+                _ => return Err(REQUEST_FAILED),
+            }
+        }
+        Err(REQUEST_FAILED)
+    }
+
+    pub(super) fn record(&self, file: &SyncFile, limit: usize) -> DriveResult<Vec<u8>> {
+        if !valid_drive_id(&file.id) {
+            return Err(REQUEST_FAILED);
+        }
+        let response = self
+            .session
+            .agent
+            .get(format!("{DRIVE}/files/{}", file.id))
+            .query("alt", "media")
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.session.token.access_token),
+            )
+            .call();
+        let bytes = read_backup(response, &file.md5_checksum)?;
+        if bytes.len() > limit {
+            return Err(REQUEST_FAILED);
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn put_record(&self, name: &str, bytes: &[u8], root: bool) -> DriveResult<()> {
+        if !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || name.len() > 200
+            || bytes.len() > MAX_ENVELOPE
+        {
+            return Err(REQUEST_FAILED);
+        }
+        let existing: Vec<_> = self
+            .records(name, root)?
+            .into_iter()
+            .filter(|file| file.name == name)
+            .collect();
+        let checksum = format!("{:x}", md5::compute(bytes));
+        if !existing.is_empty() {
+            return if existing.iter().all(|file| file.md5_checksum == checksum) {
+                Ok(())
+            } else {
+                Err("Drive has conflicting copies of this sync record.")
+            };
+        }
+        self.put_missing_record(name, bytes, root)
+    }
+    pub(super) fn put_missing_record(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        root: bool,
+    ) -> DriveResult<()> {
+        if name.is_empty()
+            || name.len() > 200
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || bytes.len() > MAX_ENVELOPE
+        {
+            return Err(REQUEST_FAILED);
+        }
+        let checksum = format!("{:x}", md5::compute(bytes));
+        let mut metadata =
+            serde_json::json!({"name": name, "mimeType": "application/octet-stream"});
+        if !root {
+            metadata["parents"] = serde_json::json!([self.folder_id]);
+        }
+        let boundary = format!(
+            "slate{}",
+            hex(&random_secret().map_err(|_| REQUEST_FAILED)?[..16])
+        );
+        let head = format!(
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
+        );
+        let mut body = head.into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let result: SyncFile = decode(
+            self.session
+                .agent
+                .post("https://www.googleapis.com/upload/drive/v3/files")
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .header(
+                    "Content-Type",
+                    format!("multipart/related; boundary={boundary}"),
+                )
+                .query("uploadType", "multipart")
+                .query("fields", "id,name,md5Checksum")
+                .send(body.as_slice()),
+        )?;
+        if result.md5_checksum != checksum {
+            return Err("Drive could not verify the sync record.");
+        }
+        Ok(())
+    }
+
+    pub(super) fn folder_id(&self) -> &str {
+        &self.folder_id
+    }
+
+    pub(super) fn use_folder(&mut self, root: &Path, id: &str) -> DriveResult<()> {
+        if !valid_drive_id(id) {
+            return Err(REQUEST_FAILED);
+        }
+        let folder: Folder = decode(
+            self.session
+                .agent
+                .get(format!("{DRIVE}/files/{id}"))
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .query("fields", "id,name")
+                .call(),
+        )?;
+        let mut destination = saved_destination_record(root)?.ok_or(REQUEST_FAILED)?;
+        destination.folder = folder;
+        destination.save(root)?;
+        self.folder_id = id.to_owned();
+        self.base_folder_id = id.to_owned();
+        self.scope_namespace = None;
+        Ok(())
+    }
+
     pub(super) fn connect(root: &Path) -> DriveResult<Option<Self>> {
         let Some(destination) = saved_destination_record(root)? else {
             return Ok(None);
         };
         let client =
             Client::load_saved(root)?.ok_or("Reconnect Google Drive to access your backups.")?;
-        let session = refresh(root, client)?;
+        let cached = cached_session(
+            root,
+            &destination.account.permission_id,
+            &destination.folder.id,
+        );
+        let fresh = cached.is_none();
+        let session = if let Some(cached) = cached {
+            cached
+        } else {
+            refresh(root, client)?
+        };
         if session.user.permission_id != destination.account.permission_id
             || session
                 .folder
@@ -887,8 +1334,13 @@ impl SavedDrive {
                 "The saved Drive destination changed. Review the connection and try again.",
             );
         }
+        if fresh {
+            cache_session(root, &session);
+        }
         Ok(Some(Self {
             session,
+            base_folder_id: destination.folder.id.clone(),
+            scope_namespace: None,
             folder_id: destination.folder.id,
         }))
     }
@@ -939,6 +1391,46 @@ impl SavedDrive {
         ))
     }
 
+    pub(super) fn trash_backup(&self, backup: &RemoteBackup) -> DriveResult<()> {
+        if backup.folder_id != self.folder_id || !valid_drive_id(&backup.file_id) {
+            return Err("This backup does not belong to the connected folder.");
+        }
+        let url = format!("{DRIVE}/files/{}", backup.file_id);
+        let file: TrashTarget = decode(
+            self.session
+                .agent
+                .get(&url)
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .query(
+                    "fields",
+                    "id,parents,md5Checksum,trashed,capabilities(canTrash)",
+                )
+                .call(),
+        )?;
+        validate_trash_target(&file, backup)?;
+        if file.trashed {
+            return Ok(());
+        }
+        let response: TrashTarget = decode(
+            self.session
+                .agent
+                .patch(&url)
+                .header(
+                    "Authorization",
+                    format!("Bearer {}", self.session.token.access_token),
+                )
+                .query("fields", "id,trashed")
+                .send_json(serde_json::json!({"trashed":true})),
+        )?;
+        if response.id != backup.file_id || !response.trashed {
+            return Err(REQUEST_FAILED);
+        }
+        Ok(())
+    }
+
     pub(super) fn download(&self, backup: &RemoteBackup) -> DriveResult<Vec<u8>> {
         let response = self
             .session
@@ -952,6 +1444,35 @@ impl SavedDrive {
             .call();
         read_backup(response, &backup.checksum)
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TrashTarget {
+    id: String,
+    parents: Vec<String>,
+    md5_checksum: String,
+    trashed: bool,
+    capabilities: TrashCapabilities,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TrashCapabilities {
+    can_trash: bool,
+}
+
+fn validate_trash_target(file: &TrashTarget, backup: &RemoteBackup) -> DriveResult<()> {
+    if file.id != backup.file_id
+        || !file.parents.contains(&backup.folder_id)
+        || file.md5_checksum != backup.checksum
+    {
+        return Err("This backup changed or moved. Refresh Manage backups before deleting.");
+    }
+    if !file.trashed && !file.capabilities.can_trash {
+        return Err("This account cannot move the backup to Drive Trash.");
+    }
+    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1049,6 +1570,75 @@ fn backup_status(root: &Path, id: &str, checksum: Option<&str>) -> BackupStatus 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_comparison_distinguishes_transfer_directions_and_pending_photos() {
+        assert!(compare_backup_changes(0, 0, 0).starts_with("Up to date"));
+        assert!(compare_backup_changes(1, 0, 0).starts_with("Upload needed"));
+        assert!(compare_backup_changes(0, 0, 1).starts_with("Upload needed"));
+        assert!(compare_backup_changes(0, 2, 0).starts_with("Download needed"));
+        assert!(compare_backup_changes(1, 2, 0).starts_with("Changes on both devices"));
+    }
+
+    #[test]
+    fn cached_google_access_is_bound_to_account_folder_and_expiration() {
+        let root = Path::new("synthetic-connection-cache");
+        let mut session = Pending {
+            agent: Agent::new_with_defaults(),
+            token: Token {
+                access_token: "synthetic-token".into(),
+                expires_in: 3600,
+                scope: SCOPE.into(),
+                refresh_token: None,
+            },
+            user: Account {
+                email_address: "fixture@example.test".into(),
+                permission_id: "account-a".into(),
+            },
+            folder: Some(Folder {
+                id: "folder-a".into(),
+                name: FOLDER.into(),
+            }),
+        };
+        cache_session(root, &session);
+        assert!(cached_session(root, "account-a", "folder-a").is_some());
+        assert!(cached_session(root, "account-b", "folder-a").is_none());
+        cache_session(root, &session);
+        assert!(cached_session(root, "account-a", "folder-b").is_none());
+        session.token.expires_in = 0;
+        cache_session(root, &session);
+        assert!(cached_session(root, "account-a", "folder-a").is_none());
+    }
+
+    #[test]
+    fn backup_scan_accepts_subfolders_and_skips_non_binary_items() {
+        let fixture = serde_json::json!({"files":[
+            {"id":"folder-1","name":"opaque-vault-folder"},
+            {"id":"cloud-doc","name":"Notes"},
+            {"id":"photo-1","name":"0123456789abcdef0123456789abcdef.vobj","md5Checksum":"0123456789abcdef0123456789abcdef"}
+        ]});
+        let page: SyncFiles = serde_json::from_value(fixture).unwrap();
+        let files: Vec<_> = page
+            .files
+            .into_iter()
+            .filter(|f| sync_file_candidate(f, ""))
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].id, "photo-1");
+    }
+
+    #[test]
+    fn large_backup_inventory_is_read_with_a_bounded_metadata_limit() {
+        let files: Vec<_> = (0..1000).map(|n| serde_json::json!({"id":format!("photo-{n}"),"name":format!("{n:032x}.vobj"),"md5Checksum":"0123456789abcdef0123456789abcdef"})).collect();
+        let raw = serde_json::to_vec(&serde_json::json!({"files":files})).unwrap();
+        assert!(raw.len() > 64 * 1024);
+        let response = Response::builder()
+            .status(200)
+            .body(Body::builder().data(raw))
+            .unwrap();
+        let page: SyncFiles = decode_limited(Ok(response), 2 * 1024 * 1024).unwrap();
+        assert_eq!(page.files.len(), 1000);
+    }
 
     #[test]
     fn callback_rejects_wrong_state_path_and_duplicates() {
@@ -1190,6 +1780,36 @@ mod tests {
             [missing]
         );
         assert_eq!(candidates[missing].file_id, "drive-file-1");
+    }
+
+    #[test]
+    fn backup_deletion_rejects_changed_moved_or_restricted_targets() {
+        let backup = RemoteBackup {
+            file_id: "photo-file".into(),
+            folder_id: "vault-folder".into(),
+            checksum: "checksum".into(),
+        };
+        let mut file = TrashTarget {
+            id: "photo-file".into(),
+            parents: vec!["vault-folder".into()],
+            md5_checksum: "checksum".into(),
+            capabilities: TrashCapabilities { can_trash: true },
+            ..Default::default()
+        };
+        assert!(validate_trash_target(&file, &backup).is_ok());
+        file.id = "other-file".into();
+        assert!(validate_trash_target(&file, &backup).is_err());
+        file.id = backup.file_id.clone();
+        file.parents.clear();
+        assert!(validate_trash_target(&file, &backup).is_err());
+        file.parents.push(backup.folder_id.clone());
+        file.md5_checksum = "changed".into();
+        assert!(validate_trash_target(&file, &backup).is_err());
+        file.md5_checksum = backup.checksum.clone();
+        file.capabilities.can_trash = false;
+        assert!(validate_trash_target(&file, &backup).is_err());
+        file.trashed = true;
+        assert!(validate_trash_target(&file, &backup).is_ok());
     }
 
     #[test]

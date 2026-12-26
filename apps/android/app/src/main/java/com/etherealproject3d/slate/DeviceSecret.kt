@@ -13,7 +13,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** Keystore protects a random device factor; the passphrase is still required. */
+/** Keystore protects a random device factor used alongside the PIN or passphrase. */
 class DeviceSecret(private val root: File) {
     // These v1 values are required to decrypt the existing device factor.
     private val alias = "com.etherealproject3d.valt.device.v1"
@@ -25,7 +25,11 @@ class DeviceSecret(private val root: File) {
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
             .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-        if (Build.VERSION.SDK_INT >= 28) builder.setUnlockedDeviceRequired(true)
+        // Android 12–14 can reject these keys without a secure screen lock.
+        // Existing keys keep their original policy because they are returned above.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            builder.setUnlockedDeviceRequired(true)
+        }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
             init(builder.build()); generateKey()
         }

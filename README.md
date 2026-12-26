@@ -1,7 +1,27 @@
 # Slate
 
 Private Windows and Android photo vault. Product name **Slate**, private repository
-**EtherealProject3D/Slate**. Development milestone: Stage 2 local encrypted photos.
+**EtherealProject3D/Slate**. Current release **0.8.0**.
+
+## Slate 0.8.0 for Windows and Android
+
+Install both files from [the private release](https://github.com/EtherealProject3D/Slate/releases/tag/v0.8.0). Install the signed Android APK over the existing app. Keep the existing installation and app data. Windows uses a portable executable.
+
+### Moving photos between devices
+
+1. Unlock one vault on the source device. Open **Cloud & Vaults → Sync now**, review the counts and choose **Start sync**. Use **More options → Upload only** to send changes in one direction.
+2. Unlock the matching vault on the other device. On a newly linked or empty tablet use **Download vault**. On a device that already has photos, use **Sync now** to review both directions, or **More options → Download only**. **Check status** compares the two libraries without transferring photos.
+3. Let Slate stay open and unlocked. If interrupted, reopen that vault and choose Resume. A fresh comparison skips completed photos. An interrupted file can restart from its beginning. Repeat separately for the second vault.
+
+Sync is manual. Bulk photo recovery and cloud deletion remain separate under **Browse cloud backups**. The first upload can add an encrypted catalog of existing library records to speed up first downloads. Earlier backups still work. Each incoming record is authenticated for the unlocked vault. If the catalog is missing or invalid, Slate reads individual records. Android keeps encrypted previews on disk and a bounded set of decoded images in memory.
+
+### Optional private updates
+
+Open **Settings → Slate updates** on Windows or the version card in **Settings** on Android. Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) for just **EtherealProject3D/Slate** with **Contents** set to **Read-only**. Enter it in Slate on that device. Use a separate expiring token per device. Access is stored using Windows DPAPI or Android Keystore. **Disconnect** removes the saved access. Revoke a lost device's token on GitHub.
+
+Check manually or enable **Check on startup**. Installation always requires your action. Both clients verify the signature on the release details and the package size and SHA-256 before installation. Windows keeps the previous executable alongside Slate. Android uses the system installer and may ask you to allow installation from Slate. A GitHub token is optional for photo backup, Drive sync and manual release downloads through a signed-in browser.
+
+For maintainers, sign the APK using the existing tablet identity, place both versioned packages in a clean release folder, and run `tools/sign-update.ps1` with Version, AndroidCode, Notes and Folder. Publish both files and the generated JSON and signature together under the matching v-prefixed tag. The Windows user’s private release signing key stays outside this checkout.
 
 ## Implemented
 
@@ -15,10 +35,10 @@ Private Windows and Android photo vault. Product name **Slate**, private reposit
   build/lint and emulator JNI/Keystore integration test in GitHub Actions.
 
 **Development software, not audited or ready for irreplaceable media.** Cloud
-uploads and sync are disabled. Windows can authorize a Google account and save a
-Drive destination.
-Video, export, persistent thumbnails, biometric unlock, recovery-kit export
-and multi-device use are not implemented. Keep original photos and independent backups.
+uploads and shared-vault sync are available in the shared-vault development build.
+Windows and Android can authorize Google Drive. Device pairing and setup are
+described in [the Android guide](apps/android/README.md#link-devices-and-sync-a-vault).
+Keep original photos and independent backups.
 
 ## Try the milestone
 
@@ -32,7 +52,7 @@ Android build/install instructions are in [apps/android/README.md](apps/android/
 3. On Windows, choose **Connect Google Drive** or **Continue locally**.
 4. On Windows, open **All Photos**, **Main Album**, or create an album with
    **New album**. Use **+ Add photos** to select up to 128 JPEG/PNG images
-   in a batch (20 MiB, 8192 pixels per side, and 32 million pixels per image).
+   in a batch (20 MiB, 16,384 pixels per side, and 50 MP per image, including 8192 × 6144).
 5. Click a thumbnail to open the viewer. Press **Left/Right** to browse,
    scroll or press **+/−** to zoom, and drag a zoomed photo to pan.
    **F11** toggles fullscreen. **Esc** exits fullscreen or returns to the gallery.
@@ -102,3 +122,157 @@ release signing and distribution are not configured.
 Debug-only `--smoke-test` uses a fresh temporary vault and permits screenshots of
 synthetic test data. Release builds always use the normal data location and screen
 capture protection; this test flag has no effect there.
+
+
+### Slate 0.5 — library tools
+
+Update **both devices to 0.5** before transferring the new library metadata.
+Existing photos, PINs, app identity, and signing keys stay compatible. The Android
+launcher label is now Slate; its package name remains unchanged for in-place updates.
+
+- The viewer rotates left/right in 90° steps. Rotation is encrypted metadata;
+  original files and original-file exports stay unchanged.
+- Windows: drag photos within All Photos or an album. Android: choose Reorder
+  photos, then long-press and drag. All Photos and album orders are separate.
+- Find duplicates scans locally, labels exact files versus similar-photo
+  candidates, and offers side-by-side review. Trash actions are recoverable;
+  Not duplicates remembers the pair. Unreadable photos are counted and skipped.
+  Each scan shows at most 10,000 candidate pairs; review and rescan large sets.
+- Rotation, order, and ignored pairs are included in manual Upload local changes
+  and Download cloud changes. Separate rotation/order edits merge independently.
+- Cloud & Vaults contains connection, vault management, and backups. Check backup
+  status compares encrypted change-record inventories and reports pending local
+  and cloud changes, plus photos needing backup. It does not transfer photo data.
+  Recover missing photos retrieves individual originals; it does not sync the library.
+
+The selected F5 Blue Slate icon is used on both platforms. Original generated
+artwork and the adaptive foreground are in `assets/`; prompts: a faithful single
+icon rendition of F5 Stone & Silver with desaturated blue slate facets, followed
+by background removal for an adaptive foreground. Both used the built-in image tool.
+
+Deferred: MEGA support and additional slow-connection transfer improvements.
+
+
+### Slate 0.5.1 — manual backup cleanup
+
+In Cloud & Vaults → Manage backups, choose **Clean up backups** to review cloud
+copies of photos recorded in Slate Trash or permanently deleted. The filtered
+view includes previews, counts, individual selection, and Select all. Confirm
+Remove selected backups to move cloud files to Google Drive Trash; local photos
+and library change records are retained. No automatic cloud deletion is enabled.
+The duplicate-review screen offers Review cloud backups after moving a copy to Trash.
+
+Cleanup never infers deletion from a missing local file. It rechecks eligibility
+at confirmation and blocks if a download is incomplete or unknown cloud changes
+need downloading first. Active/restored local photos are protected. Photos in
+Slate Trash are excluded from new uploads so cleanup is not immediately undone;
+restoring one makes it eligible for backup again. Update both devices before use.
+
+
+### Slate 0.6.0 — manual sync and selected cloud removal
+
+Update both Windows and Android. In **Cloud & Vaults**, choose **Sync now** to
+review photo uploads/downloads and library-change counts, then **Start sync**.
+**More options** offers Upload only, Download only, and Full verification.
+Recover missing photos and Manage backups remain separate. Transfers are manual;
+there is no automatic background sync. Failed photo transfers can be retried
+without repeating successful items. A changed cloud inventory requires a new preview.
+
+When permanently deleting selected photos from **Trash**, optionally check
+**Also remove the Google Drive backup**. Only those selected photo copies are
+moved to Google Drive Trash. The selected photos’ permanent-deletion records are
+published first so linked devices can receive the deletion instead of re-uploading
+stale copies. Unrelated local edits are not published by this action. An encrypted local removal queue survives restart
+and offline failures; retry pending removals in Cloud & Vaults. Unselected photos,
+library records, and locally restored active photos are protected. Unknown cloud
+library changes must be downloaded before cloud cleanup can proceed safely.
+
+Transfer preparation reuses an encrypted authenticated journal index and verified
+ciphertext checksums while local file size and modification time match. It lists
+cloud metadata and reads only unseen library records, then transfers needed files.
+The first run (or a changed local file) still authenticates photo ciphertext;
+progress is shown in small batches. **Full verification** bypasses cached hashes
+and authenticates all local photos and each cloud photo. Normal incremental
+checks do not promise detection of silent local corruption that preserves both
+file size and modification time. Immutable cloud record IDs and encrypted photo
+formats remain compatible with earlier builds.
+
+
+### Slate 0.7.0 — one cloud browser and replaceable Main Album
+
+**Update both Windows and Android before syncing this version's album settings.**
+Cloud & Vaults now has **Sync now** for normal transfers and **Browse cloud
+backups** for inspection, recovery, and removal. The browser combines the former
+individual-recovery and cleanup entry points, with **All backups**, **Not on this
+device**, and **Deleted in Slate** filters. Each backup shows its device/deletion
+status. Select individual items or Select all shown, then restore missing photos
+or remove cloud copies after a count-bearing confirmation. Android also offers
+per-photo actions and Remove all shown. Cloud removal moves copies to Google
+Drive Trash and keeps device photos intact; active device photos can be uploaded
+again by a later manual sync. Unknown library changes must be synced before
+recovery or deletion-based cleanup. Recovering a permanently deleted photo makes
+a new encrypted copy so terminal deletion records cannot erase the recovery.
+
+Rotation controls are larger labeled buttons, with separate header space to keep
+them usable on narrow screens. Android uses at least 48 dp touch targets.
+
+To remove Main Album, create another album first. On Windows right-click Main
+Album and choose Remove Main Album; on Android open Main Album and choose Remove
+Main Album. Select a replacement and confirm. Existing Main Album photos,
+including photos in Trash, move to the replacement; new imports default there.
+The replacement default travels with manual library sync and stays private to
+that vault. No photos are deleted. If the replacement is later deleted while
+empty, Main Album becomes available again as a safe fallback.
+
+
+### Windows 0.7.1 — responsive image loading
+
+Windows gallery, album covers, Trash, full-size viewer, cloud previews, import
+validation, and duplicate analysis now decode images in background work. Wheel
+handlers update the viewport and queue only the latest needed images; obsolete
+requests are discarded. A memory-only LRU thumbnail cache (up to 128 entries /
+48 MiB retained cache data) is shared across gallery and album covers, with nearby
+rows prefetched. Large-image decode jobs are serialized to limit peak memory.
+Thumbnail rotation happens after shrinking instead of rotating a full-size
+original first. Album counts and cover choices are computed when the library
+changes, rather than rescanning the library while painting. Grid scrolling avoids
+control re-layout, and gallery paints use a back buffer and dirty-tile clipping.
+
+Full-size viewing opens immediately, reusing an available thumbnail while the
+original loads. Imports and duplicate checks retain progress/cancel behavior.
+Photo read permits are bound to one authenticated object, hold only its data key,
+and are revoked on vault lock, session expiry, replacement, or drop. Cached
+pixels and pending work are cleared when locking; purging removes the photo's
+thumbnail cache entries. No plaintext thumbnail files are created.
+
+Performance regression checks cover latest-viewport coalescing, cache bounds and
+reuse, rotation/Trash separation, skipped canceled work, real background decode,
+and read-permit authentication/revocation. An opt-in generated-photo timing check
+is available with `cargo test -p slate-windows compare_synchronous_decoding_with_coalesced_scroll_scheduling -- --ignored --nocapture`.
+This is a Windows performance update; vault and cloud data formats are unchanged.
+
+
+### Windows 0.7.2 — precise dragging and retained thumbnails
+
+Windows-only update; Android and shared-vault/Drive formats are unchanged.
+Drag either half of a thumbnail (or list row) to choose before/after, with a blue
+insertion marker and a floating preview. Gaps resolve to the nearest insertion
+position. Holding a drag near the gallery top/bottom scrolls through the library;
+Escape cancels without saving. Changes still use the existing manual order sync.
+
+Visible previews load first. After a short idle delay, Slate preloads the remaining
+photos in the unlocked vault, including Trash. Scrolling reprioritizes visible work;
+opening the viewer, importing, or leaving the gallery pauses queued preloading.
+One 320-pixel preview serves grid/list sizes and remains in memory until locking,
+switching vaults, or closing Slate. This replaces the previous 128-entry/48 MiB
+retention limit. Memory use grows with the library (up to 400 KiB per square preview);
+full-resolution viewer frames are still loaded on demand.
+
+Windows stores disposable encrypted previews in each local vault's
+`windows-thumbnails-v1` directory. A separate random cache key is wrapped by that
+vault; it is available only after unlocking. Authenticated previews bind to source
+object header, size, modification time, and rotation. Cache corruption or a changed
+source falls back to the original; no plaintext preview files are written. This
+local cache is excluded from cloud synchronization and permanent deletion removes
+cached rotation variants. First-use generation still reads the originals; later
+launches can load the small encrypted previews instead.

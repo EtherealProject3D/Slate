@@ -1,5 +1,6 @@
 use slate_core::{
     LocalVault, MAX_MEDIA, Result, UnlockKind, VaultError, random_secret, read_bounded,
+    vault_set::VaultSet,
 };
 use std::{
     cell::RefCell,
@@ -23,17 +24,26 @@ use windows_sys::Win32::{
 use zeroize::Zeroizing;
 
 mod drive;
+mod duplicates;
 mod gallery;
 mod layout;
+mod manage;
 mod onboarding;
 mod restore;
 mod security;
+mod shared;
+mod smart_sync;
 mod theme;
+mod thumbnails;
+mod updates;
+mod vault_ui;
 
 use onboarding::{Flow, Screen};
 
 static MUST_LOCK: AtomicBool = AtomicBool::new(false);
 const NAVIGATION_KEY: u32 = WM_APP + 1;
+const IMAGE_READY: u32 = WM_APP + 2;
+const SYNC_READY: u32 = WM_APP + 3;
 struct App {
     store: LocalVault,
     root: PathBuf,
@@ -43,11 +53,18 @@ struct App {
     window: HWND,
     flow: Flow,
     gallery: gallery::Gallery,
+    duplicates: duplicates::Review,
+    gallery_view: gallery::ViewPreferences,
     backup: drive::BackupCheck,
     drive_restore: restore::Restore,
+    managed_backups: manage::Manage,
     was_unlocked: bool,
     security: security::Preferences,
     last_activity: Instant,
+    pending_removal_count: usize,
+    shared: shared::Shared,
+    updates: updates::Updates,
+    vault_ui: vault_ui::VaultUi,
 }
 fn wide(s: &str) -> Zeroizing<Vec<u16>> {
     Zeroizing::new(s.encode_utf16().chain(Some(0)).collect())
@@ -107,13 +124,41 @@ impl App {
         Ok(secret)
     }
     fn lock(&mut self) {
+        let transfer_stopped = self.shared_busy();
         let interrupted = self.cancel_import();
+        self.duplicates = duplicates::Review::default();
         self.lock_pixels();
         self.clear_fields();
         match self.flow.screen {
+            Screen::Drive if transfer_stopped => self.page(
+                Screen::Unlock,
+                "Vault locked. The backup transfer stopped. Unlock to try again.",
+            ),
+            Screen::Link => self.page(
+                if LocalVault::new(&self.root).exists() {
+                    Screen::Unlock
+                } else {
+                    Screen::Create
+                },
+                "Vault locked.",
+            ),
             screen
                 if screen.is_library()
-                    || matches!(screen, Screen::Settings | Screen::DriveRestore) =>
+                    || matches!(
+                        screen,
+                        Screen::Settings
+                            | Screen::Updates
+                            | Screen::SyncOptions
+                            | Screen::SyncPreview
+                            | Screen::Drive
+                            | Screen::DriveRestore
+                            | Screen::DriveManage
+                            | Screen::VaultOptions
+                            | Screen::VaultPin
+                            | Screen::VaultWaiting
+                            | Screen::VaultDelete
+                            | Screen::DeviceApprove
+                    ) =>
             {
                 self.page(
                     Screen::Unlock,
@@ -128,8 +173,38 @@ impl App {
         }
     }
     fn command(&mut self, id: usize, window: HWND) -> Result<()> {
+        if self.cloud_removal_busy() && id != 4 {
+            return Ok(());
+        }
+        if self.shared_busy() && id != 4 && !(id == 12 && self.flow.screen == Screen::Drive) {
+            return Ok(());
+        }
         self.activity();
         match id {
+            80..=81 => self.photo_view_command(id),
+            82..=83 => self.gallery_command(id)?,
+            84..=89 => self.duplicate_command(id)?,
+            90..=91 => self.manage_command(id)?,
+            92 => self.open_backup_cleanup()?,
+            106..=112 => self.update_command(id),
+            93..=99 | 113 => self.sync_flow_command(id)?,
+            101 => self.remove_queued_cloud_backups()?,
+            102 | 103 | 105 => self.manage_command(id)?,
+            71..=79 => self.vault_ui_command(id)?,
+            12 if self.shared_busy() && self.flow.screen == Screen::Drive => {
+                self.cancel_shared();
+                self.store.resume_sync()?;
+                self.drive_page();
+                text(
+                    self.status,
+                    "Transfer stopped. Completed backups are kept. You can retry when ready.",
+                );
+            }
+            61..=70 => self.manage_command(id)?,
+            43 if self.flow.screen == Screen::Drive && self.flow.drive_restore_available() => {
+                self.start_shared_transfer(shared::Transfer::Upload)
+            }
+            54..=60 => self.shared_command(id)?,
             39 if self.flow.screen.is_library() => self.page(Screen::Settings, ""),
             40 if self.flow.screen == Screen::Settings => {
                 self.open_library("Choose an album to see its photos.")?;
@@ -142,10 +217,22 @@ impl App {
                 self.security.lock_on_minimize = !self.security.lock_on_minimize;
                 self.save_security();
             }
+            53 if self.flow.screen == Screen::Settings => self.begin_additional_vault(),
             1..=3 => self.authenticate(id)?,
             28..=38 => self.keypad(id)?,
             4 if self.flow.screen.is_library()
-                || matches!(self.flow.screen, Screen::Settings | Screen::DriveRestore) =>
+                || matches!(
+                    self.flow.screen,
+                    Screen::Settings
+                        | Screen::DriveRestore
+                        | Screen::DriveManage
+                        | Screen::VaultOptions
+                        | Screen::VaultPin
+                        | Screen::VaultWaiting
+                        | Screen::VaultDelete
+                        | Screen::DeviceApprove
+                        | Screen::Link
+                ) =>
             {
                 self.lock()
             }
@@ -171,12 +258,15 @@ impl App {
         }
     }
     fn lock_pixels(&mut self) {
+        self.cancel_shared();
+        self.vault_ui.clear_private();
         self.store.vault.lock();
         self.end_drag();
         self.gallery.leave_fullscreen(self.window);
         self.gallery = gallery::Gallery::default();
         self.backup = drive::BackupCheck::default();
         self.clear_drive_restore();
+        self.clear_managed_backups();
         self.was_unlocked = false;
     }
 
@@ -310,6 +400,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     app.dismiss_context_menu();
                     app.render();
                     app.resize_viewer();
+                    app.resize_managed_backups();
+                    app.resize_photo_grid();
                     unsafe {
                         InvalidateRect(window, std::ptr::null(), 0);
                     }
@@ -354,22 +446,45 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     return 0;
                 }
+                SYNC_READY => {
+                    if app.shared_busy() {
+                        app.poll_shared();
+                    }
+                    return 0;
+                }
+                IMAGE_READY => {
+                    app.poll_gallery_images();
+                    return 0;
+                }
                 WM_TIMER => {
-                    let restore_timed_out = app.flow.screen == Screen::DriveRestore
-                        && app.security.minutes != 0
+                    app.tick_reorder();
+                    app.poll_gallery_images();
+                    let timed_out = app.security.minutes != 0
                         && app.last_activity.elapsed()
                             >= std::time::Duration::from_secs(u64::from(app.security.minutes) * 60);
-                    if app.was_unlocked && (!app.store.vault.is_unlocked() || restore_timed_out) {
+                    if app.was_unlocked && (!app.store.vault.is_unlocked() || timed_out) {
                         app.lock();
                         unsafe {
                             InvalidateRect(window, std::ptr::null(), 1);
                         }
                     }
+                    match app.tick_duplicates() {
+                        Ok(true) => unsafe {
+                            InvalidateRect(window, std::ptr::null(), 1);
+                        },
+                        Err(error) => app.report_error(error, false),
+                        _ => {}
+                    }
                     app.poll_drive();
                     app.poll_drive_restore();
-                    let automatic = app.flow.screen.is_library() && app.was_unlocked;
-                    let App { backup, root, .. } = &mut *app;
-                    if backup.poll(root, automatic) {
+                    app.poll_managed_backups();
+                    app.poll_shared();
+                    app.poll_updates();
+                    app.poll_vault_ui();
+                    if app.backup.poll() {
+                        if app.flow.screen == Screen::Drive {
+                            text(app.status, app.backup.summary());
+                        }
                         unsafe {
                             InvalidateRect(window, std::ptr::null(), 0);
                         }
@@ -416,6 +531,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 }
                 WM_CAPTURECHANGED => app.end_drag(),
                 WM_RBUTTONUP => {
+                    if app.shared_busy() {
+                        return 0;
+                    }
                     app.activity();
                     app.gallery_context_menu(l as i16 as i32, (l >> 16) as i16 as i32);
                     unsafe {
@@ -424,9 +542,31 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     return 0;
                 }
                 WM_LBUTTONUP => {
+                    if app.shared_busy() {
+                        return 0;
+                    }
+                    let (drop_x, drop_y) = (l as i16 as i32, (l >> 16) as i16 as i32);
+                    let reordered = app.finish_reorder(drop_x, drop_y);
                     app.end_drag();
+                    match reordered {
+                        Ok(true) => {
+                            unsafe {
+                                InvalidateRect(window, std::ptr::null(), 1);
+                            }
+                            return 0;
+                        }
+                        Err(error) => {
+                            app.report_error(error, false);
+                            return 0;
+                        }
+                        _ => {}
+                    }
                     let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
-                    let result = if app.gallery.actions_open() {
+                    let result = if app.click_photo_view_slider(x, y) {
+                        Ok(())
+                    } else if app.flow.screen == Screen::DriveManage {
+                        app.click_managed_backup(x, y)
+                    } else if app.gallery.actions_open() {
                         app.activity();
                         app.click_gallery_actions(x, y)
                     } else {
@@ -438,6 +578,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     unsafe {
                         InvalidateRect(window, std::ptr::null(), 1);
                     }
+                    return 0;
+                }
+                WM_MOUSEWHEEL if app.manage_wheel((w >> 16) as i16) => {
+                    app.activity();
                     return 0;
                 }
                 WM_MOUSEWHEEL
@@ -477,7 +621,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     let draw = |target| {
                         let previous = unsafe { SelectObject(target, app.body_font) };
                         app.paint_shell(target, &paint.rcPaint);
-                        app.paint_gallery(target);
+                        app.paint_gallery(target, paint.rcPaint);
+                        app.paint_reorder(target);
                         app.paint_gallery_actions(target);
                         if !previous.is_null() {
                             unsafe {
@@ -485,7 +630,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                             }
                         }
                     };
-                    if app.flow.screen == Screen::Viewer {
+                    if matches!(
+                        app.flow.screen,
+                        Screen::Viewer | Screen::Photos | Screen::Trash | Screen::Albums
+                    ) {
                         theme::paint_frame(dc, paint.rcPaint, draw);
                     } else {
                         draw(dc);
@@ -524,6 +672,7 @@ pub fn run() {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
             lpszClassName: class.as_ptr(),
+            hIcon: LoadIconW(instance, 101usize as *const u16),
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
             ..std::mem::zeroed()
         };
@@ -549,7 +698,24 @@ pub fn run() {
         }
         theme::style_caption(window);
         // Debug-only synthetic vault for UI testing. Screenshots are allowed.
-        let smoke = cfg!(debug_assertions) && std::env::args().any(|a| a == "--smoke-test");
+        let scroll_smoke = cfg!(debug_assertions)
+            && std::env::current_exe()
+                .ok()
+                .and_then(|p| {
+                    p.file_stem()
+                        .map(|s| s.to_string_lossy().eq_ignore_ascii_case("SlateScrollSmoke"))
+                })
+                .unwrap_or(false);
+        let smoke = cfg!(debug_assertions)
+            && (scroll_smoke
+                || std::env::args().any(|a| a == "--smoke-test")
+                || std::env::current_exe()
+                    .ok()
+                    .and_then(|p| {
+                        p.file_stem()
+                            .map(|s| s.to_string_lossy().eq_ignore_ascii_case("SlateSmoke"))
+                    })
+                    .unwrap_or(false));
         let control = |kind: &str,
                        label: &str,
                        style: u32,
@@ -588,14 +754,28 @@ pub fn run() {
         };
         let root = if smoke {
             SetWindowTextW(window, wide("Slate — Synthetic UI test").as_ptr());
-            std::env::temp_dir().join(format!("slate-ui-smoke-{}", std::process::id()))
+            std::env::temp_dir().join(format!(
+                "slate-ui-smoke-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ))
         } else {
             // Keep the existing on-disk vault location across the rename.
             PathBuf::from(local).join("EtherealProject3D").join("Valt")
         };
         let security = security::Preferences::load(&root);
         let store = LocalVault::new(&root);
-        let (kind, message) = match store.unlock_kind() {
+        let initial_kind = if store.unlock_kind().ok().flatten() == Some(UnlockKind::Passphrase) {
+            store.unlock_kind()
+        } else if VaultSet::new(&root).has_pin_vault().unwrap_or(false) {
+            Ok(Some(UnlockKind::Pin))
+        } else {
+            store.unlock_kind()
+        };
+        let (kind, message) = match initial_kind {
             Ok(Some(kind)) => (Some(kind), "Unlock Slate to see your photos."),
             Ok(None) => (None, "Set up your private photo vault."),
             Err(_) => (
@@ -631,19 +811,72 @@ pub fn run() {
         text(status, message);
         let app = Box::new(RefCell::new(App {
             store,
-            root,
+            root: root.clone(),
             status,
             title,
             body_font,
             window,
             flow,
             gallery: gallery::Gallery::default(),
+            duplicates: duplicates::Review::default(),
+            gallery_view: gallery::ViewPreferences::load(&root),
             backup: drive::BackupCheck::default(),
             drive_restore: restore::Restore::default(),
+            managed_backups: manage::Manage::default(),
             was_unlocked: false,
             security,
+            shared: shared::Shared::default(),
+            updates: updates::Updates::new(&root),
+            vault_ui: vault_ui::VaultUi::default(),
             last_activity: Instant::now(),
+            pending_removal_count: 0,
         }));
+        #[cfg(debug_assertions)]
+        if smoke {
+            let mut app = app.borrow_mut();
+            let fixture = (|| -> Result<()> {
+                fs::create_dir_all(&root)?;
+                let factor = app.device(true, false)?;
+                let (store, _) = VaultSet::new(&root).create_pin(b"1234", &factor)?;
+                app.store = store;
+                for (name, color) in [
+                    ("Blue original", [35, 100, 170]),
+                    ("Blue copy", [35, 100, 170]),
+                    ("Amber original", [190, 110, 35]),
+                ] {
+                    let image = image::RgbImage::from_fn(640, 480, |x, y| {
+                        image::Rgb(if x < 180 && y < 160 {
+                            [230, 230, 230]
+                        } else {
+                            color
+                        })
+                    });
+                    let mut output = Cursor::new(Vec::new());
+                    image
+                        .write_to(&mut output, image::ImageFormat::Png)
+                        .map_err(|_| VaultError::InvalidFormat)?;
+                    app.store.import(name, &output.into_inner())?;
+                }
+                if scroll_smoke {
+                    let image = image::RgbImage::from_fn(1920, 1080, |x, y| {
+                        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+                    });
+                    let mut bytes = Vec::new();
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+                        .encode_image(&image)
+                        .map_err(|_| VaultError::InvalidFormat)?;
+                    for index in 0..150 {
+                        app.store
+                            .import(&format!("Generated photo {index:03}"), &bytes)?;
+                    }
+                }
+                app.was_unlocked = true;
+                app.open_library("Synthetic UI test. No personal vaults are open.")
+            })();
+            if let Err(error) = fixture {
+                text(status, &format!("Synthetic setup failed: {error}"));
+            }
+        }
         app.borrow().render();
         let pointer = Box::into_raw(app);
         SetWindowLongPtrW(window, GWLP_USERDATA, pointer as isize);

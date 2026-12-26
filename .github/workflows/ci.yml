@@ -28,7 +28,9 @@ jobs:
         run: cargo build --release -p slate-windows --locked
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
+          retention-days: 2
           name: slate-windows
           path: target/release/Slate.exe
   android-shell:
@@ -59,8 +61,19 @@ jobs:
         run: cargo ndk -t arm64-v8a -t x86_64 -o target/slate-android-jni build -p slate-bridge --release --locked
       - run: gradle --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
         working-directory: apps/android
+      - run: gradle --no-daemon :app:assemblePreview
+        working-directory: apps/android
+      # Optional downloads must never block emulator or upgrade testing.
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
+          retention-days: 2
+          name: slate-android-preview
+          path: apps/android/app/build/outputs/apk/preview/app-preview.apk
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          retention-days: 2
           name: slate-android-debug
           path: apps/android/app/build/outputs/apk/debug/app-debug.apk
       - name: Build Stage 2 Valt for the upgrade test
@@ -92,6 +105,18 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          arch: x86_64
+          target: google_apis
+          avd-name: slate-android-13
+          script: |
+            set -eo pipefail
+            adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
+            adb install -r apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            adb shell am instrument -w -r -e slateNoScreenLock true -e class 'com.etherealproject3d.slate.VaultIntegrationTest#pinCreationAndPassphraseRecovery' com.etherealproject3d.valt.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/slate-android-13.txt"
+            grep -Fq 'OK (1 test)' "$RUNNER_TEMP/slate-android-13.txt"
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35

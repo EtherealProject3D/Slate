@@ -1,4 +1,5 @@
 use crate::*;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -6,7 +7,14 @@ use std::{
 };
 
 mod albums;
+mod android_previews;
+mod catalog;
+mod journal;
+pub(crate) mod reader;
+pub use reader::{PhotoReadPermit, PhotoReadTicket};
+mod transfer;
 pub use albums::AlbumCatalog;
+pub use transfer::{PlanInput, SyncPlan};
 
 /// Only ciphertext is persisted. Use an app-private directory, never a sync folder.
 pub struct LocalVault {
@@ -14,6 +22,10 @@ pub struct LocalVault {
     root: PathBuf,
 }
 impl LocalVault {
+    pub fn storage_root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             vault: Vault::default(),
@@ -22,6 +34,28 @@ impl LocalVault {
     }
     pub fn exists(&self) -> bool {
         self.root.join("vault.header").exists()
+    }
+
+    pub fn photo_created(&self, id: &str) -> Result<std::time::SystemTime> {
+        if !valid_id(id) {
+            return Err(VaultError::InvalidFormat);
+        }
+        Ok(fs::metadata(self.root.join(format!("{id}.vobj")))?.created()?)
+    }
+    pub(crate) fn pairing_header(&mut self) -> Result<Vec<u8>> {
+        let id = self.vault.session()?.vault_id;
+        let header = read_bounded(&self.root.join("vault.header"), HEADER_LEN)?;
+        if header.get(8..24) != Some(id.as_slice()) {
+            return Err(VaultError::Authentication);
+        }
+        Ok(header)
+    }
+
+    pub(crate) fn install_paired_header(&mut self, header: &[u8], vault: Vault) -> Result<()> {
+        fs::create_dir_all(&self.root)?;
+        write_new(&self.root.join("vault.header"), header)?;
+        self.vault = vault;
+        Ok(())
     }
     pub fn create(&mut self, pass: &[u8], device: &[u8; 32]) -> Result<Zeroizing<String>> {
         self.create_with(UnlockKind::Passphrase, pass, device)
@@ -50,7 +84,8 @@ impl LocalVault {
     pub fn unlock(&mut self, pass: &[u8], device: &[u8; 32]) -> Result<()> {
         self.vault.lock();
         let header = read_bounded(&self.root.join("vault.header"), HEADER_LEN)?;
-        self.vault.unlock(&header, pass, device)
+        self.vault.unlock(&header, pass, device)?;
+        self.resume_sync()
     }
     pub fn recover(
         &mut self,
@@ -152,8 +187,122 @@ impl LocalVault {
         Ok(true)
     }
 
+    /// Authenticate a backup with its original recovery key, then encrypt the
+    /// recovered photo under this vault. The derived ID makes retries safe.
+    pub fn import_recovered_backup(
+        &mut self,
+        id: &str,
+        blob: &[u8],
+        header: &[u8],
+        recovery: &[u8],
+    ) -> Result<bool> {
+        self.vault.session()?;
+        if !valid_id(id) || blob.len() < 40 || hex(&blob[24..40]) != id {
+            return Err(VaultError::InvalidFormat);
+        }
+        let mut source = Vault::open_recovery_source(header, recovery)?;
+        let photo = source.decrypt(blob)?;
+        self.save_reencrypted_photo(&photo, &blob[8..40])
+    }
+
+    /// Copy active photos from another unlocked local vault. The originals
+    /// and their vault stay available, and repeating a copy skips existing data.
+    pub fn copy_photos_from(&mut self, source: &mut Self) -> Result<usize> {
+        let same_vault = self.vault.session()?.vault_id == source.vault.session()?.vault_id;
+        let mut copied = 0;
+        for id in source.list()? {
+            let blob = source.encrypted_object(&id)?;
+            let added = if same_vault {
+                self.restore_encrypted_object(&id, &blob)?
+            } else {
+                let photo = source.vault.decrypt(&blob)?;
+                self.save_reencrypted_photo(&photo, &blob[8..40])?
+            };
+            copied += usize::from(added);
+        }
+        Ok(copied)
+    }
+
+    /// Bring an existing device library into a newly paired vault. Source
+    /// files remain available for recovery after the routing switch.
+    pub(crate) fn copy_library_from(&mut self, source: &mut Self) -> Result<()> {
+        let source_catalog = source.albums()?;
+        for name in source_catalog.names() {
+            self.add_album(name)?;
+        }
+        for (ids, trash) in [(source.list()?, false), (source.recently_deleted()?, true)] {
+            for id in ids {
+                let blob = source.sync_photo(&id)?;
+                let photo = source.vault.decrypt(&blob)?;
+                self.save_reencrypted_photo(&photo, &blob[8..40])?;
+                let target = self.reencrypted_id(&blob[8..40])?;
+                if let Some(album) = source_catalog
+                    .album_for(&id)
+                    .and_then(|row| source_catalog.names().get(row))
+                {
+                    self.move_to_named_album(std::slice::from_ref(&target), album)?;
+                }
+                if trash {
+                    self.trash_photo(&target)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reencrypted_id(&mut self, source_id: &[u8]) -> Result<String> {
+        let digest = Sha256::new()
+            .chain_update(b"slate-recovered-photo-v1")
+            .chain_update(self.vault.session()?.vault_id)
+            .chain_update(source_id)
+            .finalize();
+        Ok(hex(&digest[..16]))
+    }
+
+    pub(crate) fn redirect_to_paired(&self, slot: &str) -> Result<()> {
+        write_new(&self.root.join("vault.redirect"), slot.as_bytes())
+    }
+
+    fn save_reencrypted_photo(&mut self, photo: &Photo, source_id: &[u8]) -> Result<bool> {
+        let target_vault = self.vault.session()?.vault_id;
+        let digest = Sha256::new()
+            .chain_update(b"slate-recovered-photo-v1")
+            .chain_update(target_vault)
+            .chain_update(source_id)
+            .finalize();
+        let new_id: [u8; 16] = digest[..16]
+            .try_into()
+            .map_err(|_| VaultError::InvalidFormat)?;
+        let id = hex(&new_id);
+        let _album_lock = self.lock_albums()?;
+        let path = self.root.join(format!("{id}.vobj"));
+        if path.try_exists()? {
+            let _ = self.read(&id)?;
+            return Ok(false);
+        }
+        if self
+            .root
+            .join("recently-deleted")
+            .join(format!("{id}.vobj"))
+            .try_exists()?
+        {
+            let _ = self.read_trashed(&id)?;
+            return Ok(false);
+        }
+        let encrypted = self
+            .vault
+            .import_with_id(&photo.name, &photo.bytes, new_id)?;
+        write_new(&path, encrypted.envelope())?;
+        Ok(true)
+    }
+
     /// Read the original filename from an authenticated backup without restoring it.
     pub fn inspect_encrypted_object(&mut self, id: &str, blob: &[u8]) -> Result<Zeroizing<String>> {
+        Ok(self.read_encrypted_backup(id, blob)?.name)
+    }
+
+    /// Preview an authenticated cloud object without writing it into the vault.
+    pub fn read_encrypted_backup(&mut self, id: &str, blob: &[u8]) -> Result<Photo> {
         if !self.vault.is_unlocked() {
             return Err(VaultError::Locked);
         }
@@ -161,7 +310,7 @@ impl LocalVault {
         {
             return Err(VaultError::InvalidFormat);
         }
-        Ok(self.vault.decrypt(blob)?.name)
+        self.vault.decrypt(blob)
     }
 
     /// Move a photo to the encrypted Recently Deleted area without changing its
@@ -281,6 +430,7 @@ impl LocalVault {
         }
         let _verified = self.vault.decrypt(&blob)?;
         fs::remove_file(path)?;
+        self.remove_android_previews(id);
         let _ = fs::remove_file(
             self.root
                 .join("recently-deleted")
@@ -361,7 +511,7 @@ impl LocalVault {
         self.vault.decrypt(&blob)
     }
 }
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()
@@ -379,6 +529,23 @@ pub fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+/// Disposable ciphertext can be regenerated after a crash, so avoid a
+/// storage barrier for each cached item. Never expose partial contents.
+fn write_cache(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = path.with_extension(format!("{}.partial", hex(&random::<16>()?)));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let write = file.write_all(bytes);
+    drop(file);
+    let result = write.and_then(|()| replace_metadata_file(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result.map_err(Into::into)
+}
+
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension(format!("{}.partial", hex(&random::<16>()?)));
     let mut options = OpenOptions::new();
@@ -411,6 +578,23 @@ fn publish_new(temp: &Path, path: &Path) -> std::io::Result<()> {
 
     // Android app policy forbids hard links.
     renameat_with(CWD, temp, CWD, path, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+/// Windows scanners may briefly hold a newly replaced metadata file without
+/// delete sharing. Preserve atomic replacement and retry only bounded sharing /
+/// access conflicts; never remove the destination to make a rename succeed.
+fn replace_metadata_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    for attempt in 0..8 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    fs::rename(from, to)
 }
 
 #[cfg(test)]
@@ -465,6 +649,11 @@ mod cloud_export_tests {
             "photo.png"
         );
         assert!(!original.exists());
+        let preview = store.read_encrypted_backup(&id, &blob).unwrap();
+        assert_eq!(preview.name.as_str(), "photo.png");
+        assert_eq!(&*preview.bytes, b"synthetic photo");
+        assert!(!original.exists());
+        assert!(store.list().unwrap().is_empty());
         assert!(store.restore_encrypted_object(&id, &blob).unwrap());
         assert_eq!(store.albums().unwrap().album_for(&id), Some(0));
         assert_eq!(fs::read(&original).unwrap(), blob);

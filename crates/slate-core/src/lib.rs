@@ -1,13 +1,20 @@
 //! Local vault encryption. Cloud transfer and sync remain disabled.
 #![forbid(unsafe_code)]
+pub mod device_connect;
+pub mod pairing;
+mod replication;
 mod store;
+pub mod sync;
+pub mod vault_set;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
 };
 use std::time::{Duration, Instant};
-pub use store::{AlbumCatalog, LocalVault, read_bounded};
+pub use store::{
+    AlbumCatalog, LocalVault, PhotoReadPermit, PhotoReadTicket, PlanInput, SyncPlan, read_bounded,
+};
 use zeroize::Zeroizing;
 pub const ABI_VERSION: u32 = 2;
 pub const MAX_MEDIA: usize = 20 * 1024 * 1024;
@@ -52,6 +59,8 @@ pub enum VaultError {
     TooLarge,
     WeakPassphrase,
     InvalidPin,
+    DuplicatePin,
+    VaultLimit,
     InvalidAlbumName,
     DuplicateAlbum,
     AlbumNotFound,
@@ -72,6 +81,8 @@ impl std::fmt::Display for VaultError {
                 "Use a passphrase of at least 12 characters (maximum 1024 bytes)."
             }
             Self::InvalidPin => "Enter exactly four digits.",
+            Self::DuplicatePin => "This PIN already opens a vault on this device.",
+            Self::VaultLimit => "This device has reached its vault limit.",
             Self::InvalidAlbumName => "Enter an album name of up to 120 bytes.",
             Self::DuplicateAlbum => "An album already uses that name.",
             Self::AlbumNotFound => "This album no longer exists.",
@@ -212,6 +223,7 @@ pub struct Photo {
     pub bytes: Zeroizing<Vec<u8>>,
 }
 struct Session {
+    reads: std::sync::Arc<store::reader::ReadSession>,
     master: Zeroizing<[u8; 32]>,
     vault_id: [u8; 16],
     touched: Instant,
@@ -251,6 +263,7 @@ impl Vault {
             .map_err(|_| VaultError::InvalidFormat)?;
         Ok(Self {
             session: Some(Session {
+                reads: std::sync::Arc::new(store::reader::ReadSession::new()),
                 master,
                 vault_id,
                 touched: Instant::now(),
@@ -294,33 +307,42 @@ impl Vault {
         pass: &[u8],
         device: &[u8; 32],
     ) -> Result<(Vec<u8>, Zeroizing<String>, Self)> {
-        UnlockKind::from_header(header)?;
         kind.validate(pass)?;
+        let master = Self::recovery_master(header, recovery)?;
+        let new_recovery = random_secret()?;
+        let mut next = kind.magic().to_vec();
+        next.extend_from_slice(&header[8..24]);
+        next.extend_from_slice(&random::<16>()?);
+        let key = pass_key(pass, device, &next[24..40])?;
+        let pw = seal(&key, &master[..], &slot_aad(&next, b"password"))?;
+        let rec = seal(&new_recovery, &master[..], &slot_aad(&next, b"recovery"))?;
+        next.extend(pw);
+        next.extend(rec);
+        let vault = Self::with_master(&next, master)?;
+        Ok((next, Zeroizing::new(hex(&new_recovery[..])), vault))
+    }
+    fn recovery_master(header: &[u8], recovery: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        UnlockKind::from_header(header)?;
         let recovery = recovery_bytes(recovery)?;
         let master = open(
             &recovery,
             &header[112..],
             &slot_aad(&header[..40], b"recovery"),
         )?;
-        let new_recovery = random_secret()?;
-        let mut next = kind.magic().to_vec();
-        next.extend_from_slice(&header[8..24]);
-        next.extend_from_slice(&random::<16>()?);
-        let key = pass_key(pass, device, &next[24..40])?;
-        let pw = seal(&key, &master, &slot_aad(&next, b"password"))?;
-        let rec = seal(&new_recovery, &master, &slot_aad(&next, b"recovery"))?;
-        next.extend(pw);
-        next.extend(rec);
-        let vault = Self::with_master(
-            &next,
-            Zeroizing::new(
-                master
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| VaultError::InvalidFormat)?,
-            ),
-        )?;
-        Ok((next, Zeroizing::new(hex(&new_recovery[..])), vault))
+        Ok(Zeroizing::new(
+            master
+                .as_slice()
+                .try_into()
+                .map_err(|_| VaultError::InvalidFormat)?,
+        ))
+    }
+
+    fn open_recovery_source(header: &[u8], recovery: &[u8]) -> Result<Self> {
+        Self::with_master(header, Self::recovery_master(header, recovery)?)
+    }
+
+    pub fn verify_recovery_source(header: &[u8], recovery: &[u8]) -> Result<()> {
+        Self::recovery_master(header, recovery).map(|_| ())
     }
     pub fn lock(&mut self) {
         self.session = None;
@@ -328,6 +350,9 @@ impl Vault {
     pub fn set_timeout(&mut self, minutes: u32) {
         if let Some(session) = &mut self.session {
             session.timeout = (minutes != 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+            session
+                .reads
+                .deadline(session.timeout.map(|t| session.touched + t));
         }
         self.expire();
     }
@@ -335,6 +360,9 @@ impl Vault {
         self.expire();
         if let Some(session) = &mut self.session {
             session.touched = Instant::now();
+            session
+                .reads
+                .deadline(session.timeout.map(|t| session.touched + t));
         }
     }
     pub fn is_unlocked(&mut self) -> bool {
@@ -353,9 +381,19 @@ impl Vault {
         self.expire();
         let s = self.session.as_mut().ok_or(VaultError::Locked)?;
         s.touched = Instant::now();
+        s.reads.deadline(s.timeout.map(|t| s.touched + t));
         Ok(s)
     }
     pub fn import(&mut self, name: &str, media: &[u8]) -> Result<EncryptedObject> {
+        self.import_with_id(name, media, random::<16>()?)
+    }
+
+    fn import_with_id(
+        &mut self,
+        name: &str,
+        media: &[u8],
+        id: [u8; 16],
+    ) -> Result<EncryptedObject> {
         if media.is_empty() || media.len() > MAX_MEDIA || name.len() > 255 {
             return Err(VaultError::TooLarge);
         }
@@ -363,7 +401,7 @@ impl Vault {
         let data_key = random_secret()?;
         let mut prefix = OBJECT_MAGIC.to_vec();
         prefix.extend_from_slice(&session.vault_id);
-        prefix.extend_from_slice(&random::<16>()?);
+        prefix.extend_from_slice(&id);
         let wrapped = seal(
             &session.master,
             &data_key[..],
@@ -378,14 +416,19 @@ impl Vault {
         prefix.extend(content);
         Ok(EncryptedObject { envelope: prefix })
     }
-    pub fn decrypt(&mut self, blob: &[u8]) -> Result<Photo> {
+    /// Identify the vault named by an envelope header. Authenticating the full
+    /// envelope is still required before using or restoring its contents.
+    pub fn object_matches_vault(&mut self, blob: &[u8]) -> Result<bool> {
         if blob.len() < 154 || blob.len() > MAX_ENVELOPE || &blob[..8] != OBJECT_MAGIC {
             return Err(VaultError::InvalidFormat);
         }
-        let session = self.session()?;
-        if blob[8..24] != session.vault_id {
+        Ok(blob[8..24] == self.session()?.vault_id)
+    }
+    pub fn decrypt(&mut self, blob: &[u8]) -> Result<Photo> {
+        if !self.object_matches_vault(blob)? {
             return Err(VaultError::Authentication);
         }
+        let session = self.session()?;
         let key = open(
             &session.master,
             &blob[40..112],
@@ -397,19 +440,30 @@ impl Vault {
                 .map_err(|_| VaultError::InvalidFormat)?,
         );
         let payload = open(&key, &blob[112..], &blob[..112])?;
-        if payload.len() < 2 {
-            return Err(VaultError::InvalidFormat);
-        }
-        let len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-        if len > 255 || payload.len() <= len + 2 {
-            return Err(VaultError::InvalidFormat);
-        }
-        let name = std::str::from_utf8(&payload[2..2 + len])
-            .map_err(|_| VaultError::InvalidFormat)?
-            .to_owned();
-        Ok(Photo {
-            name: Zeroizing::new(name),
-            bytes: Zeroizing::new(payload[2 + len..].to_vec()),
-        })
+        photo_payload(&payload)
     }
 }
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.reads.revoke();
+    }
+}
+fn photo_payload(payload: &[u8]) -> Result<Photo> {
+    if payload.len() < 2 {
+        return Err(VaultError::InvalidFormat);
+    }
+    let len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    if len > 255 || payload.len() <= len + 2 {
+        return Err(VaultError::InvalidFormat);
+    }
+    let name = std::str::from_utf8(&payload[2..2 + len])
+        .map_err(|_| VaultError::InvalidFormat)?
+        .to_owned();
+    Ok(Photo {
+        name: Zeroizing::new(name),
+        bytes: Zeroizing::new(payload[2 + len..].to_vec()),
+    })
+}
+
+pub mod duplicates;
