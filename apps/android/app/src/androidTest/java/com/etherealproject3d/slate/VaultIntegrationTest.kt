@@ -41,6 +41,17 @@ class VaultIntegrationTest {
         assertFalse(supportedPhotoDimensions(0, 5000))
 
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val settings = context.getSharedPreferences("test_update_migration", 0)
+        try {
+            settings.edit().clear().putString("access", "obsolete").putBoolean("auto", true).apply()
+            val removed = mutableListOf<String>()
+            removeLegacyUpdateAccess(settings) { removed.add(it) }
+            assertEquals(listOf("slate-github-read-v1"), removed)
+            assertFalse(settings.contains("access"))
+            assertTrue(settings.getBoolean("auto", false))
+        } finally {
+            settings.edit().clear().apply()
+        }
         if (InstrumentationRegistry.getArguments().getString("slateNoScreenLock") == "true") {
             assertFalse(context.getSystemService(KeyguardManager::class.java)!!.isDeviceSecure)
         }

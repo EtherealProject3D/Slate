@@ -80,7 +80,7 @@ jobs:
         env:
           ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/28.2.13676358
         run: |
-          stage2=7bfbe1d301d1ecf33e254caad6dd22adcb720239
+          stage2=f82e12e195e3a1a71063f16708ccfa0ab446c9fc
           legacy="$RUNNER_TEMP/valt-stage2"
           git fetch --depth=1 origin "$stage2"
           mkdir "$legacy"

@@ -4,12 +4,11 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::mpsc, time::Duration};
 
-const VERSION: &str = "0.8.0";
+pub(super) const VERSION: &str = "0.8.1";
 const API: &str = "https://api.github.com/repos/EtherealProject3D/Slate/releases";
-const TOKEN: &str = "updates.access";
+const OLD_TOKEN: &str = "updates.access";
 const AUTO: &str = "updates.startup";
 const INVALID: &str = "Update verification failed. Your installed copy has not changed.";
-const ACCESS: &str = "Release unavailable. Check GitHub access to Slate and try again.";
 const WRITE: &str = "Could not save the update. Check available space and folder permissions.";
 type Response<T> = std::result::Result<T, &'static str>;
 
@@ -54,7 +53,7 @@ enum Reply {
     Install(Vec<u8>),
 }
 
-fn fetch(token: &str, id: Option<u64>, limit: u64) -> Response<Vec<u8>> {
+fn fetch(id: Option<u64>, limit: u64) -> Response<Vec<u8>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .max_redirects(0)
@@ -68,19 +67,20 @@ fn fetch(token: &str, id: Option<u64>, limit: u64) -> Response<Vec<u8>> {
     for hop in 0..3 {
         let mut request = agent.get(&url).header("User-Agent", "Slate-Windows");
         if hop == 0 {
-            request = request
-                .header("Authorization", format!("Bearer {token}"))
-                .header(
-                    "Accept",
-                    if id.is_some() {
-                        "application/octet-stream"
-                    } else {
-                        "application/vnd.github+json"
-                    },
-                );
+            request = request.header(
+                "Accept",
+                if id.is_some() {
+                    "application/octet-stream"
+                } else {
+                    "application/vnd.github+json"
+                },
+            );
         }
         let mut reply = request.call().map_err(|error| match error {
-            ureq::Error::StatusCode(401 | 403 | 404) => ACCESS,
+            ureq::Error::StatusCode(403 | 429) => {
+                "GitHub temporarily limited update checks. Please try again later."
+            }
+            ureq::Error::StatusCode(404) => "The Slate release is unavailable. Try again later.",
             _ => "Couldn't reach GitHub. Check your connection and try again.",
         })?;
         if reply.status().as_u16() == 200 {
@@ -129,12 +129,11 @@ fn verify(data: &[u8], sig: &[u8]) -> Response<Manifest> {
     .map_err(|_| INVALID)?;
     serde_json::from_slice(data).map_err(|_| INVALID)
 }
-fn check(token: &str) -> Response<Reply> {
-    let release: Release =
-        serde_json::from_slice(&fetch(token, None, 512000)?).map_err(|_| INVALID)?;
+fn check(installed: &str) -> Response<Reply> {
+    let release: Release = serde_json::from_slice(&fetch(None, 512000)?).map_err(|_| INVALID)?;
     let info = verify(
-        &fetch(token, Some(release.id("slate-update.json")?), 32768)?,
-        &fetch(token, Some(release.id("slate-update.sig")?), 512)?,
+        &fetch(Some(release.id("slate-update.json")?), 32768)?,
+        &fetch(Some(release.id("slate-update.sig")?), 512)?,
     )?;
     if format!("v{}", info.version) != release.tag_name
         || info.windows.name != format!("Slate-Windows-{}.exe", info.version)
@@ -142,7 +141,7 @@ fn check(token: &str) -> Response<Reply> {
     {
         return Err(INVALID);
     }
-    if version(&info.version)? <= version(VERSION)? {
+    if version(&info.version)? <= version(installed)? {
         return Ok(Reply::Check("You're up to date.".into(), None));
     }
     let id = release.id(&info.windows.name)?;
@@ -154,8 +153,8 @@ fn check(token: &str) -> Response<Reply> {
         }),
     ))
 }
-fn download(token: &str, offer: Offer) -> Response<Reply> {
-    let bytes = fetch(token, Some(offer.id), offer.installer.size)?;
+fn download(offer: Offer) -> Response<Reply> {
+    let bytes = fetch(Some(offer.id), offer.installer.size)?;
     if bytes.len() as u64 != offer.installer.size
         || !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&offer.installer.sha256)
     {
@@ -192,7 +191,6 @@ fn install(bytes: &[u8]) -> Response<()> {
     Ok(())
 }
 pub(super) struct Updates {
-    pub(super) connected: bool,
     pub(super) auto: bool,
     pub(super) message: String,
     offer: Option<Offer>,
@@ -200,13 +198,20 @@ pub(super) struct Updates {
 }
 impl Updates {
     pub(super) fn new(root: &Path) -> Self {
-        let mut state = Self{ connected:root.join(TOKEN).exists(),auto:root.join(AUTO).exists(),
-            message:"Private updates require a GitHub fine-grained token with read-only Contents access to EtherealProject3D/Slate.".into(), offer:None, job:None };
-        if state.connected {
-            state.message = "GitHub access saved on this PC.".into();
-            if state.auto {
-                state.start(root, None, None);
-            }
+        // 0.8.0 saved a DPAPI-protected GitHub token. Public releases never
+        // read this credential, even if Windows prevents removing the file.
+        let retired = fs::remove_file(root.join(OLD_TOKEN));
+        let mut state = Self {
+            auto: root.join(AUTO).is_file(),
+            message: "Get signed updates from GitHub. You choose when to install.".into(),
+            offer: None,
+            job: None,
+        };
+        if retired.is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound) {
+            state.message =
+                "Slate could not remove the old update token. Revoke it in GitHub settings.".into();
+        } else if state.auto {
+            state.start(None);
         }
         state
     }
@@ -216,37 +221,24 @@ impl Updates {
     pub(super) fn busy(&self) -> bool {
         self.job.is_some()
     }
-    fn start(&mut self, root: &Path, token: Option<Zeroizing<String>>, install: Option<Offer>) {
+    fn start(&mut self, install: Option<Offer>) {
         if self.busy() {
             return;
         }
         self.message = if install.is_some() {
             "Downloading and verifying Slate…"
         } else {
-            "Checking GitHub…"
+            self.offer = None;
+            "Checking for updates…"
         }
         .into();
-        let path = root.join(TOKEN);
         let (send, recv) = mpsc::channel();
         self.job = Some(recv);
         std::thread::spawn(move || {
-            let _ = send.send((|| {
-                if let Some(secret) = token {
-                    let result = check(secret.trim())?;
-                    let blob =
-                        crate::dpapi::protect(secret.trim().as_bytes()).map_err(|_| WRITE)?;
-                    fs::write(path, blob).map_err(|_| WRITE)?;
-                    return Ok(result);
-                }
-                let secret =
-                    crate::dpapi::unprotect(&read_bounded(&path, 8192).map_err(|_| ACCESS)?)
-                        .map_err(|_| ACCESS)?;
-                let key = std::str::from_utf8(&secret).map_err(|_| ACCESS)?;
-                match install {
-                    Some(offer) => download(key, offer),
-                    None => check(key),
-                }
-            })());
+            let _ = send.send(match install {
+                Some(offer) => download(offer),
+                None => check(VERSION),
+            });
         });
     }
 }
@@ -270,10 +262,10 @@ impl App {
         }
         let u = &mut self.updates;
         match id {
-            108 => u.start(&self.root, None, None),
+            108 => u.start(None),
             109 => {
                 if let Some(offer) = u.offer.clone() {
-                    u.start(&self.root, None, Some(offer));
+                    u.start(Some(offer));
                 }
             }
             110 => {
@@ -288,21 +280,6 @@ impl App {
                     u.auto = !u.auto;
                 } else {
                     u.message = WRITE.into();
-                }
-            }
-            111 => {
-                let secret = input(self.flow.album_name);
-                text(self.flow.album_name, "");
-                if !secret.trim().is_empty() {
-                    u.start(&self.root, Some(secret), None);
-                }
-            }
-            112 => {
-                if fs::remove_file(self.root.join(TOKEN)).is_ok() {
-                    let _ = fs::remove_file(self.root.join(AUTO));
-                    *u = Updates::new(&self.root);
-                } else {
-                    u.message = "Could not remove saved access.".into();
                 }
             }
             _ => return,
@@ -323,7 +300,6 @@ impl App {
         u.job = None;
         match reply {
             Ok(Reply::Check(message, offer)) => {
-                u.connected = true;
                 u.message = message;
                 u.offer = offer;
             }
@@ -379,6 +355,31 @@ mod tests {
         tampered[0] ^= 1;
         assert!(verify(&tampered, &signature).is_err());
     }
+    #[test]
+    fn public_updates_retire_only_the_old_github_credential() {
+        let directory =
+            std::env::temp_dir().join(format!("slate-update-test-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join(OLD_TOKEN), b"retired").unwrap();
+        fs::write(directory.join("unrelated"), b"keep").unwrap();
+        let state = Updates::new(&directory);
+        assert!(!directory.join(OLD_TOKEN).exists());
+        assert!(directory.join("unrelated").is_file());
+        assert!(!state.auto && !state.busy());
+        assert!(!Updates::new(&directory).busy());
+        fs::remove_file(directory.join("unrelated")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Run after publishing to check anonymous metadata and installer downloads"]
+    fn public_release_download() {
+        let Reply::Check(_, Some(offer)) = check("0.0.0").unwrap() else {
+            panic!("Expected a newer signed Slate release.");
+        };
+        assert!(matches!(download(offer).unwrap(), Reply::Install(_)));
+    }
+
     #[test]
     fn updates_compare_numerically_and_reject_unsigned_metadata() {
         assert!(version("0.10.0").unwrap() > version(VERSION).unwrap());

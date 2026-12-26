@@ -1,6 +1,6 @@
 # Roadmap
 
-1. Foundation: private repository, Rust workspace, native platform shells and CI.
+1. Foundation: Rust workspace, native platform shells and CI.
 2. Local encrypted-photo milestone: core envelopes and passphrase/recovery slots,
    DPAPI/Keystore device factors, create/import/lock/unlock/view flows, lifecycle
    protection, JNI packaging and synthetic integration tests. Current implementation.

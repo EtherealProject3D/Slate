@@ -699,7 +699,7 @@ impl App {
     }
     pub(super) fn sync_flow_command(&mut self, id: usize) -> Result<()> {
         match id {
-            113 => {
+            111 => {
                 self.shared.prepared = None;
                 self.start_shared_transfer(Transfer::Status);
             }

@@ -1,11 +1,12 @@
 # Slate
 
-Private Windows and Android photo vault. Product name **Slate**, private repository
-**EtherealProject3D/Slate**. Current release **0.8.0**.
+Slate is a photo vault for Windows and Android. Keep photos on your device and manually sync encrypted backups between devices using Google Drive.
 
-## Slate 0.8.0 for Windows and Android
+## Installing Slate 0.8.1
 
-Install both files from [the private release](https://github.com/EtherealProject3D/Slate/releases/tag/v0.8.0). Install the signed Android APK over the existing app. Keep the existing installation and app data. Windows uses a portable executable.
+Download the [Windows executable](https://github.com/EtherealProject3D/Slate/releases/download/v0.8.1/Slate-Windows-0.8.1.exe) or [Android APK](https://github.com/EtherealProject3D/Slate/releases/download/v0.8.1/Slate-Android-0.8.1.apk) from the [official release](https://github.com/EtherealProject3D/Slate/releases/tag/v0.8.1). Windows runs as a portable executable. On Android install the APK over your current app to keep your vaults and data.
+
+If you use Slate 0.8.0, install this update once by hand. The new updater works without a GitHub account. Slate removes the old saved update credentials on this device. If you created a GitHub token for Slate, [revoke it on GitHub](https://github.com/settings/personal-access-tokens).
 
 ### Moving photos between devices
 
@@ -15,13 +16,15 @@ Install both files from [the private release](https://github.com/EtherealProject
 
 Sync is manual. Bulk photo recovery and cloud deletion remain separate under **Browse cloud backups**. The first upload can add an encrypted catalog of existing library records to speed up first downloads. Earlier backups still work. Each incoming record is authenticated for the unlocked vault. If the catalog is missing or invalid, Slate reads individual records. Android keeps encrypted previews on disk and a bounded set of decoded images in memory.
 
-### Optional private updates
+### Checking for updates
 
-Open **Settings → Slate updates** on Windows or the version card in **Settings** on Android. Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) for just **EtherealProject3D/Slate** with **Contents** set to **Read-only**. Enter it in Slate on that device. Use a separate expiring token per device. Access is stored using Windows DPAPI or Android Keystore. **Disconnect** removes the saved access. Revoke a lost device's token on GitHub.
+Open **Settings → Slate updates** on Windows or the version card in **Settings** on Android. Select **Check for updates** or turn on **Check on startup**. Update requests go to GitHub without a token. You choose when to install. Both apps verify the signed release metadata and the installer size and SHA-256. Windows keeps the previous executable alongside Slate. Android uses the system installer and may ask you to allow installation from Slate.
 
-Check manually or enable **Check on startup**. Installation always requires your action. Both clients verify the signature on the release details and the package size and SHA-256 before installation. Windows keeps the previous executable alongside Slate. Android uses the system installer and may ask you to allow installation from Slate. A GitHub token is optional for photo backup, Drive sync and manual release downloads through a signed-in browser.
+### Preparing a release
 
-For maintainers, sign the APK using the existing tablet identity, place both versioned packages in a clean release folder, and run `tools/sign-update.ps1` with Version, AndroidCode, Notes and Folder. Publish both files and the generated JSON and signature together under the matching v-prefixed tag. The Windows user’s private release signing key stays outside this checkout.
+Run `tools/build-windows-release.ps1` on Windows to avoid embedding local build paths. Creating a branch named `release/X.Y.Z` stages the matching Android candidate in a draft. Sign the APK locally with the existing Android identity. Remove the draft candidate and place both signed-off, versioned packages together in a clean local release folder. Run `tools/sign-update.ps1` with Version, AndroidCode, Notes and Folder. Publish the two packages, JSON and signature together under the matching v-prefixed tag. Keep private signing keys outside this checkout.
+
+Source visibility does not change the [proprietary license](LICENSE).
 
 ## Implemented
 

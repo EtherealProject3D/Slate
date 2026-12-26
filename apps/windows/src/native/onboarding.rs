@@ -84,7 +84,7 @@ pub(super) struct Flow {
     album_label: HWND,
     pub(super) album_name: HWND,
     pub(super) restore_list: HWND,
-    buttons: [HWND; 113],
+    buttons: [HWND; 111],
     additional_vault: bool,
     attempts: u8,
     retry_after: Option<Instant>,
@@ -306,8 +306,6 @@ impl Flow {
             "Check for updates",
             "Download and restart",
             "Check on startup",
-            "Connect and check",
-            "Disconnect",
             "Check status",
         ];
         let buttons = std::array::from_fn(|i| {
@@ -473,9 +471,9 @@ impl App {
                     Connection::Idle if self.flow.drive_saved => {
                         if self.vault_ui.connected {
                             if self.shared.retry {
-                                &[93, 113, 97, 99, 61, 71, 72, 76, 12]
+                                &[93, 111, 97, 99, 61, 71, 72, 76, 12]
                             } else {
-                                &[93, 113, 97, 61, 71, 72, 76, 12]
+                                &[93, 111, 97, 61, 71, 72, 76, 12]
                             }
                         } else {
                             &[11, 71, 72, 12]
@@ -509,9 +507,8 @@ impl App {
                 Viewer => &[26, 6, 7, 22, 24, 23, 25, 82, 83],
                 Settings if pin => &[40, 41, 42, 53, 54, 55, 58, 106, 4],
                 Settings => &[40, 41, 42, 106, 4],
-                Updates if !self.updates.connected => &[107, 111],
-                Updates if self.updates.available() => &[107, 108, 109, 110, 112],
-                Updates => &[107, 108, 110, 112],
+                Updates if self.updates.available() => &[107, 109, 108, 110],
+                Updates => &[107, 108, 110],
                 Link => &[54, 55, 56, 57, 58, 59, 14, 4, 60],
             }
         };
@@ -554,7 +551,7 @@ impl App {
             MovePhotos => "Move photos",
             Viewer => "Photo viewer",
             Settings => "Settings",
-            Updates => "Slate updates · 0.8.0",
+            Updates => &format!("Slate updates · {}", updates::VERSION),
             Link => "Link devices and sync",
         };
         text(self.title, heading);
@@ -854,28 +851,14 @@ impl App {
                 EM_SETLIMITTEXT,
                 if screen == Link && self.receiving_link() {
                     4
-                } else if matches!(screen, Link | Updates) {
+                } else if screen == Link {
                     512
                 } else {
                     120
                 },
                 0,
             );
-            if screen == Updates {
-                text(self.flow.album_label, "GitHub update token");
-                layout::position(
-                    self.flow.album_label,
-                    layout::rect(24, 166, 420, 24),
-                    std::ptr::null_mut(),
-                    SWP_NOZORDER,
-                );
-                layout::position(
-                    self.flow.album_name,
-                    layout::rect(24, 196, 420, 36),
-                    std::ptr::null_mut(),
-                    SWP_NOZORDER,
-                );
-            } else if screen == Link {
+            if screen == Link {
                 text(
                     self.flow.album_label,
                     if self.receiving_link() {
@@ -920,7 +903,7 @@ impl App {
             SendMessageW(
                 self.flow.album_name,
                 EM_SETPASSWORDCHAR,
-                if screen == Updates || (screen == Link && self.receiving_link()) {
+                if screen == Link && self.receiving_link() {
                     0x25cf
                 } else {
                     0
@@ -948,16 +931,8 @@ impl App {
                 (self.flow.confirmation, confirm),
                 (self.flow.recovery_label, recovery),
                 (self.flow.recovery, recovery),
-                (
-                    self.flow.album_label,
-                    matches!(screen, NewAlbum | Link)
-                        || screen == Updates && !self.updates.connected,
-                ),
-                (
-                    self.flow.album_name,
-                    matches!(screen, NewAlbum | Link)
-                        || screen == Updates && !self.updates.connected,
-                ),
+                (self.flow.album_label, matches!(screen, NewAlbum | Link)),
+                (self.flow.album_name, matches!(screen, NewAlbum | Link)),
                 (self.flow.restore_list, screen == DriveRestore),
             ] {
                 ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
@@ -992,7 +967,7 @@ impl App {
             for (position, id) in controls().filter(|id| visible(*id)).enumerate() {
                 let button = self.flow.buttons[id - 1];
                 let enabled = self.shared_control_enabled(id)
-                    && (!matches!(id, 108..=112) || !self.updates.busy())
+                    && (!matches!(id, 108..=110) || !self.updates.busy())
                     && self.vault_ui_enabled(id)
                     && self.duplicate_action_enabled(id)
                     && self.manage_enabled(id)
@@ -1031,7 +1006,7 @@ impl App {
             }
             if credential {
                 SetFocus(self.flow.pass);
-            } else if screen == NewAlbum || (screen == Updates && !self.updates.connected) {
+            } else if screen == NewAlbum {
                 SetFocus(self.flow.album_name);
             } else if !keep_focus {
                 if let Some(button) = first_enabled {
@@ -1579,7 +1554,7 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             71 => rect(54, 244, 212, 38),
             72 => rect(278, 244, 212, 38),
             93 => rect(54, 354, 212, 38),
-            113 => rect(278, 354, 158, 38),
+            111 => rect(278, 354, 158, 38),
             97 => rect(448, 354, 162, 38),
             43 => rect(54, 354, 190, 38),
             58 => rect(256, 354, 190, 38),
@@ -1640,8 +1615,6 @@ fn button_rect(area: RECT, screen: Screen, keypad: bool, id: usize, position: us
             108 => rect(24, 180, 220, 40),
             109 => rect(258, 180, 230, 40),
             110 => rect(24, 236, 240, 40),
-            111 => rect(24, 252, 220, 40),
-            112 => rect(24, 300, 184, 40),
             _ => RECT::default(),
         };
     }

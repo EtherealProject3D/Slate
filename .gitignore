@@ -23,3 +23,17 @@ client_secret*.json
 *.drive.tmp
 albums.vcat
 albums.lock
+*.p12
+*.pkcs8
+*.kdbx
+*.gpg
+*.mobileprovision
+*.apk
+*.aab
+*.idsig
+*.bundle
+*.pdb
+*.dmp
+*.vcat
+*.thumb
+updates.access
