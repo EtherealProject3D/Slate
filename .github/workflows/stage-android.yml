@@ -1,0 +1,55 @@
+name: Stage Android for local release signing
+on:
+  push:
+    branches: ['release/*']
+permissions:
+  contents: read
+jobs:
+  stage:
+    if: github.event.repository.private && github.event.created
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - run: sdkmanager 'ndk;28.2.13676358'
+      - run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Package Rust for both Android ABIs
+        env:
+          ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          RUSTFLAGS: '-C link-arg=-Wl,-z,max-page-size=16384'
+        run: cargo ndk -t arm64-v8a -t x86_64 -o target/slate-android-jni build -p slate-bridge --release --locked
+      - run: gradle --no-daemon :app:assemblePreview
+        working-directory: apps/android
+      # Only the release maintainer signs the APK and publishes the release.
+      # A draft is accessible to repository collaborators with write access.
+      - name: Stage the candidate in a private draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#release/}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fq "versionName = \"$version\"" apps/android/app/build.gradle.kts
+          apk="apps/android/app/build/outputs/apk/preview/app-preview.apk"
+          sha256sum "$apk"
+          gh release create "v$version" --draft --target "$GITHUB_SHA" \
+            --title "Slate $version (awaiting local signing)" \
+            --notes "Build candidate. Replace with the locally signed APK before publication." "$apk"

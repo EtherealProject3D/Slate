@@ -28,7 +28,9 @@ jobs:
         run: cargo build --release -p slate-windows --locked
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
+          retention-days: 2
           name: slate-windows
           path: target/release/Slate.exe
   android-shell:
@@ -61,12 +63,17 @@ jobs:
         working-directory: apps/android
       - run: gradle --no-daemon :app:assemblePreview
         working-directory: apps/android
+      # Optional downloads must never block emulator or upgrade testing.
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
+          retention-days: 2
           name: slate-android-preview
           path: apps/android/app/build/outputs/apk/preview/app-preview.apk
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
+          retention-days: 2
           name: slate-android-debug
           path: apps/android/app/build/outputs/apk/debug/app-debug.apk
       - name: Build Stage 2 Valt for the upgrade test
