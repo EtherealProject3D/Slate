@@ -326,6 +326,9 @@ class MainActivity : ComponentActivity() {
         driveConnectionError = null
         driveClient?.cancel()
         driveClient = SlateDrive(token)
+        driveAccount = null
+        driveFolders = emptyList()
+        driveVaultFolder = null
         driveReady = false
         driveBackups = emptyList()
         driveRefreshPending = true
@@ -339,25 +342,54 @@ class MainActivity : ComponentActivity() {
         refreshDrive()
     }
 
+    // Legacy builds shared one destination. Use it only as a hint until the
+    // current vault has verified its own parent or the user chooses one.
+    private fun readDriveDestination(identity: String): DriveDestination? {
+        val preferences = getPreferences(MODE_PRIVATE)
+        val prefix = if (identity.isEmpty()) "" else "drive-$identity-"
+        val accountId = preferences.getString(prefix + "driveAccountId", null) ?: return null
+        val folderId = preferences.getString(prefix + "driveFolderId", null) ?: return null
+        return DriveDestination(
+            DriveAccount(accountId, preferences.getString(prefix + "driveAccountLabel", null) ?: "Google account"),
+            DriveFolder(folderId, preferences.getString(prefix + "driveFolderName", null) ?: "Slate Vault")
+        )
+    }
+
+    private fun saveDriveDestination(account: DriveAccount, folder: DriveFolder) {
+        val identity = library.identity
+        if (!unlocked || identity.isEmpty()) return
+        driveDestination = DriveDestination(account, folder)
+        val prefix = "drive-$identity-"
+        getPreferences(MODE_PRIVATE).edit()
+            .putString(prefix + "driveAccountId", account.id)
+            .putString(prefix + "driveAccountLabel", account.label)
+            .putString(prefix + "driveFolderId", folder.id)
+            .putString(prefix + "driveFolderName", folder.name).apply()
+    }
+
     private fun refreshDrive() {
-        val saved = driveDestination
+        val hasVault = unlocked && !joining && library.identity.isNotEmpty()
+        val saved = if (hasVault) driveDestination else null
+        val legacy = hasVault && saved != null && readDriveDestination(library.identity) == null
         driveOperation({ client, token ->
             val account = client.account()
             runOnUiThread { if (token == epoch.get()) { driveAccount = account; driveNeedsSignIn = false } }
             val folders = client.folders()
-            var folder = saved?.takeIf { it.account.id == account.id }?.folder
-                ?.let { savedFolder -> folders.firstOrNull { it.id == savedFolder.id } }
-            if (folder == null && (saved == null || saved.account.id != account.id)) {
-                folder = folders.singleOrNull()
+            // A single folder on a different account is not permission to move this vault.
+            var folder = when {
+                !hasVault -> null
+                saved == null -> folders.singleOrNull()
+                saved.account.id != account.id -> null
+                else -> folders.firstOrNull { it.id == saved.folder.id }
             }
-            val scoped = if (unlocked && folder != null) client.findVaultFolder(folder, driveVaultCall(token) { native(47).toString(Charsets.UTF_8) }) else null
+            val scoped = folder?.let { parent ->
+                client.findVaultFolder(parent, driveVaultCall(token) { native(47).toString(Charsets.UTF_8) })
+            }
+            if (legacy && folders.size > 1 && scoped == null) folder = null
             Triple(Triple(account, if (folder != null) (folders + folder).distinctBy { it.id } else folders, scoped?.let { client.backups(it) }), scoped, folder)
         }) { (result, scoped, parent) ->
             val (account, folders, backups) = result
-            if (parent != null) {
-                driveDestination = DriveDestination(account, parent)
-                getPreferences(MODE_PRIVATE).edit().putString("driveAccountId", account.id).putString("driveAccountLabel", account.label).putString("driveFolderId", parent.id).putString("driveFolderName", parent.name).apply()
-            }
+            if (parent != null) saveDriveDestination(account, parent)
             driveVaultFolder = scoped
             driveAccount = account
             driveFolders = folders
@@ -367,7 +399,12 @@ class MainActivity : ComponentActivity() {
                 selectedBackups = selectedBackups.intersect(driveBackups.map { it.fileId }.toSet())
                 backupPreviewVersion++
             }
-            status = if (driveReady) "Connected to Google Drive. Backups refreshed." else if (!unlocked) "Google Drive connected. Create or connect a vault to continue." else "Google account connected. Choose the backup folder below."
+            status = when {
+                driveReady -> "Connected to Google Drive. Backups refreshed."
+                !hasVault -> "Google Drive connected. Create or connect a vault to continue."
+                saved != null && saved.account.id != account.id -> "This vault uses a different Google account."
+                else -> "Google account connected. Choose the backup folder below."
+            }
             if (managingBackups && cleanupOnly && driveReady) loadCleanupCandidates()
             if (pendingJoinQr != null) startJoin()
         }
@@ -381,9 +418,7 @@ class MainActivity : ComponentActivity() {
             Triple(destination, scoped?.let(client::backups).orEmpty(), scoped)
         }) { (destination, backups, scoped) ->
             driveVaultFolder = scoped
-            driveDestination = DriveDestination(account, destination)
-            getPreferences(MODE_PRIVATE).edit().putString("driveAccountId", account.id).putString("driveAccountLabel", account.label)
-                .putString("driveFolderId", destination.id).putString("driveFolderName", destination.name).apply()
+            saveDriveDestination(account, destination)
             driveFolders = (driveFolders + destination).distinctBy { it.id }
             driveReady = true
             driveBackups = backups
@@ -670,16 +705,11 @@ class MainActivity : ComponentActivity() {
                 kind = VaultKind.Pin
                 unlocked = true
                 lastTouch = SystemClock.elapsedRealtime()
-                val account = driveAccount
-                if (folder != null && account != null) {
-                    val destination = DriveFolder(folder, "Slate Vault")
-                    driveDestination = DriveDestination(account, destination)
-                    getPreferences(MODE_PRIVATE).edit().putString("driveAccountId", account.id).putString("driveAccountLabel", account.label)
-                        .putString("driveFolderId", folder).putString("driveFolderName", "Slate Vault").apply()
-                    driveReady = true
-                }
             }
             applyLibrary(data)
+            if (receiver && folder != null) {
+                driveAccount?.let { saveDriveDestination(it, DriveFolder(folder, "Slate Vault")) }
+            }
             driveVaultFolder = scoped
             driveBackups = backups
             driveReady = true
@@ -913,11 +943,14 @@ class MainActivity : ComponentActivity() {
 
     private fun applyLibrary(data: LibraryData) {
         if (data !== library) galleryPreviews.update(data.identity, data.photos, data.trash, data.rotations)
-        if (data.identity.isNotEmpty()) {
-            if (vaultLabel != data.identity.take(8)) { driveBackups = emptyList(); driveVaultFolder = null; driveReady = false; cloudComparison = "Not checked yet." }
-            vaultLabel = data.identity.take(8)
-        }
         if (library.identity != data.identity) {
+            driveBackups = emptyList()
+            driveVaultFolder = null
+            driveReady = false
+            cloudComparison = "Not checked yet."
+            vaultLabel = data.identity.take(8)
+            driveDestination = if (data.identity.isEmpty()) null else
+                readDriveDestination(data.identity) ?: readDriveDestination("")
             resumeMode = getPreferences(MODE_PRIVATE).getString("transfer-${data.identity}", null)
             syncPreview = null
         }
@@ -1085,6 +1118,7 @@ class MainActivity : ComponentActivity() {
         localLinkPin = ""
         vaultWizard = null; vaultWizardPin = ""; vaultApprovalRequests = emptyList(); approvalDeadline = 0L
         vaultLabel = ""
+        driveDestination = null
         driveVaultFolder = null
         runCatching { driveClient?.cancel() }
         driveClient = null
@@ -1172,13 +1206,6 @@ class MainActivity : ComponentActivity() {
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         timeout = getPreferences(MODE_PRIVATE).getInt("autoLockMinutes", 5)
-        val preferences = getPreferences(MODE_PRIVATE)
-        val accountId = preferences.getString("driveAccountId", null)
-        val folderId = preferences.getString("driveFolderId", null)
-        if (accountId != null && folderId != null) {
-            driveDestination = DriveDestination(DriveAccount(accountId, preferences.getString("driveAccountLabel", null) ?: "Google account"),
-                DriveFolder(folderId, preferences.getString("driveFolderName", null) ?: "Slate Vault"))
-        }
         val savedRetry = getPreferences(MODE_PRIVATE).getLong("pinRetryAt", 0)
         val now = SystemClock.elapsedRealtime()
         retryAt = savedRetry.coerceAtMost(now + 30_000)
@@ -1476,6 +1503,9 @@ class MainActivity : ComponentActivity() {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(when { driveNeedsSignIn -> "Needs sign-in"; driveClient != null && account != null -> "Connected"; busy -> "Checking connection…"; else -> "Not connected" }, style = MaterialTheme.typography.titleLarge)
                     account?.let { Text(it.label) }
+                    if (unlocked && saved != null && account != null && saved.account.id != account.id) {
+                        Text("The saved backup uses a different account. Sign in with that account, or choose a new backup destination below.")
+                    }
                     driveConnectionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (driveClient == null || driveNeedsSignIn) Button(onClick = ::connectDrive, enabled = !busy) { Text(if (driveNeedsSignIn) "Sign in to Google" else "Connect Google Drive") }
@@ -1546,7 +1576,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            if (account != null && (driveDestination == null || (unlocked && !driveReady) || legacyLinkOptions)) {
+            if (unlocked && account != null && (!driveReady || legacyLinkOptions)) {
                 Text("Backup destination", style = MaterialTheme.typography.titleMedium)
                 driveFolders.forEach { folder ->
                     val current = driveReady && folder.id == saved?.folder?.id
@@ -1628,8 +1658,7 @@ class MainActivity : ComponentActivity() {
                 unlocked = true; joining = false; kind = VaultKind.Pin; addingVault = false; lastTouch = SystemClock.elapsedRealtime()
                 applyLibrary(data)
                 val account = driveAccount ?: return@driveOperation
-                driveDestination = DriveDestination(account, parent)
-                getPreferences(MODE_PRIVATE).edit().putString("driveAccountId", account.id).putString("driveAccountLabel", account.label).putString("driveFolderId", parent.id).putString("driveFolderName", parent.name).apply()
+                saveDriveDestination(account, parent)
                 driveVaultFolder = null; driveReady = true; driveBackups = emptyList()
                 saveResume("initial")
                 vaultWizard = null
@@ -1652,7 +1681,7 @@ class MainActivity : ComponentActivity() {
                     galleryPreviews.clear()
                     clearPhoto(); ids = emptyList(); selected = emptySet(); library = LibraryData(); selecting = false; action = null
                     unlocked = false; joining = true; kind = when(value) { 2 -> VaultKind.Pin; 1 -> VaultKind.Passphrase; else -> VaultKind.New }
-                    driveVaultFolder = null; driveReady = false; driveBackups = emptyList(); vaultLabel = ""; vaultWizard = null
+                    driveDestination = null; driveVaultFolder = null; driveReady = false; driveBackups = emptyList(); vaultLabel = ""; vaultWizard = null
                     page = LibraryPage.Drive; status = "Vault deleted from this device. Other vaults and Google Drive backups were kept."
                 }.onFailure { lock(); status = it.message ?: "The vault could not be removed." }
             }

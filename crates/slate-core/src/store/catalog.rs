@@ -159,20 +159,34 @@ impl LocalVault {
 
     /// The caller supplies only the records present in its rechecked transfer
     /// plan. Accept retries of a previously committed batch after interruption.
-    pub(crate) fn commit_staged(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn commit_staged(&mut self, data: &[u8], final_batch: bool) -> Result<Vec<u8>> {
         self.vault.session()?;
         let ids = record_ids(data)?;
         let _guard = self.lock_albums()?;
         let directory = self.root.join(STAGING);
+        let last = if final_batch {
+            ids.last().copied()
+        } else {
+            None
+        };
         for id in ids {
             let path = directory.join(id);
             if path.try_exists()? {
                 let blob = self.staged_change(id)?;
                 self.vault.decrypt_change(&blob)?;
+                // A stop after the last journal write, before the host starts
+                // downloading photos, must still apply metadata-only edits.
+                // Earlier batches leave missing IDs for the next comparison.
+                if last == Some(id) {
+                    self.begin_sync_apply()?;
+                }
                 self.store_sync_blob(&blob)?;
                 let _ = fs::remove_file(path);
             } else {
                 self.sync_envelope(id)?;
+                if last == Some(id) {
+                    self.begin_sync_apply()?;
+                }
             }
         }
         Ok(Vec::new())

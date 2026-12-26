@@ -48,7 +48,17 @@ internal fun <T> readBatches(
             checkActive()
             val reads = batch.map { item -> pool.submit<Result<ByteArray>> { runCatching { read(item) } } }
             for ((i, job) in reads.withIndex()) {
-                val bytes = job.get(120, TimeUnit.SECONDS)
+                // A slow file can take minutes. The inactivity watchdog,
+                // socket read timeout and explicit pause govern cancellation.
+                while (!job.isDone) {
+                    checkActive()
+                    try {
+                        job.get(250, TimeUnit.MILLISECONDS)
+                    } catch (_: java.util.concurrent.TimeoutException) {
+                        continue
+                    }
+                }
+                val bytes = job.get()
                 checkActive()
                 accept(batch[i], bytes)
             }
@@ -200,7 +210,8 @@ internal class DriveSync(
             var done = 0
             for (batch in preview.incoming.chunked(64)) {
                 progress("Saving library changes", done, preview.incoming.size)
-                call(100, data = batch.joinToString("\n").toByteArray())
+                val more = if (done + batch.size < preview.incoming.size) "more" else ""
+                call(100, more, data = batch.joinToString("\n").toByteArray())
                 done += batch.size
             }
             call(44)

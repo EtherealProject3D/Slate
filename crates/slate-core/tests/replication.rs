@@ -794,7 +794,7 @@ fn packed_catalog_resumes_two_new_vaults_and_downloads_only_missing_photos() {
         );
         let ids: Vec<_> = relay.changes.keys().cloned().collect();
         tablet
-            .replication_command(100, "", ids[0].as_bytes())
+            .replication_command(100, "more", ids[0].as_bytes())
             .unwrap();
         drop(tablet);
         let mut tablet = tablets.unlock_pin(pin, &[2; 32]).unwrap();
@@ -831,6 +831,22 @@ fn packed_catalog_resumes_two_new_vaults_and_downloads_only_missing_photos() {
         assert_eq!(
             tablet.read(&second).unwrap().bytes.as_slice(),
             b"second photo"
+        );
+        // Exit immediately after the final journal commit, before op 44.
+        // On restart the edit must apply even without another photo transfer.
+        source.rotate_photo(&first, true).unwrap();
+        relay.exchange(&mut source);
+        let entries = source.replication_command(34, "", &[]).unwrap();
+        let metadata = source.replication_command(96, "", &entries).unwrap();
+        let incoming = tablet.replication_command(97, "", &metadata).unwrap();
+        assert!(!incoming.is_empty());
+        tablet.replication_command(100, "", &incoming).unwrap();
+        drop(tablet);
+        let mut resumed = tablets.unlock_pin(pin, &[2; 32]).unwrap();
+        assert_eq!(resumed.albums().unwrap().rotation(&first), 1);
+        assert_eq!(
+            catalog_plan(&mut resumed, &relay).unwrap().download_records,
+            0
         );
         other_catalog = bundle;
     }

@@ -520,7 +520,12 @@ pub(super) fn transfer(
                     plan.changes.len()
                 ),
             )?;
-            ask(send, cancel, 100, "", batch.join("\n").into_bytes())?;
+            let more = if (index + 1) * 64 < plan.changes.len() {
+                "more"
+            } else {
+                ""
+            };
+            ask(send, cancel, 100, more, batch.join("\n").into_bytes())?;
         }
         ask(send, cancel, 44, "", vec![])?;
     }
