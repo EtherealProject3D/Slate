@@ -11,8 +11,8 @@ android {
         applicationId = "com.etherealproject3d.valt"
         minSdk = 26
         targetSdk = 36
-        versionCode = 24
-        versionName = "0.8.1"
+        versionCode = 25
+        versionName = "0.8.2"
         manifestPlaceholders["slateAppLabel"] = "Slate"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }

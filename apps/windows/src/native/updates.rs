@@ -4,7 +4,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::mpsc, time::Duration};
 
-pub(super) const VERSION: &str = "0.8.1";
+pub(super) const VERSION: &str = "0.8.2";
 const API: &str = "https://api.github.com/repos/EtherealProject3D/Slate/releases";
 const OLD_TOKEN: &str = "updates.access";
 const AUTO: &str = "updates.startup";
@@ -53,6 +53,20 @@ enum Reply {
     Install(Vec<u8>),
 }
 
+fn read_asset(body: &mut ureq::Body, limit: u64) -> Response<Vec<u8>> {
+    // ureq errors if the budget is exhausted before its final EOF read.
+    // Allow one byte of lookahead, then enforce the original bound.
+    let bytes = body
+        .with_config()
+        .limit(limit.saturating_add(1))
+        .read_to_vec()
+        .map_err(|_| INVALID)?;
+    if bytes.len() as u64 > limit {
+        return Err(INVALID);
+    }
+    Ok(bytes)
+}
+
 fn fetch(id: Option<u64>, limit: u64) -> Response<Vec<u8>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
@@ -84,12 +98,7 @@ fn fetch(id: Option<u64>, limit: u64) -> Response<Vec<u8>> {
             _ => "Couldn't reach GitHub. Check your connection and try again.",
         })?;
         if reply.status().as_u16() == 200 {
-            return reply
-                .body_mut()
-                .with_config()
-                .limit(limit)
-                .read_to_vec()
-                .map_err(|_| INVALID);
+            return read_asset(reply.body_mut(), limit);
         }
         if id.is_none() || !reply.status().is_redirection() {
             return Err(INVALID);
@@ -369,6 +378,14 @@ mod tests {
         assert!(!Updates::new(&directory).busy());
         fs::remove_file(directory.join("unrelated")).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn downloads_accept_exact_length_and_reject_trailing_data() {
+        let mut exact = ureq::Body::builder().data(vec![7; 4096]);
+        assert_eq!(read_asset(&mut exact, 4096).unwrap(), vec![7; 4096]);
+        let mut too_long = ureq::Body::builder().data(vec![7; 4097]);
+        assert!(read_asset(&mut too_long, 4096).is_err());
     }
 
     #[test]

@@ -2,11 +2,11 @@
 
 Slate is a photo vault for Windows and Android. Keep photos on your device and manually sync encrypted backups between devices using Google Drive.
 
-## Installing Slate 0.8.1
+## Installing Slate 0.8.2
 
-Download the [Windows executable](https://github.com/EtherealProject3D/Slate/releases/download/v0.8.1/Slate-Windows-0.8.1.exe) or [Android APK](https://github.com/EtherealProject3D/Slate/releases/download/v0.8.1/Slate-Android-0.8.1.apk) from the [official release](https://github.com/EtherealProject3D/Slate/releases/tag/v0.8.1). Windows runs as a portable executable. On Android install the APK over your current app to keep your vaults and data.
+Download the [Windows executable](https://github.com/EtherealProject3D/Slate/releases/download/v0.8.2/Slate-Windows-0.8.2.exe) or [Android APK](https://github.com/EtherealProject3D/Slate/releases/download/v0.8.2/Slate-Android-0.8.2.apk) from the [official release](https://github.com/EtherealProject3D/Slate/releases/tag/v0.8.2). Windows runs as a portable executable. On Android install the APK over your current app to keep your vaults and data.
 
-If you use Slate 0.8.0, install this update once by hand. The new updater works without a GitHub account. Slate removes the old saved update credentials on this device. If you created a GitHub token for Slate, [revoke it on GitHub](https://github.com/settings/personal-access-tokens).
+On Windows, install this release manually if you have 0.8.0 or 0.8.1. On Android, install manually if you have 0.8.0. The new updater works without a GitHub account. Slate removes the old saved update credentials on this device. If you created a GitHub token for Slate, [revoke it on GitHub](https://github.com/settings/personal-access-tokens).
 
 ### Moving photos between devices
 
